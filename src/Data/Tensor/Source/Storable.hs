@@ -70,17 +70,8 @@ instance Storable e => Source S e where
   fromList :: forall sh. (Shape sh) => [e] -> Tensor S sh e
   fromList xs =
     let n = size (Proxy @sh)
-        v = VS.fromListN n xs
-     in if VS.length v == n
-          then TStorable @sh v
-          else
-            error $
-              "Data.Tensor.Source.Storable.fromList: expected "
-                ++ show n
-                ++ " elements for shape "
-                ++ shapeToString (Proxy @sh)
-                ++ ", got "
-                ++ show (VS.length v)
+        elems = exactList "Data.Tensor.Source.Storable.fromList" n (shapeToString (Proxy @sh)) xs
+     in TStorable @sh (VS.fromListN n elems)
 
   {-# INLINE generate #-}
   generate :: forall sh. (Shape sh) => (Index sh -> e) -> Tensor S sh e

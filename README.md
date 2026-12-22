@@ -4,19 +4,34 @@ Haskell type-level multi-dimensional tensor library powered by a symbolic delaye
 
 ## Architecture
 
-1. **Shape (`Data.Tensor.Shape`)**: Compile-time shape checking via `DataKinds`, `GHC.TypeLits`, and `Size sh` element-count verification on `reshape`.
+1. **Shape (`Data.Tensor.Shape`)**: Compile-time shape checking via `DataKinds`, `GHC.TypeLits`, and `Size sh` element-count verification on `reshape`. Tensors use **column-major** (Fortran / BLAS native) storage; use `fromList` for column-major flat lists and `fromRowMajor` for row-major matrix literals.
 2. **Unified Representation (`Data.Tensor.Source`, `Data.Tensor.Source.{Storable,Unbox,Vector}`, `Data.Tensor.Symbolic`)**:
-   - `TensorRepr` unifies manifest storage (`S`, `U`, `V`) and symbolic delayed graphs (`E`) under one `Tensor r sh e` family (`Matrix`, `Vector`, `RVector`, `CVector`, `Scalar`, `reshape`, `rv`, `cv`, `rv2v`, `cv2v`, `repeatTensor`, `zeroTensor`, `oneTensor`).
-   - `Tensor E sh e` is a deeply-embedded GADT supporting `letTensor`, `broadcastRow`/`broadcastCol`, `rowAt`/`columnAt` (`CmpNat` bounds-checked), and linear algebra combinators.
+   - `TensorRepr` unifies manifest storage (`S`, `U`, `V`) and symbolic delayed graphs (`E`) under one `Tensor r sh e` family (`Matrix`, `Vector`, `RVector`, `CVector`, `Scalar`, `reshape`, `rv`, `cv`, `rv2v`, `cv2v`, `fromRowMajor`, `repeatTensor`, `zeroTensor`, `oneTensor`).
+   - `Tensor E sh e` is a deeply-embedded GADT supporting `letTensor`, `broadcastRow`/`broadcastCol`/`broadcastScalar`, `scaleTensor`, `rowAt`/`columnAt` (`CmpNat` bounds-checked), and linear algebra combinators.
 3. **Graph IR & Optimizer (`Data.Tensor.Compiler.{IR,Optimize,Pretty}`)**:
-   - Hash-consing CSE & DCE (including dead constant pruning)
-   - Algebraic simplification & scalar constant folding
+   - Hash-consing CSE & DCE (including dead constant pruning and `constTensor` deduplication)
+   - Algebraic simplification, scalar constant folding, and local ANF/SSA CSE inside fused kernels
    - Transpose-into-GEMM fusion (`CblasTrans` / `CUBLAS_OP_T`)
-   - Multi-operator elementwise kernel fusion
+   - Multi-operator elementwise + zero-copy broadcast view fusion (eliminating intermediate broadcast buffers)
    - Static buffer liveness analysis & scratch slot reuse
 4. **Compilation Backends (`Data.Tensor.Compiler.{CPU,CUDA}`)**:
-   - **CPU**: C99 + OpenMP/SIMD + OpenBLAS JIT compiler with atomic XDG `.so` caching, thread-safe `CompiledPlan`, and zero-allocation `MTensor` (`newTensor`/`run*Into`/`freeze`) execution.
+   - **CPU**: C99 + OpenMP/SIMD + OpenBLAS JIT compiler with 128-bit architecture-fingerprinted atomic XDG `.so` caching, thread-safe `CompiledPlan`, input/output aliasing protection, and zero-allocation `MTensor` (`newTensor`/`run*Into`/`freeze`) execution.
    - **CUDA**: Fused CUDA `__global__` kernels + tiled transpose + `cublas{S,D}gemm` code generation.
+
+## System Prerequisites (CPU JIT)
+
+The CPU backend compiles generated C99 kernels at runtime and links OpenBLAS + OpenMP:
+- C compiler (`gcc` by default, or override via `HTENSOR_CC` / `CC`)
+- OpenBLAS headers & library (`libopenblas-dev` on Debian/Ubuntu)
+- OpenMP runtime (`libgomp` / `libomp`)
+
+Optional runtime environment variables:
+- `HTENSOR_CC` / `CC`: C compiler executable (default: `gcc`)
+- `HTENSOR_CFLAGS`: custom compiler flags (default: `-O3 -march=native -fno-math-errno -fno-trapping-math -fassociative-math -fopenmp -shared -fPIC`)
+- `HTENSOR_FAST_MATH=1`: enable `-ffast-math`
+- `HTENSOR_LDFLAGS`: custom linker flags (default: `-lopenblas -lm`)
+- `HTENSOR_CACHE_DIR`: override JIT `.so` cache directory (default: `$XDG_CACHE_HOME/htensor-jit`)
+- When running many `clonePlan` instances concurrently across Haskell threads (`+RTS -N`), set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to avoid thread oversubscription.
 
 ## Usage
 

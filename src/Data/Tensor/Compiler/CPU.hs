@@ -38,15 +38,16 @@ where
 
 import Control.Concurrent (myThreadId)
 import Control.Concurrent.MVar
-import Control.Exception (onException)
-import Control.Monad (forM_, unless)
-import Data.Bits (xor)
-import Data.Char (isAlphaNum, ord)
+import Control.Exception (SomeException, catch, onException)
+import Control.Monad (forM_, unless, when)
+import Data.Bits (shiftR, xor, (.&.))
+import Data.Char (isAlphaNum, ord, toLower)
 import qualified Data.IntMap.Strict as IM
 import Data.Kind (Type)
 import Data.List (foldl')
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Optimize
@@ -57,8 +58,8 @@ import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
 import Foreign.Marshal.Array (withArray)
-import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr)
-import Foreign.Storable (Storable)
+import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr, ptrToWordPtr)
+import Foreign.Storable (Storable, sizeOf)
 import Numeric (showHex)
 import System.Directory
   ( XdgDirectory (..),
@@ -68,6 +69,7 @@ import System.Directory
     removeFile,
     renameFile,
   )
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Unsafe (unsafePerformIO)
@@ -83,8 +85,11 @@ foreign import ccall safe "dynamic"
 data SomeTensorS e where
   SomeTensorS :: (Shape sh) => !(Tensor S sh e) -> SomeTensorS e
 
-someTensorSize :: SomeTensorS e -> Int
-someTensorSize (SomeTensorS (_ :: Tensor S sh e)) = size (Proxy @sh)
+someTensorDeclaredSize :: SomeTensorS e -> Int
+someTensorDeclaredSize (SomeTensorS (_ :: Tensor S sh e)) = size (Proxy @sh)
+
+someTensorActualSize :: (Storable e) => SomeTensorS e -> Int
+someTensorActualSize (SomeTensorS t) = VS.length (toStorableVector t)
 
 data CompiledPlan (ins :: [Type]) sh e = CompiledPlan
   { cpGraph :: !Graph,
@@ -93,7 +98,8 @@ data CompiledPlan (ins :: [Type]) sh e = CompiledPlan
     cpSourceC :: !String,
     cpKernel :: !RawKernelFn,
     cpScratch :: !(MVar [VSM.IOVector e]),
-    cpConsts :: ![ConstVec]
+    cpConsts :: ![ConstVec],
+    cpOutputSize :: !Int
   }
 
 data CachedLib = CachedLib
@@ -101,27 +107,111 @@ data CachedLib = CachedLib
     clFn :: !RawKernelFn
   }
 
+data JitConfig = JitConfig
+  { jcCC :: !String,
+    jcCFlags :: ![String],
+    jcLDFlags :: ![String],
+    jcCacheDir :: !FilePath,
+    jcArchFingerprint :: !String
+  }
+
 {-# NOINLINE jitCache #-}
-jitCache :: MVar (Map Word64 CachedLib)
+jitCache :: MVar (Map (Word64, Word64) CachedLib)
 jitCache = unsafePerformIO (newMVar Map.empty)
 
-compilerFlags :: [String]
-compilerFlags =
-  [ "-O3",
-    "-march=native",
-    "-ffast-math",
-    "-fopenmp",
-    "-shared",
-    "-fPIC"
-  ]
+{-# NOINLINE archFingerprintCache #-}
+archFingerprintCache :: MVar (Map (String, Bool) String)
+archFingerprintCache = unsafePerformIO (newMVar Map.empty)
 
-linkerFlags :: [String]
-linkerFlags = ["-lopenblas", "-lm"]
+defaultCFlags :: Bool -> [String]
+defaultCFlags useFastMath =
+  ["-O3", "-march=native"]
+    ++ ( if useFastMath
+           then ["-ffast-math"]
+           else ["-fno-math-errno", "-fno-trapping-math", "-fassociative-math"]
+       )
+    ++ ["-fopenmp", "-shared", "-fPIC"]
 
-fnv1a64 :: String -> Word64
-fnv1a64 = foldl' step 0xcbf29ce484222325
+defaultLDFlags :: [String]
+defaultLDFlags = ["-lopenblas", "-lm"]
+
+isTruthy :: Maybe String -> Bool
+isTruthy (Just s) = map toLower s `elem` ["1", "true", "yes", "on"]
+isTruthy Nothing = False
+
+getArchFingerprint :: String -> Bool -> IO String
+getArchFingerprint cc isNative =
+  modifyMVar archFingerprintCache $ \cache ->
+    case Map.lookup (cc, isNative) cache of
+      Just fp -> return (cache, fp)
+      Nothing -> do
+        ver <- probeCmd cc ["--version"]
+        tgt <- if isNative then probeCmd cc ["-march=native", "-Q", "--help=target"] else return ""
+        let fp = unlines [take 200 ver, tgt]
+        return (Map.insert (cc, isNative) fp cache, fp)
   where
-    step !h !c = (h `xor` fromIntegral (ord c)) * 0x100000001b3
+    probeCmd cmd args =
+      ( do
+          (ec, out, _) <- readProcessWithExitCode cmd args ""
+          return $ case ec of
+            ExitSuccess -> out
+            ExitFailure _ -> ""
+      )
+        `catch` (\(_ :: SomeException) -> return "")
+
+loadJitConfig :: IO JitConfig
+loadJitConfig = do
+  mHcc <- lookupEnv "HTENSOR_CC"
+  mCc <- lookupEnv "CC"
+  let cc = fromMaybe "gcc" (nonEmpty mHcc `orElse` nonEmpty mCc)
+  mCFlags <- lookupEnv "HTENSOR_CFLAGS"
+  mFastMath <- lookupEnv "HTENSOR_FAST_MATH"
+  let cflags = case nonEmpty mCFlags of
+        Just s -> words s
+        Nothing -> defaultCFlags (isTruthy mFastMath)
+  mLDFlags <- lookupEnv "HTENSOR_LDFLAGS"
+  let ldflags = case nonEmpty mLDFlags of
+        Just s -> words s
+        Nothing -> defaultLDFlags
+  mCacheDir <- lookupEnv "HTENSOR_CACHE_DIR"
+  cacheDir <- case nonEmpty mCacheDir of
+    Just d -> return d
+    Nothing -> getXdgDirectory XdgCache "htensor-jit"
+  fp <- getArchFingerprint cc ("-march=native" `elem` cflags)
+  return
+    JitConfig
+      { jcCC = cc,
+        jcCFlags = cflags,
+        jcLDFlags = ldflags,
+        jcCacheDir = cacheDir,
+        jcArchFingerprint = fp
+      }
+  where
+    nonEmpty (Just s) | not (null s) = Just s
+    nonEmpty _ = Nothing
+    orElse (Just x) _ = Just x
+    orElse Nothing y = y
+
+-- | 128-bit dual FNV-1a hash (byte-granularity, zero external dependencies).
+hash128 :: String -> (Word64, Word64)
+hash128 = foldl' stepChar (0xcbf29ce484222325, 0x84222325cbf29ce4)
+  where
+    stepChar (!h1, !h2) c =
+      let cp = fromIntegral (ord c) :: Word64
+          b0 = cp .&. 0xff
+          b1 = (cp `shiftR` 8) .&. 0xff
+          step1 (!a, !b) byte =
+            ( (a `xor` byte) * 0x100000001b3,
+              (b `xor` (byte `xor` 0x9e)) * 0x100000001f7
+            )
+       in if cp < 256
+            then step1 (h1, h2) b0
+            else step1 (step1 (h1, h2) b0) b1
+
+padHex16 :: Word64 -> String
+padHex16 w =
+  let s = showHex w ""
+   in replicate (16 - length s) '0' ++ s
 
 sanitizeTag :: String -> String
 sanitizeTag = filter isAlphaNum
@@ -129,19 +219,28 @@ sanitizeTag = filter isAlphaNum
 removeIfExists :: FilePath -> IO ()
 removeIfExists p = do
   ex <- doesFileExist p
-  if ex then removeFile p else return ()
+  when ex (removeFile p)
 
 compileAndLoadC :: String -> IO RawKernelFn
 compileAndLoadC src = do
-  let cacheKey = unlines (compilerFlags ++ linkerFlags) ++ "\n" ++ src
-      h = fnv1a64 cacheKey
+  cfg <- loadJitConfig
+  let cacheKey =
+        unlines
+          ( [jcCC cfg, jcArchFingerprint cfg]
+              ++ jcCFlags cfg
+              ++ ["--"]
+              ++ jcLDFlags cfg
+          )
+          ++ "\n"
+          ++ src
+      h@(h1, h2) = hash128 cacheKey
   modifyMVar jitCache $ \cache ->
     case Map.lookup h cache of
       Just lib -> return (cache, clFn lib)
       Nothing -> do
-        cacheDir <- getXdgDirectory XdgCache "htensor-jit"
+        let cacheDir = jcCacheDir cfg
         createDirectoryIfMissing True cacheDir
-        let tag = showHex h ""
+        let tag = padHex16 h1 ++ padHex16 h2
             soPath = cacheDir </> ("htensor_" ++ tag ++ ".so")
         exists <- doesFileExist soPath
         unless exists $ do
@@ -150,10 +249,10 @@ compileAndLoadC src = do
           let uniq = show pid ++ "_" ++ sanitizeTag (show tid)
               tmpC = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".c")
               tmpSo = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".so.tmp")
-              args = compilerFlags ++ [tmpC, "-o", tmpSo] ++ linkerFlags
+              args = jcCFlags cfg ++ [tmpC, "-o", tmpSo] ++ jcLDFlags cfg
           writeFile tmpC src
           let cleanup = removeIfExists tmpC >> removeIfExists tmpSo
-          (ec, _out, err) <- readProcessWithExitCode "gcc" args "" `onException` cleanup
+          (ec, _out, err) <- readProcessWithExitCode (jcCC cfg) args "" `onException` cleanup
           case ec of
             ExitSuccess -> do
               renameFile tmpSo soPath `onException` cleanup
@@ -161,7 +260,9 @@ compileAndLoadC src = do
             ExitFailure code -> do
               cleanup
               error $
-                "CPU JIT compilation failed (gcc exit "
+                "CPU JIT compilation failed ("
+                  ++ jcCC cfg
+                  ++ " exit "
                   ++ show code
                   ++ "):\n"
                   ++ err
@@ -193,13 +294,13 @@ emitCGraph g mp =
       outNode = lastNode (gNodes g) (gOutput g)
       bodyStmts = concatMap (emitNodeC dt ty nodePtr locOf) (gNodes g)
       copyOutStmt =
-        if mpOutputNeedsCopy mp
+        if mpOutputNeedsCopy mp && nodeSize outNode > 0
           then
             [ "  memcpy(output, "
                 ++ nodePtr (gOutput g)
                 ++ ", (size_t)"
                 ++ show (nodeSize outNode)
-                ++ " * sizeof("
+                ++ "ULL * sizeof("
                 ++ ty
                 ++ "));"
             ]
@@ -243,14 +344,15 @@ lastNode nodes nid =
     (n : _) -> n
     [] -> error ("emitCGraph: missing output node " ++ show nid)
 
-emitScalarC :: DType -> ScalarOp -> String
-emitScalarC dt = go
+emitScalarC :: DType -> (Int -> String) -> ScalarOp -> String
+emitScalarC dt argExpr = go
   where
     ty = cTypeName dt
     fn = cMathFn dt
     go s = case s of
       SLit x -> cLiteral dt x
-      SArg i -> "a" ++ show i ++ "[i]"
+      SArg i -> argExpr i
+      SLocal k -> "t" ++ show k
       SNeg a -> "(-(" ++ go a ++ "))"
       SAbs a -> case dt of
         I64 -> "llabs(" ++ go a ++ ")"
@@ -275,6 +377,16 @@ emitScalarC dt = go
         I64 -> "htensor_imin64(" ++ go a ++ ", " ++ go b ++ ")"
         _ -> fn "fmin" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
 
+emitBlockBodyC :: DType -> String -> String -> (Int -> String) -> String -> ScalarBlock -> [String]
+emitBlockBodyC dt ty indent argExpr dstElem (ScalarBlock bs res) =
+  [ indent ++ "const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarC dt argExpr e ++ ";"
+  | (k, e) <- zip [0 :: Int ..] bs
+  ]
+    ++ [indent ++ dstElem ++ " = " ++ emitScalarC dt argExpr res ++ ";"]
+
+has2DBroadcast :: [(NodeId, AccessMode)] -> Bool
+has2DBroadcast = any (\(_, m) -> case m of AccessBroadcastRow _ -> True; AccessBroadcastCol _ -> True; _ -> False)
+
 emitNodeC :: DType -> String -> (NodeId -> String) -> (NodeId -> BufferLoc) -> IRNode -> [String]
 emitNodeC dt ty nodePtr _locOf n =
   let dst = nodePtr (nodeId n)
@@ -284,25 +396,86 @@ emitNodeC dt ty nodePtr _locOf n =
         OpInput _ -> []
         OpConst _ -> []
         OpReshape _ -> []
-        OpElementwise xs sop ->
-          let argDecls =
+        OpElementwise _ _ | sz == 0 -> []
+        OpElementwise xs blk ->
+          let ompThresh = if blockHasTranscendental blk then 16384 else 65536
+              argDecls =
                 [ "    const " ++ ty ++ "* restrict a" ++ show i ++ " = " ++ nodePtr dep ++ ";"
-                | (i, dep) <- zip [0 :: Int ..] xs
+                | (i, (dep, _)) <- zip [0 :: Int ..] xs
                 ]
-              pragma =
-                if sz >= 16384
-                  then "    #pragma omp parallel for simd schedule(static)"
-                  else "    #pragma omp simd"
-              exprC = emitScalarC dt sop
-           in [ "  { /* %" ++ nidStr ++ " elementwise */" ]
-                ++ argDecls
-                ++ [ "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
-                     pragma,
-                     "    for (int i = 0; i < " ++ show sz ++ "; ++i) {",
-                     "      dst[i] = " ++ exprC ++ ";",
-                     "    }",
-                     "  }"
-                   ]
+              scalarHoists =
+                [ "    const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[0];"
+                | (i, (_, AccessScalar)) <- zip [0 :: Int ..] xs
+                ]
+           in case nodeDims n of
+                [m, n']
+                  | has2DBroadcast xs ->
+                      let ompOuter =
+                            if sz >= ompThresh
+                              then "    #pragma omp parallel for schedule(static)"
+                              else ""
+                          colHoists =
+                            concat
+                              [ case mode of
+                                  AccessBroadcastRow _ ->
+                                    ["      const " ++ ty ++ " b" ++ show i ++ " = a" ++ show i ++ "[j];"]
+                                  AccessLinear ->
+                                    ["      const " ++ ty ++ "* restrict c" ++ show i ++ " = a" ++ show i ++ " + j * (size_t)" ++ show m ++ "ULL;"]
+                                  _ -> []
+                              | (i, (_, mode)) <- zip [0 :: Int ..] xs
+                              ]
+                          argExpr2D i = case snd (xs !! i) of
+                            AccessLinear -> "c" ++ show i ++ "[i]"
+                            AccessScalar -> "s" ++ show i
+                            AccessBroadcastRow _ -> "b" ++ show i
+                            AccessBroadcastCol _ -> "a" ++ show i ++ "[i]"
+                          innerBody = emitBlockBodyC dt ty "        " argExpr2D "dst_col[i]" blk
+                       in ["  { /* %" ++ nidStr ++ " elementwise (2D fused broadcast) */"]
+                            ++ argDecls
+                            ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
+                            ++ scalarHoists
+                            ++ [ ompOuter,
+                                 "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
+                                 "      " ++ ty ++ "* restrict dst_col = dst + j * (size_t)" ++ show m ++ "ULL;"
+                               ]
+                            ++ colHoists
+                            ++ [ "      #pragma omp simd",
+                                 "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {"
+                               ]
+                            ++ innerBody
+                            ++ [ "      }",
+                                 "    }",
+                                 "  }"
+                               ]
+                _ ->
+                  let pragma =
+                        if sz >= ompThresh
+                          then "    #pragma omp parallel for simd schedule(static)"
+                          else "    #pragma omp simd"
+                      argExpr1D i = case snd (xs !! i) of
+                        AccessLinear -> "a" ++ show i ++ "[i]"
+                        AccessScalar -> "s" ++ show i
+                        AccessBroadcastRow m -> "a" ++ show i ++ "[i / (size_t)" ++ show m ++ "ULL]"
+                        AccessBroadcastCol m -> "a" ++ show i ++ "[i % (size_t)" ++ show m ++ "ULL]"
+                      loopBody = emitBlockBodyC dt ty "      " argExpr1D "dst[i]" blk
+                   in ["  { /* %" ++ nidStr ++ " elementwise */"]
+                        ++ argDecls
+                        ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
+                        ++ scalarHoists
+                        ++ [ pragma,
+                             "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {"
+                           ]
+                        ++ loopBody
+                        ++ [ "    }",
+                             "  }"
+                           ]
+        OpMatMul _ _ _ _ m p n'
+          | m == 0 || n' == 0 -> []
+          | p == 0 ->
+              [ "  { /* %" ++ nidStr ++ " zero-k gemm */",
+                "    memset(" ++ dst ++ ", 0, (size_t)" ++ show (m * n') ++ "ULL * sizeof(" ++ ty ++ "));",
+                "  }"
+              ]
         OpMatMul a ta b tb m p n' ->
           let aPtr = nodePtr a
               bPtr = nodePtr b
@@ -317,8 +490,8 @@ emitNodeC dt ty nodePtr _locOf n =
               lda = if ta then p else m
               ldb = if tb then n' else p
               ldc = m
-              aElem = if ta then "A[k + " ++ show p ++ " * i]" else "A[i + " ++ show m ++ " * k]"
-              bElem = if tb then "B[j + " ++ show n' ++ " * k]" else "B[k + " ++ show p ++ " * j]"
+              aElem = if ta then "A[k + (size_t)" ++ show p ++ "ULL * i]" else "A[i + (size_t)" ++ show m ++ "ULL * k]"
+              bElem = if tb then "B[j + (size_t)" ++ show n' ++ "ULL * k]" else "B[k + (size_t)" ++ show p ++ "ULL * j]"
               ompGemm =
                 if flops >= 65536
                   then "    #pragma omp parallel for schedule(static)"
@@ -363,120 +536,146 @@ emitNodeC dt ty nodePtr _locOf n =
                     "    const " ++ ty ++ "* restrict B = " ++ bPtr ++ ";",
                     "    " ++ ty ++ "* restrict C = " ++ dst ++ ";",
                     ompGemm,
-                    "    for (int j = 0; j < " ++ show n' ++ "; ++j) {",
-                    "      for (int i = 0; i < " ++ show m ++ "; ++i) {",
+                    "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
+                    "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {",
                     "        " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
                     "        #pragma omp simd reduction(+:acc)",
-                    "        for (int k = 0; k < " ++ show p ++ "; ++k) {",
+                    "        for (size_t k = 0; k < (size_t)" ++ show p ++ "ULL; ++k) {",
                     "          acc += " ++ aElem ++ " * " ++ bElem ++ ";",
                     "        }",
-                    "        C[i + " ++ show m ++ " * j] = acc;",
+                    "        C[i + (size_t)" ++ show m ++ "ULL * j] = acc;",
                     "      }",
                     "    }",
                     "  }"
                   ]
+        OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
         OpBroadcastRow x m n' ->
           let ompB =
-                if m * n' >= 16384
+                if m * n' >= 65536
                   then "    #pragma omp parallel for schedule(static)"
                   else ""
            in [ "  { /* %" ++ nidStr ++ " broadcast_row */",
                 "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
                 "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                 ompB,
-                "    for (int j = 0; j < " ++ show n' ++ "; ++j) {",
+                "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
                 "      const " ++ ty ++ " val = src[j];",
-                "      " ++ ty ++ "* restrict col = dst + (size_t)j * " ++ show m ++ ";",
+                "      " ++ ty ++ "* restrict col = dst + j * (size_t)" ++ show m ++ "ULL;",
                 "      #pragma omp simd",
-                "      for (int i = 0; i < " ++ show m ++ "; ++i) {",
+                "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {",
                 "        col[i] = val;",
                 "      }",
                 "    }",
                 "  }"
               ]
+        OpBroadcastCol _ m n' | m == 0 || n' == 0 -> []
         OpBroadcastCol x m n' ->
           let ompB =
-                if m * n' >= 16384
+                if m * n' >= 65536
                   then "    #pragma omp parallel for schedule(static)"
                   else ""
            in [ "  { /* %" ++ nidStr ++ " broadcast_col */",
                 "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
                 "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                 ompB,
-                "    for (int j = 0; j < " ++ show n' ++ "; ++j) {",
-                "      memcpy(dst + (size_t)j * " ++ show m ++ ", src, (size_t)" ++ show m ++ " * sizeof(" ++ ty ++ "));",
+                "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
+                "      memcpy(dst + j * (size_t)" ++ show m ++ "ULL, src, (size_t)" ++ show m ++ "ULL * sizeof(" ++ ty ++ "));",
                 "    }",
                 "  }"
               ]
+        OpBroadcastScalar _ len | len == 0 -> []
+        OpBroadcastScalar x len ->
+          let pragma =
+                if len >= 65536
+                  then "    #pragma omp parallel for simd schedule(static)"
+                  else "    #pragma omp simd"
+           in [ "  { /* %" ++ nidStr ++ " broadcast_scalar */",
+                "    const " ++ ty ++ " val = (" ++ nodePtr x ++ ")[0];",
+                "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
+                pragma,
+                "    for (size_t i = 0; i < (size_t)" ++ show len ++ "ULL; ++i) {",
+                "      dst[i] = val;",
+                "    }",
+                "  }"
+              ]
+        OpTranspose _ m n' | m == 0 || n' == 0 -> []
         OpTranspose x m n' ->
           let srcPtr = nodePtr x
               ompLine =
-                if m * n' >= 16384
+                if m * n' >= 65536
                   then "    #pragma omp parallel for collapse(2) schedule(static)"
                   else ""
            in [ "  { /* %" ++ nidStr ++ " transpose */",
                 "    const " ++ ty ++ "* restrict src = " ++ srcPtr ++ ";",
                 "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
-                "    const int BLK = 32;",
+                "    const size_t BLK = 32;",
                 ompLine,
-                "    for (int jb = 0; jb < " ++ show n' ++ "; jb += BLK) {",
-                "      for (int ib = 0; ib < " ++ show m ++ "; ib += BLK) {",
-                "        int jend = jb + BLK < " ++ show n' ++ " ? jb + BLK : " ++ show n' ++ ";",
-                "        int iend = ib + BLK < " ++ show m ++ " ? ib + BLK : " ++ show m ++ ";",
-                "        for (int j = jb; j < jend; ++j) {",
-                "          for (int i = ib; i < iend; ++i) {",
-                "            dst[j + " ++ show n' ++ " * i] = src[i + " ++ show m ++ " * j];",
+                "    for (size_t jb = 0; jb < (size_t)" ++ show n' ++ "ULL; jb += BLK) {",
+                "      for (size_t ib = 0; ib < (size_t)" ++ show m ++ "ULL; ib += BLK) {",
+                "        size_t jend = jb + BLK < (size_t)" ++ show n' ++ "ULL ? jb + BLK : (size_t)" ++ show n' ++ "ULL;",
+                "        size_t iend = ib + BLK < (size_t)" ++ show m ++ "ULL ? ib + BLK : (size_t)" ++ show m ++ "ULL;",
+                "        for (size_t j = jb; j < jend; ++j) {",
+                "          for (size_t i = ib; i < iend; ++i) {",
+                "            dst[j + (size_t)" ++ show n' ++ "ULL * i] = src[i + (size_t)" ++ show m ++ "ULL * j];",
                 "          }",
                 "        }",
                 "      }",
                 "    }",
                 "  }"
               ]
+        OpRow _ _ _ n' | n' == 0 -> []
         OpRow x rowIdx m n' ->
           [ "  { /* %" ++ nidStr ++ " row */",
             "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
             "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
             "    #pragma omp simd",
-            "    for (int j = 0; j < " ++ show n' ++ "; ++j) {",
-            "      dst[j] = src[" ++ show rowIdx ++ " + " ++ show m ++ " * j];",
+            "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
+            "      dst[j] = src[(size_t)" ++ show rowIdx ++ "ULL + (size_t)" ++ show m ++ "ULL * j];",
             "    }",
             "  }"
           ]
+        OpCol _ _ m _ | m == 0 -> []
         OpCol x colIdx m _n' ->
           [ "  { /* %" ++ nidStr ++ " col */",
             "    memcpy("
               ++ dst
               ++ ", "
               ++ nodePtr x
-              ++ " + "
+              ++ " + (size_t)"
               ++ show (m * colIdx)
-              ++ ", (size_t)"
+              ++ "ULL, (size_t)"
               ++ show m
-              ++ " * sizeof("
+              ++ "ULL * sizeof("
               ++ ty
               ++ "));",
             "  }"
           ]
+        OpDiag _ n' | n' == 0 -> []
         OpDiag x n' ->
           [ "  { /* %" ++ nidStr ++ " diag */",
             "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
             "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
             "    #pragma omp simd",
-            "    for (int i = 0; i < " ++ show n' ++ "; ++i) {",
-            "      dst[i] = src[i + " ++ show n' ++ " * i];",
+            "    for (size_t i = 0; i < (size_t)" ++ show n' ++ "ULL; ++i) {",
+            "      dst[i] = src[i + (size_t)" ++ show n' ++ "ULL * i];",
             "    }",
+            "  }"
+          ]
+        OpSumAll _ 0 ->
+          [ "  { /* %" ++ nidStr ++ " sum_all (empty) */",
+            "    (" ++ dst ++ ")[0] = " ++ cZeroLit dt ++ ";",
             "  }"
           ]
         OpSumAll x len ->
           let pragma =
-                if len >= 16384
+                if len >= 65536
                   then "    #pragma omp parallel for reduction(+:acc) schedule(static)"
                   else "    #pragma omp simd reduction(+:acc)"
            in [ "  { /* %" ++ nidStr ++ " sum_all */",
                 "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
                 "    " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
                 pragma,
-                "    for (int i = 0; i < " ++ show len ++ "; ++i) {",
+                "    for (size_t i = 0; i < (size_t)" ++ show len ++ "ULL; ++i) {",
                 "      acc += src[i];",
                 "    }",
                 "    (" ++ dst ++ ")[0] = acc;",
@@ -489,6 +688,7 @@ compileRaw arr = do
   let rawG = lowerTensor arr
       (optG, plan, stats) = optimizeGraph rawG
       srcC = emitCGraph optG plan
+      outSz = nodeSize (lastNode (gNodes optG) (gOutput optG))
   fn <- compileAndLoadC srcC
   scratches <- mapM VSM.new (mpSlotSizes plan)
   scratchLock <- newMVar scratches
@@ -500,7 +700,8 @@ compileRaw arr = do
         cpSourceC = srcC,
         cpKernel = fn,
         cpScratch = scratchLock,
-        cpConsts = gConsts optG
+        cpConsts = gConsts optG,
+        cpOutputSize = outSz
       }
 
 compile0 :: (TensorScalar e, Shape sh) => Tensor E sh e -> IO (CompiledPlan '[] sh e)
@@ -558,7 +759,17 @@ withPtrArrayOrNull :: [Ptr ()] -> (Ptr (Ptr ()) -> IO a) -> IO a
 withPtrArrayOrNull [] cont = cont nullPtr
 withPtrArrayOrNull ps cont = withArray ps cont
 
-validateInputs :: Graph -> [SomeTensorS e] -> IO ()
+rangesOverlap :: Ptr () -> Int -> Ptr () -> Int -> Bool
+rangesOverlap p1 len1 p2 len2
+  | len1 <= 0 || len2 <= 0 = False
+  | otherwise =
+      let a1 = ptrToWordPtr p1
+          b1 = a1 + fromIntegral len1
+          a2 = ptrToWordPtr p2
+          b2 = a2 + fromIntegral len2
+       in a1 < b2 && a2 < b1
+
+validateInputs :: (Storable e) => Graph -> [SomeTensorS e] -> IO ()
 validateInputs g inputs = do
   let expected = gNumInputs g
   unless (length inputs >= expected) $
@@ -567,29 +778,46 @@ validateInputs g inputs = do
         ++ show expected
         ++ " inputs, got "
         ++ show (length inputs)
-  forM_ (IM.toList (gInputSizes g)) $ \(slot, reqSz) ->
-    let actualSz = someTensorSize (inputs !! slot)
-     in unless (actualSz == reqSz) $
+  forM_ (IM.toList (gInputShapes g)) $ \(slot, reqDims) ->
+    let reqSz = product reqDims
+        inp = inputs !! slot
+        declaredSz = someTensorDeclaredSize inp
+        actualSz = someTensorActualSize inp
+     in unless (declaredSz == reqSz && actualSz == reqSz) $
           error $
             "Data.Tensor.Compiler.CPU.runNIntoPtr: input slot "
               ++ show slot
               ++ " size mismatch (expected "
               ++ show reqSz
-              ++ ", got "
+              ++ " for shape "
+              ++ show reqDims
+              ++ ", got declared="
+              ++ show declaredSz
+              ++ ", actual="
               ++ show actualSz
               ++ ")"
 
-runNIntoPtr :: (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> Ptr e -> IO ()
+runNIntoPtr :: forall ins sh e. (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> Ptr e -> IO ()
 runNIntoPtr plan inputs outPtr = do
   validateInputs (cpGraph plan) inputs
+  let elemBytes = sizeOf (undefined :: e)
+      outBytes = cpOutputSize plan * elemBytes
+      outRaw = castPtr outPtr
   withMVar (cpScratch plan) $ \scratches ->
-    withInputPtrs inputs $ \inPtrs ->
+    withInputPtrs inputs $ \inPtrs -> do
+      forM_ (zip [0 :: Int ..] (zip inPtrs inputs)) $ \(slot, (inPtr, inp)) ->
+        let inBytes = someTensorActualSize inp * elemBytes
+         in when (rangesOverlap outRaw outBytes inPtr inBytes) $
+              error $
+                "Data.Tensor.Compiler.CPU.runNIntoPtr: output buffer overlaps input slot "
+                  ++ show slot
+                  ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
       withConstPtrs (cpConsts plan) $ \cPtrs ->
         withScratchPtrs scratches $ \sPtrs ->
           withPtrArrayOrNull inPtrs $ \inArr ->
             withPtrArrayOrNull cPtrs $ \cArr ->
               withPtrArrayOrNull sPtrs $ \sArr ->
-                cpKernel plan inArr cArr sArr (castPtr outPtr)
+                cpKernel plan inArr cArr sArr outRaw
 
 runN :: forall ins sh e. (Shape sh, Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> IO (Tensor S sh e)
 runN plan inputs = do

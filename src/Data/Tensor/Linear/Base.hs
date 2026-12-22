@@ -18,12 +18,15 @@ module Data.Tensor.Linear.Base
     cv2rv,
     rv2v,
     cv2v,
+    fromRowMajor,
   )
 where
 
+import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import Data.Tensor.Source
-import GHC.TypeLits (KnownNat)
+import qualified Data.Vector as V
+import GHC.TypeLits (KnownNat, natVal)
 
 type Scalar r e = Tensor r Z e
 
@@ -58,3 +61,17 @@ rv2v = unsafeReshape
 {-# INLINE cv2v #-}
 cv2v :: (TensorRepr r, KnownNat m) => CVector r m e -> Vector r m e
 cv2v = unsafeReshape
+
+-- | Construct a column-major 'Matrix' from a row-major flat list of length @m * n@.
+{-# INLINE fromRowMajor #-}
+fromRowMajor ::
+  forall r m n e.
+  (Source r e, KnownNat m, KnownNat n) =>
+  [e] ->
+  Matrix r m n e
+fromRowMajor xs =
+  let m = fromIntegral (natVal (Proxy @m))
+      n = fromIntegral (natVal (Proxy @n))
+      elems = exactList "Data.Tensor.Linear.Base.fromRowMajor" (m * n) (shapeToString (Proxy @(m >< n >< Z))) xs
+      vec = V.fromListN (m * n) elems
+   in generate $ \(i :. j :. Z) -> vec `V.unsafeIndex` (i * n + j)

@@ -51,7 +51,10 @@ instance U.Unbox e => Source U e where
 
   {-# INLINE fromList #-}
   fromList :: forall sh. (Shape sh) => [e] -> Tensor U sh e
-  fromList xs = TUnbox @sh (U.fromList xs)
+  fromList xs =
+    let n = size (Proxy @sh)
+        elems = exactList "Data.Tensor.Source.Unbox.fromList" n (shapeToString (Proxy @sh)) xs
+     in TUnbox @sh (U.fromListN n elems)
 
   {-# INLINE generate #-}
   generate :: forall sh. (Shape sh) => (Index sh -> e) -> Tensor U sh e

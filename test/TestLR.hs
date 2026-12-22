@@ -11,6 +11,7 @@ import Data.Tensor.Shape
 import Data.Tensor.Source
 import Data.Tensor.Source.Storable
 import GHC.TypeLits (KnownNat)
+import Test.Hspec
 
 sigmoid :: Floating a => a -> a
 sigmoid x = 1 / (1 + exp (-x))
@@ -64,7 +65,7 @@ train iters rate wb0 x' y = do
       wb' <- run3 plan wb x' y
       go (k - 1) wb' plan
 
--- Watermelon dataset (17 samples x 3 features including bias column)
+-- Watermelon 3.0a dataset (17 samples x 3 features: density, sugar_rate, bias=1)
 trainX :: [Double]
 trainX =
   [ 0.697, 0.460, 1,
@@ -94,12 +95,19 @@ trainWB = [0, 0, 0]
 
 testLR :: IO ()
 testLR = do
-  let trainX' = fromList trainX :: Matrix S 17 3 Double
+  let trainX' = fromRowMajor trainX :: Matrix S 17 3 Double
       trainY' = fromList trainY :: Vector S 17 Double
       wb0 = fromList trainWB :: Vector S 3 Double
-  r <- train 80000 0.01 wb0 trainX' trainY'
+  loss0 <- loss wb0 trainX' trainY'
+  r <- train 20000 0.05 wb0 trainX' trainY'
   lossr <- loss r trainX' trainY'
-  print lossr
   pr <- predict r trainX'
-  print r
-  print pr
+  lossr `shouldSatisfy` (< loss0 - 2.0)
+  let correct =
+        length
+          [ ()
+          | i <- [0 .. 16],
+            let predLabel = if pr ! (i :. 0 :. Z) >= 0.5 then 1.0 else 0.0,
+            predLabel == (trainY' ! (i :. Z))
+          ]
+  correct `shouldSatisfy` (>= 11)

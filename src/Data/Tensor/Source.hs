@@ -18,6 +18,7 @@ module Data.Tensor.Source
     Source (..),
     zeroTensor,
     oneTensor,
+    exactList,
   )
 where
 
@@ -72,3 +73,16 @@ zeroTensor = repeatTensor 0
 {-# INLINE oneTensor #-}
 oneTensor :: (Fillable r e, Num e, Shape sh) => Tensor r sh e
 oneTensor = repeatTensor 1
+
+exactList :: String -> Int -> String -> [e] -> [e]
+exactList fn n shStr xs =
+  let (prefix, rest) = splitAt n xs
+   in if length prefix == n && null rest
+        then prefix
+        else
+          error $
+            fn
+              ++ ": expected exactly "
+              ++ show n
+              ++ " elements for shape "
+              ++ shStr

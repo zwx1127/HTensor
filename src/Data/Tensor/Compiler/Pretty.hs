@@ -1,6 +1,7 @@
 module Data.Tensor.Compiler.Pretty
   ( prettyGraph,
     prettyScalar,
+    prettyScalarBlock,
     prettyMemoryPlan,
     prettyOptReport,
   )
@@ -19,6 +20,7 @@ prettyScalar s = case s of
   SLit (LitFloat x) -> show x
   SLit (LitInt n) -> show n
   SArg i -> "a" ++ show i
+  SLocal i -> "t" ++ show i
   SNeg a -> "(-" ++ prettyScalar a ++ ")"
   SAbs a -> "abs(" ++ prettyScalar a ++ ")"
   SSignum a -> "sign(" ++ prettyScalar a ++ ")"
@@ -36,19 +38,35 @@ prettyScalar s = case s of
   SMax a b -> "max(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
   SMin a b -> "min(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
 
+prettyScalarBlock :: ScalarBlock -> String
+prettyScalarBlock (ScalarBlock [] res) = prettyScalar res
+prettyScalarBlock (ScalarBlock bs res) =
+  "let "
+    ++ intercalate "; " ["t" ++ show i ++ " = " ++ prettyScalar e | (i, e) <- zip [0 :: Int ..] bs]
+    ++ " in "
+    ++ prettyScalar res
+
+prettyAccess :: (NodeId, AccessMode) -> String
+prettyAccess (nid, mode) = case mode of
+  AccessLinear -> "%" ++ show nid
+  AccessScalar -> "%" ++ show nid ++ "[0]"
+  AccessBroadcastRow m -> "%" ++ show nid ++ "[bcast_row/" ++ show m ++ "]"
+  AccessBroadcastCol m -> "%" ++ show nid ++ "[bcast_col%" ++ show m ++ "]"
+
 prettyNodeOp :: NodeOp -> String
 prettyNodeOp op = case op of
   OpInput k -> "input[" ++ show k ++ "]"
   OpConst k -> "const[" ++ show k ++ "]"
-  OpElementwise xs sop ->
+  OpElementwise xs blk ->
     "fused_ew(["
-      ++ intercalate ", " (map (\i -> "%" ++ show i) xs)
+      ++ intercalate ", " (map prettyAccess xs)
       ++ "], "
-      ++ prettyScalar sop
+      ++ prettyScalarBlock blk
       ++ ")"
   OpTranspose x m n -> "transpose(%" ++ show x ++ ", " ++ show m ++ "x" ++ show n ++ ")"
   OpBroadcastRow x m n -> "broadcast_row(%" ++ show x ++ " -> " ++ show m ++ "x" ++ show n ++ ")"
   OpBroadcastCol x m n -> "broadcast_col(%" ++ show x ++ " -> " ++ show m ++ "x" ++ show n ++ ")"
+  OpBroadcastScalar x sz -> "broadcast_scalar(%" ++ show x ++ ", len=" ++ show sz ++ ")"
   OpReshape x -> "reshape(%" ++ show x ++ ")"
   OpMatMul a ta b tb m p n ->
     "matmul(%"

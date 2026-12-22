@@ -51,7 +51,10 @@ instance Source V e where
 
   {-# INLINE fromList #-}
   fromList :: forall sh. (Shape sh) => [e] -> Tensor V sh e
-  fromList xs = TVector @sh (V.fromList xs)
+  fromList xs =
+    let n = size (Proxy @sh)
+        elems = exactList "Data.Tensor.Source.Vector.fromList" n (shapeToString (Proxy @sh)) xs
+     in TVector @sh (V.fromListN n elems)
 
   {-# INLINE generate #-}
   generate :: forall sh. (Shape sh) => (Index sh -> e) -> Tensor V sh e

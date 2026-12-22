@@ -122,14 +122,15 @@ intGemmKernel ty =
     ""
   ]
 
-emitScalarCUDA :: DType -> ScalarOp -> String
-emitScalarCUDA dt = go
+emitScalarCUDA :: DType -> (Int -> String) -> ScalarOp -> String
+emitScalarCUDA dt argExpr = go
   where
     ty = cTypeName dt
     fn = cMathFn dt
     go s = case s of
       SLit x -> cLiteral dt x
-      SArg i -> "a" ++ show i ++ "[i]"
+      SArg i -> argExpr i
+      SLocal k -> "t" ++ show k
       SNeg a -> "(-(" ++ go a ++ "))"
       SAbs a -> case dt of
         I64 -> "llabs(" ++ go a ++ ")"
@@ -189,23 +190,34 @@ sumAllKernel dt ty =
 
 emitDeviceKernel :: DType -> String -> IRNode -> [String]
 emitDeviceKernel dt ty n = case nodeOp n of
-  OpElementwise xs sop ->
+  OpElementwise xs (ScalarBlock bs res) ->
     let params =
           [ "const " ++ ty ++ "* __restrict__ a" ++ show i
           | (i, _) <- zip [0 :: Int ..] xs
           ]
             ++ [ty ++ "* __restrict__ dst", "int n"]
         kName = "htensor_fused_ew_" ++ show (nodeId n)
-        exprC = emitScalarCUDA dt sop
+        argExpr i = case snd (xs !! i) of
+          AccessLinear -> "a" ++ show i ++ "[i]"
+          AccessScalar -> "a" ++ show i ++ "[0]"
+          AccessBroadcastRow m -> "a" ++ show i ++ "[i / " ++ show m ++ "]"
+          AccessBroadcastCol m -> "a" ++ show i ++ "[i % " ++ show m ++ "]"
+        bindLines =
+          [ "    const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCUDA dt argExpr e ++ ";"
+          | (k, e) <- zip [0 :: Int ..] bs
+          ]
+        resLine = "    dst[i] = " ++ emitScalarCUDA dt argExpr res ++ ";"
      in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
           "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
           "  int stride = blockDim.x * gridDim.x;",
-          "  for (int i = idx; i < n; i += stride) {",
-          "    dst[i] = " ++ exprC ++ ";",
-          "  }",
-          "}",
-          ""
+          "  for (int i = idx; i < n; i += stride) {"
         ]
+          ++ bindLines
+          ++ [ resLine,
+               "  }",
+               "}",
+               ""
+             ]
   OpBroadcastRow _ m n' ->
     let kName = "htensor_bcast_row_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
@@ -219,6 +231,14 @@ emitDeviceKernel dt ty n = case nodeOp n of
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
           "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
           "  if (idx < " ++ show (m * n') ++ ") dst[idx] = src[idx % " ++ show m ++ "];",
+          "}",
+          ""
+        ]
+  OpBroadcastScalar _ len ->
+    let kName = "htensor_bcast_scalar_" ++ show (nodeId n)
+     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
+          "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
+          "  if (idx < " ++ show len ++ ") dst[idx] = src[0];",
           "}",
           ""
         ]
@@ -250,7 +270,7 @@ emitHostLaunch dt ty nodePtr n =
         OpConst _ -> []
         OpReshape _ -> []
         OpElementwise xs _ ->
-          let args = map nodePtr xs ++ [dst, show sz]
+          let args = map (nodePtr . fst) xs ++ [dst, show sz]
               blocks = max 1 (min 65535 ((sz + 255) `div` 256))
            in [ "  htensor_fused_ew_"
                   ++ nidStr
@@ -343,6 +363,18 @@ emitHostLaunch dt ty nodePtr n =
         OpBroadcastCol x m n' ->
           let blocks = max 1 ((m * n' + 255) `div` 256)
            in [ "  htensor_bcast_col_"
+                  ++ nidStr
+                  ++ "<<<"
+                  ++ show blocks
+                  ++ ", 256, 0, stream>>>("
+                  ++ nodePtr x
+                  ++ ", "
+                  ++ dst
+                  ++ ");"
+              ]
+        OpBroadcastScalar x len ->
+          let blocks = max 1 ((len + 255) `div` 256)
+           in [ "  htensor_bcast_scalar_"
                   ++ nidStr
                   ++ "<<<"
                   ++ show blocks

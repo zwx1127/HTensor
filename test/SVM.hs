@@ -17,6 +17,7 @@ import Data.Tensor.Source.Storable
 import qualified Data.Vector.Storable as VS
 import GHC.TypeLits (KnownNat, Nat, natVal)
 import System.Random
+import Test.Hspec
 
 -- Compute full m x m RBF kernel matrix K_{i,j} = exp(-gamma * ||x_i - x_j||^2)
 computeKernelMatrix ::
@@ -66,7 +67,8 @@ data SMOST (m :: Nat) a = SMOST
     b :: !a
   }
 
--- | Compiled SVM prediction: f(X_test) = K_cross * (alpha ⊙ y) + b
+-- | Compiled SVM prediction: f(X_test) = K_cross * (alpha ⊙ y) + broadcastScalar b.
+-- Passing @b@ as a runtime 'Scalar S' input avoids recompiling C kernels for new bias values.
 svm ::
   forall p m n a.
   (KnownNat p, KnownNat m, KnownNat n, TensorScalar a, Floating a) =>
@@ -79,29 +81,30 @@ svm ::
   IO (Vector S p a)
 svm gamma xTest xTrain yTrain alpha bVal = do
   let kCross = computeCrossKernel gamma xTest xTrain
-  plan <- compile3 $ \alphaE yE kE ->
+      bScalar = repeatTensor bVal :: Scalar S a
+  plan <- compile4 $ \alphaE yE kE bE ->
     let scores = cv2v (kE |*| cv (alphaE |⊙| yE))
-     in scores |+| repeatTensor bVal
-  run3 plan alpha yTrain kCross
+     in scores |+| broadcastScalar bE
+  run4 plan alpha yTrain kCross bScalar
 
 -- | SMO optimizer using precomputed kernel matrix and compiled decision score.
 smo ::
   forall m n a.
   (KnownNat m, KnownNat n, Ord a, TensorScalar a, Floating a) =>
+  StdGen ->
   Int ->
   Matrix S m n a ->
   Vector S m a ->
   a ->
   a ->
   IO (SMOST m a)
-smo steps trainX trainY gamma c = do
+smo g0 steps trainX trainY gamma c = do
   let kMat = computeKernelMatrix gamma trainX
       a0 = repeatTensor 0 :: Vector S m a
       mLen = fromIntegral (natVal (Proxy @m))
   -- Compile decision-score vector: scores = K * (a ⊙ y)
   scorePlan <- compile3 $ \kE aE yE ->
     cv2v (kE |*| cv (aE |⊙| yE))
-  g0 <- newStdGen
   go steps mLen kMat scorePlan g0 (SMOST a0 0)
   where
     clip l h v
@@ -136,19 +139,25 @@ smo steps trainX trainY gamma c = do
               h = if yi /= yj then min c (c + aj - ai) else min c (ai + aj)
               ajN = clip l h ajNU
               aiN = ai + yi * yj * (aj - ajN)
-              aNew =
-                fromStorableVector $
-                  VS.imap
-                    (\ix old -> if ix == i then aiN else if ix == j then ajN else old)
-                    (toStorableVector aVec)
-              biN = -ei - yi * kii * (aiN - ai) - yj * kij * (ajN - aj) + bVal
-              bjN = -ej - yi * kij * (aiN - ai) - yj * kjj * (ajN - aj) + bVal
-              bNew = (biN + bjN) / 2
-          go (k - 1) mLen kMat scorePlan g2 (SMOST aNew bNew)
+          if abs (ajN - aj) < 1e-6
+            then go (k - 1) mLen kMat scorePlan g2 st
+            else do
+              let aNew =
+                    fromStorableVector $
+                      VS.imap
+                        (\ix old -> if ix == i then aiN else if ix == j then ajN else old)
+                        (toStorableVector aVec)
+                  biN = -ei - yi * kii * (aiN - ai) - yj * kij * (ajN - aj) + bVal
+                  bjN = -ej - yi * kij * (aiN - ai) - yj * kjj * (ajN - aj) + bVal
+                  bNew
+                    | aiN > 0 && aiN < c = biN
+                    | ajN > 0 && ajN < c = bjN
+                    | otherwise = (biN + bjN) / 2
+              go (k - 1) mLen kMat scorePlan g2 (SMOST aNew bNew)
 
 trainX' :: Matrix S 17 2 Float
 trainX' =
-  fromList
+  fromRowMajor
     [ 0.697, 0.460,
       0.774, 0.376,
       0.634, 0.264,
@@ -175,8 +184,13 @@ testSVM :: IO ()
 testSVM = do
   let gamma = 5 :: Float
       c = 20 :: Float
-  SMOST {a = aN, b = bN} <- smo 20000 trainX' trainY' gamma c
-  print aN
-  print bN
+  SMOST {a = aN, b = bN} <- smo (mkStdGen 42) 15000 trainX' trainY' gamma c
   result <- svm gamma trainX' trainX' trainY' aN bN
-  print result
+  let correct =
+        length
+          [ ()
+          | i <- [0 .. 16],
+            let predLabel = if result ! (i :. Z) >= 0 then 1.0 else -1.0,
+            predLabel == (trainY' ! (i :. Z))
+          ]
+  correct `shouldSatisfy` (>= 14)

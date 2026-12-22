@@ -104,6 +104,32 @@ extractNeural :: CompiledNeural p m n a -> Neural m n a
 extractNeural (CNeural cl) = Neural (clLayer cl)
 extractNeural (c1 :~~: c2) = extractNeural c1 :~: extractNeural c2
 
+stepCompiledRoot ::
+  forall p m n a.
+  (KnownNat p, KnownNat m, KnownNat n, TensorScalar a, Floating a) =>
+  Matrix S p m a ->
+  Matrix S p n a ->
+  CompiledNeural p m n a ->
+  IO (CompiledNeural p m n a)
+stepCompiledRoot xIn y (CNeural cl) = do
+  let l = clLayer cl
+  e <- run4 (clBackwardEnd cl) xIn (w l) (b l) y
+  w' <- run3 (clUpdateW cl) (w l) e xIn
+  b' <- run2 (clUpdateB cl) (b l) e
+  let !l' = l {w = w', b = b'}
+  return (CNeural cl {clLayer = l'})
+stepCompiledRoot xIn y (CNeural cl :~~: rest) = do
+  let l = clLayer cl
+  zNext <- run3 (clForwardZ cl) xIn (w l) (b l)
+  aNext <- run1 (clActivate cl) zNext
+  (rest', e) <- stepCompiled (zNext, aNext) y rest
+  w' <- run3 (clUpdateW cl) (w l) e xIn
+  b' <- run2 (clUpdateB cl) (b l) e
+  let !l' = l {w = w', b = b'}
+  return (CNeural cl {clLayer = l'} :~~: rest')
+stepCompiledRoot _ _ ((_ :~~: _) :~~: _) =
+  error "Neural.stepCompiledRoot: left-nested (:~:) networks are not supported; associate to the right"
+
 stepCompiled ::
   forall p m n a.
   (KnownNat p, KnownNat m, KnownNat n, TensorScalar a, Floating a) =>
@@ -149,7 +175,7 @@ trainLoop totalSteps rate x y net = do
   where
     go 0 !cn = return cn
     go k !cn = do
-      (!cn', _) <- stepCompiled (x, x) y cn
+      !cn' <- stepCompiledRoot x y cn
       go (k - 1) cn'
 
 predict ::
