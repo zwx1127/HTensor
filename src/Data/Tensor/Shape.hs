@@ -1,16 +1,19 @@
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE EmptyDataDecls #-}
+{-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE NoStarIsType #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Shape where
 
@@ -24,6 +27,7 @@ import GHC.TypeLits
   ( KnownNat,
     Nat,
     natVal,
+    type (*),
   )
 
 infixr 5 ><
@@ -38,13 +42,17 @@ infixr 3 :.
 data m :. n = !m :. !n
   deriving (Show, Read, Eq, Ord)
 
+type family Size sh :: Nat where
+  Size Z = 1
+  Size (d >< sh) = d * Size sh
+
 class Shape sh where
   --   type Sh sh :: Type
   type Index sh :: Type
 
   rank :: Proxy sh -> Int
   size :: Proxy sh -> Int
-  --   toList :: Proxy sh -> [Int]
+  shapeDims :: Proxy sh -> [Int]
 
 
   toIndex :: Proxy sh -> Index sh -> Int
@@ -63,8 +71,8 @@ instance Shape Z where
   {-# INLINE [1] size #-}
   size _ = 1
 
-  --   {-# INLINE [1] toList #-}
-  --   toList _ = []
+  {-# INLINE [1] shapeDims #-}
+  shapeDims _ = []
 
   {-# INLINE [1] toIndex #-}
   toIndex _ Z = 0
@@ -90,10 +98,10 @@ instance (Shape sh, KnownNat d) => Shape ((d :: Nat) >< sh) where
     where
       dd = fromIntegral (natVal (Proxy @d))
 
-  --   {-# INLINE [1] toList #-}
-  --   toList _ = dd : (toList (Proxy @sh))
-  --     where
-  --       dd = fromIntegral (natVal (Proxy @d))
+  {-# INLINE [1] shapeDims #-}
+  shapeDims _ = dd : shapeDims (Proxy @sh)
+    where
+      dd = fromIntegral (natVal (Proxy @d))
 
   {-# INLINE [1] toIndex #-}
   toIndex _ (x :. xs) = x + dd * (toIndex (Proxy @sh) xs)
