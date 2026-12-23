@@ -1,35 +1,38 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.CPU
   ( CompiledPlan (..),
     SomeTensorS (..),
+    Compilable (..),
+    Runnable (..),
+    RunFn,
+    RunIntoFn,
+    envConfig,
     emitC,
+    emitCWith,
     emitCGraph,
-    compile0,
-    compile1,
-    compile2,
-    compile3,
-    compile4,
-    clonePlan,
+    emitCGraphWith,
+    compile,
+    compileWith,
+    run,
+    runInto,
     compute,
-    run0,
-    run1,
-    run2,
-    run3,
-    run4,
-    run0Into,
-    run1Into,
-    run2Into,
-    run3Into,
-    run4Into,
+    computeWith,
+    clonePlan,
     compileRaw,
+    compileRawWith,
     runN,
     runNInto,
     runNIntoPtr,
@@ -109,6 +112,7 @@ data CachedLib = CachedLib
 
 data JitConfig = JitConfig
   { jcCC :: !String,
+    jcCompile :: !CompileConfig,
     jcCFlags :: ![String],
     jcLDFlags :: ![String],
     jcCacheDir :: !FilePath,
@@ -123,14 +127,37 @@ jitCache = unsafePerformIO (newMVar Map.empty)
 archFingerprintCache :: MVar (Map (String, Bool) String)
 archFingerprintCache = unsafePerformIO (newMVar Map.empty)
 
-defaultCFlags :: Bool -> [String]
-defaultCFlags useFastMath =
+isFullFastMath :: MathFlags -> Bool
+isFullFastMath mf =
+  ignoreNaNs mf
+    && ignoreInfs mf
+    && ignoreSignedZeros mf
+    && allowReassoc mf
+    && allowFMA mf
+    && allowApproxMath mf
+
+mathFlagsToCFlags :: MathFlags -> [String]
+mathFlagsToCFlags mf
+  | isFullFastMath mf = ["-ffast-math"]
+  | otherwise =
+      [ if allowFMA mf then "-ffp-contract=fast" else "-ffp-contract=off",
+        "-fno-math-errno",
+        "-fno-trapping-math"
+      ]
+        ++ ["-fno-signed-zeros" | ignoreSignedZeros mf]
+        ++ ["-ffinite-math-only" | ignoreNaNs mf && ignoreInfs mf]
+        ++ ["-fassociative-math" | allowReassoc mf && ignoreSignedZeros mf]
+        ++ ["-freciprocal-math" | allowApproxMath mf]
+
+defaultCFlags :: MathFlags -> [String]
+defaultCFlags mf =
   ["-O3", "-march=native"]
-    ++ ( if useFastMath
-           then ["-ffast-math"]
-           else ["-fno-math-errno", "-fno-trapping-math", "-fassociative-math"]
-       )
+    ++ mathFlagsToCFlags mf
     ++ ["-fopenmp", "-shared", "-fPIC"]
+
+hasFastMathFlag :: [String] -> Bool
+hasFastMathFlag =
+  any (`elem` ["-ffast-math", "-Ofast", "-funsafe-math-optimizations", "-ffinite-math-only"])
 
 defaultLDFlags :: [String]
 defaultLDFlags = ["-lopenblas", "-lm"]
@@ -138,6 +165,23 @@ defaultLDFlags = ["-lopenblas", "-lm"]
 isTruthy :: Maybe String -> Bool
 isTruthy (Just s) = map toLower s `elem` ["1", "true", "yes", "on"]
 isTruthy Nothing = False
+
+-- | Resolve the default 'CompileConfig' from environment variables:
+-- @HTENSOR_MATH_MODE@ (@strict@ | @balanced@ | @fast@), @HTENSOR_FAST_MATH@, and @HTENSOR_CFLAGS@.
+envConfig :: IO CompileConfig
+envConfig = do
+  mMathMode <- lookupEnv "HTENSOR_MATH_MODE"
+  mFastMath <- lookupEnv "HTENSOR_FAST_MATH"
+  mCFlags <- lookupEnv "HTENSOR_CFLAGS"
+  let mf = case fmap (map toLower) mMathMode of
+        Just "strict" -> strictMath
+        Just "balanced" -> balancedMath
+        Just "fast" -> fastMath
+        _
+          | isTruthy mFastMath -> fastMath
+          | Just s <- mCFlags, not (null s), hasFastMathFlag (words s) -> fastMath
+          | otherwise -> balancedMath
+  return defaultConfig {mathFlags = mf}
 
 getArchFingerprint :: String -> Bool -> IO String
 getArchFingerprint cc isNative =
@@ -159,16 +203,16 @@ getArchFingerprint cc isNative =
       )
         `catch` (\(_ :: SomeException) -> return "")
 
-loadJitConfig :: IO JitConfig
-loadJitConfig = do
+loadJitConfig :: Maybe CompileConfig -> IO JitConfig
+loadJitConfig mCfgOverride = do
   mHcc <- lookupEnv "HTENSOR_CC"
   mCc <- lookupEnv "CC"
   let cc = fromMaybe "gcc" (nonEmpty mHcc `orElse` nonEmpty mCc)
+  compileCfg <- maybe envConfig return mCfgOverride
   mCFlags <- lookupEnv "HTENSOR_CFLAGS"
-  mFastMath <- lookupEnv "HTENSOR_FAST_MATH"
   let cflags = case nonEmpty mCFlags of
         Just s -> words s
-        Nothing -> defaultCFlags (isTruthy mFastMath)
+        Nothing -> defaultCFlags (mathFlags compileCfg)
   mLDFlags <- lookupEnv "HTENSOR_LDFLAGS"
   let ldflags = case nonEmpty mLDFlags of
         Just s -> words s
@@ -181,6 +225,7 @@ loadJitConfig = do
   return
     JitConfig
       { jcCC = cc,
+        jcCompile = compileCfg,
         jcCFlags = cflags,
         jcLDFlags = ldflags,
         jcCacheDir = cacheDir,
@@ -221,12 +266,11 @@ removeIfExists p = do
   ex <- doesFileExist p
   when ex (removeFile p)
 
-compileAndLoadC :: String -> IO RawKernelFn
-compileAndLoadC src = do
-  cfg <- loadJitConfig
+compileAndLoadC :: JitConfig -> String -> IO RawKernelFn
+compileAndLoadC cfg src = do
   let cacheKey =
         unlines
-          ( [jcCC cfg, jcArchFingerprint cfg]
+          ( [jcCC cfg, show (jcCompile cfg), jcArchFingerprint cfg]
               ++ jcCFlags cfg
               ++ ["--"]
               ++ jcLDFlags cfg
@@ -234,55 +278,137 @@ compileAndLoadC src = do
           ++ "\n"
           ++ src
       h@(h1, h2) = hash128 cacheKey
-  modifyMVar jitCache $ \cache ->
-    case Map.lookup h cache of
-      Just lib -> return (cache, clFn lib)
-      Nothing -> do
-        let cacheDir = jcCacheDir cfg
-        createDirectoryIfMissing True cacheDir
-        let tag = padHex16 h1 ++ padHex16 h2
-            soPath = cacheDir </> ("htensor_" ++ tag ++ ".so")
-        exists <- doesFileExist soPath
-        unless exists $ do
-          pid <- getProcessID
-          tid <- myThreadId
-          let uniq = show pid ++ "_" ++ sanitizeTag (show tid)
-              tmpC = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".c")
-              tmpSo = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".so.tmp")
-              args = jcCFlags cfg ++ [tmpC, "-o", tmpSo] ++ jcLDFlags cfg
-          writeFile tmpC src
-          let cleanup = removeIfExists tmpC >> removeIfExists tmpSo
-          (ec, _out, err) <- readProcessWithExitCode (jcCC cfg) args "" `onException` cleanup
-          case ec of
-            ExitSuccess -> do
-              renameFile tmpSo soPath `onException` cleanup
-              removeIfExists tmpC
-            ExitFailure code -> do
-              cleanup
-              error $
-                "CPU JIT compilation failed ("
-                  ++ jcCC cfg
-                  ++ " exit "
-                  ++ show code
-                  ++ "):\n"
-                  ++ err
-                  ++ "\n--- Generated C ---\n"
-                  ++ src
-        dl <- dlopen soPath [RTLD_NOW, RTLD_LOCAL]
-        fp <- dlsym dl "htensor_kernel"
-        let fn = mkKernelFn fp
-            lib = CachedLib dl fn
-        return (Map.insert h lib cache, fn)
+  -- Fast path: check in-memory cache without blocking concurrent compilations
+  cached <- Map.lookup h <$> readMVar jitCache
+  case cached of
+    Just lib -> return (clFn lib)
+    Nothing -> do
+      let cacheDir = jcCacheDir cfg
+      createDirectoryIfMissing True cacheDir
+      let tag = padHex16 h1 ++ padHex16 h2
+          soPath = cacheDir </> ("htensor_" ++ tag ++ ".so")
+      exists <- doesFileExist soPath
+      unless exists $ do
+        pid <- getProcessID
+        tid <- myThreadId
+        let uniq = show pid ++ "_" ++ sanitizeTag (show tid)
+            tmpC = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".c")
+            tmpSo = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".so.tmp")
+            args = jcCFlags cfg ++ [tmpC, "-o", tmpSo] ++ jcLDFlags cfg
+        writeFile tmpC src
+        let cleanup = removeIfExists tmpC >> removeIfExists tmpSo
+        (ec, _out, err) <- readProcessWithExitCode (jcCC cfg) args "" `onException` cleanup
+        case ec of
+          ExitSuccess -> do
+            renameFile tmpSo soPath `onException` cleanup
+            removeIfExists tmpC
+          ExitFailure code -> do
+            cleanup
+            error $
+              "CPU JIT compilation failed ("
+                ++ jcCC cfg
+                ++ " exit "
+                ++ show code
+                ++ "):\n"
+                ++ err
+                ++ "\n--- Generated C ---\n"
+                ++ src
+      modifyMVar jitCache $ \cache ->
+        case Map.lookup h cache of
+          Just lib -> return (cache, clFn lib)
+          Nothing -> do
+            dl <- dlopen soPath [RTLD_NOW, RTLD_LOCAL]
+            fp <- dlsym dl "htensor_kernel"
+            let fn = mkKernelFn fp
+                lib = CachedLib dl fn
+            return (Map.insert h lib cache, fn)
 
 -- C99 + OpenMP/SIMD + OpenBLAS code generation
 emitC :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
-emitC arr =
-  let (optG, plan, _stats) = optimizeGraph (lowerTensor arr)
-   in emitCGraph optG plan
+emitC = emitCWith defaultConfig
+
+emitCWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
+emitCWith cfg arr =
+  let (optG, plan, _stats) = optimizeGraphWith cfg (lowerTensor arr)
+   in emitCGraphWith cfg optG plan
 
 emitCGraph :: Graph -> MemoryPlan -> String
-emitCGraph g mp =
-  let dt = gDType g
+emitCGraph = emitCGraphWith defaultConfig
+
+hasNonEmptySumAll :: [IRNode] -> Bool
+hasNonEmptySumAll = any (\n -> case nodeOp n of OpSumAll _ len -> len > 0; _ -> False)
+
+detSumHelperC :: DType -> [String]
+detSumHelperC dt =
+  let ty = cTypeName dt
+      sfx = case dt of
+        F32 -> "f32"
+        F64 -> "f64"
+        I64 -> error "detSumHelperC: only for floating-point dtypes"
+      zero = cZeroLit dt
+   in [ "static inline " ++ ty ++ " htensor_sum_block_" ++ sfx ++ "(const " ++ ty ++ "* restrict src, size_t len) {",
+        "  " ++ ty ++ " a0 = " ++ zero ++ ", a1 = " ++ zero ++ ", a2 = " ++ zero ++ ", a3 = " ++ zero ++ ";",
+        "  " ++ ty ++ " a4 = " ++ zero ++ ", a5 = " ++ zero ++ ", a6 = " ++ zero ++ ", a7 = " ++ zero ++ ";",
+        "  size_t i = 0;",
+        "  for (; i + 8ULL <= len; i += 8ULL) {",
+        "    a0 += src[i + 0ULL]; a1 += src[i + 1ULL]; a2 += src[i + 2ULL]; a3 += src[i + 3ULL];",
+        "    a4 += src[i + 4ULL]; a5 += src[i + 5ULL]; a6 += src[i + 6ULL]; a7 += src[i + 7ULL];",
+        "  }",
+        "  if (i + 0ULL < len) a0 += src[i + 0ULL];",
+        "  if (i + 1ULL < len) a1 += src[i + 1ULL];",
+        "  if (i + 2ULL < len) a2 += src[i + 2ULL];",
+        "  if (i + 3ULL < len) a3 += src[i + 3ULL];",
+        "  if (i + 4ULL < len) a4 += src[i + 4ULL];",
+        "  if (i + 5ULL < len) a5 += src[i + 5ULL];",
+        "  if (i + 6ULL < len) a6 += src[i + 6ULL];",
+        "  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));",
+        "}",
+        "static " ++ ty ++ " htensor_sum_det_" ++ sfx ++ "(const " ++ ty ++ "* restrict src, size_t len) {",
+        "  if (len == 0ULL) return " ++ zero ++ ";",
+        "  const size_t BLK = 1024ULL;",
+        "  if (len <= BLK) return htensor_sum_block_" ++ sfx ++ "(src, len);",
+        "  size_t nblocks = (len + BLK - 1ULL) / BLK;",
+        "  " ++ ty ++ " stack_buf[256];",
+        "  " ++ ty ++ "* partials = (nblocks <= 256ULL) ? stack_buf : (" ++ ty ++ "*)malloc(nblocks * sizeof(" ++ ty ++ "));",
+        "  if (!partials) {",
+        "    " ++ ty ++ " acc = " ++ zero ++ ";",
+        "    for (size_t b = 0; b < nblocks; ++b) {",
+        "      size_t off = b * BLK;",
+        "      size_t blen = (len - off < BLK) ? (len - off) : BLK;",
+        "      acc += htensor_sum_block_" ++ sfx ++ "(src + off, blen);",
+        "    }",
+        "    return acc;",
+        "  }",
+        "  #pragma omp parallel for schedule(static) if(nblocks >= 16ULL)",
+        "  for (size_t b = 0; b < nblocks; ++b) {",
+        "    size_t off = b * BLK;",
+        "    size_t blen = (len - off < BLK) ? (len - off) : BLK;",
+        "    partials[b] = htensor_sum_block_" ++ sfx ++ "(src + off, blen);",
+        "  }",
+        "  size_t count = nblocks;",
+        "  while (count > 1ULL) {",
+        "    size_t pairs = count / 2ULL;",
+        "    for (size_t p = 0; p < pairs; ++p) {",
+        "      partials[p] = partials[2ULL * p] + partials[2ULL * p + 1ULL];",
+        "    }",
+        "    if (count & 1ULL) {",
+        "      partials[pairs] = partials[count - 1ULL];",
+        "      count = pairs + 1ULL;",
+        "    } else {",
+        "      count = pairs;",
+        "    }",
+        "  }",
+        "  " ++ ty ++ " total = partials[0];",
+        "  if (partials != stack_buf) free(partials);",
+        "  return total;",
+        "}",
+        ""
+      ]
+
+emitCGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
+emitCGraphWith cfg g mp =
+  let mf = mathFlags cfg
+      dt = gDType g
       ty = cTypeName dt
       locOf nid = mpNodeLoc mp IM.! nid
       ptrExpr loc = case loc of
@@ -291,8 +417,8 @@ emitCGraph g mp =
         LocScratch s -> "scratch[" ++ show s ++ "]"
         LocOutput -> "output"
       nodePtr nid = ptrExpr (locOf nid)
-      outNode = lastNode (gNodes g) (gOutput g)
-      bodyStmts = concatMap (emitNodeC dt ty nodePtr locOf) (gNodes g)
+      outNode = findOutputNode g
+      bodyStmts = concatMap (emitNodeC mf dt ty nodePtr) (gNodes g)
       copyOutStmt =
         if mpOutputNeedsCopy mp && nodeSize outNode > 0
           then
@@ -305,14 +431,10 @@ emitCGraph g mp =
                 ++ "));"
             ]
           else []
-      intHelpers =
-        if dt == I64
-          then
-            [ "static inline int64_t htensor_imax64(int64_t a, int64_t b) { return a > b ? a : b; }",
-              "static inline int64_t htensor_imin64(int64_t a, int64_t b) { return a < b ? a : b; }",
-              ""
-            ]
-          else []
+      needsDetSum = dt /= I64 && allowReassoc mf && hasNonEmptySumAll (gNodes g)
+      typeHelpers =
+        cMathHelpers "" mf dt (graphScalarFeatures g)
+          ++ (if needsDetSum then detSumHelperC dt else [])
    in unlines $
         [ "#include <cblas.h>",
           "#include <math.h>",
@@ -323,7 +445,7 @@ emitCGraph g mp =
           "#include <omp.h>",
           ""
         ]
-          ++ intHelpers
+          ++ typeHelpers
           ++ [ "void htensor_kernel(const void* const* raw_inputs,",
                "                    const void* const* raw_consts,",
                "                    void* const* raw_scratch,",
@@ -338,57 +460,18 @@ emitCGraph g mp =
           ++ copyOutStmt
           ++ ["}"]
 
-lastNode :: [IRNode] -> NodeId -> IRNode
-lastNode nodes nid =
-  case filter (\n -> nodeId n == nid) nodes of
-    (n : _) -> n
-    [] -> error ("emitCGraph: missing output node " ++ show nid)
-
-emitScalarC :: DType -> (Int -> String) -> ScalarOp -> String
-emitScalarC dt argExpr = go
-  where
-    ty = cTypeName dt
-    fn = cMathFn dt
-    go s = case s of
-      SLit x -> cLiteral dt x
-      SArg i -> argExpr i
-      SLocal k -> "t" ++ show k
-      SNeg a -> "(-(" ++ go a ++ "))"
-      SAbs a -> case dt of
-        I64 -> "llabs(" ++ go a ++ ")"
-        _ -> fn "fabs" ++ "(" ++ go a ++ ")"
-      SSignum a ->
-        "((" ++ ty ++ ")(((" ++ go a ++ ") > " ++ cZeroLit dt ++ ") - ((" ++ go a ++ ") < " ++ cZeroLit dt ++ ")))"
-      SAdd a b -> "(" ++ go a ++ " + " ++ go b ++ ")"
-      SSub a b -> "(" ++ go a ++ " - " ++ go b ++ ")"
-      SMul a b -> "(" ++ go a ++ " * " ++ go b ++ ")"
-      SDiv a b -> "(" ++ go a ++ " / " ++ go b ++ ")"
-      SExp a -> fn "exp" ++ "(" ++ go a ++ ")"
-      SLog a -> fn "log" ++ "(" ++ go a ++ ")"
-      SSqrt a -> fn "sqrt" ++ "(" ++ go a ++ ")"
-      SSin a -> fn "sin" ++ "(" ++ go a ++ ")"
-      SCos a -> fn "cos" ++ "(" ++ go a ++ ")"
-      STanh a -> fn "tanh" ++ "(" ++ go a ++ ")"
-      SPow a b -> fn "pow" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-      SMax a b -> case dt of
-        I64 -> "htensor_imax64(" ++ go a ++ ", " ++ go b ++ ")"
-        _ -> fn "fmax" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-      SMin a b -> case dt of
-        I64 -> "htensor_imin64(" ++ go a ++ ", " ++ go b ++ ")"
-        _ -> fn "fmin" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-
-emitBlockBodyC :: DType -> String -> String -> (Int -> String) -> String -> ScalarBlock -> [String]
-emitBlockBodyC dt ty indent argExpr dstElem (ScalarBlock bs res) =
-  [ indent ++ "const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarC dt argExpr e ++ ";"
+emitBlockBodyC :: MathFlags -> DType -> String -> String -> (Int -> String) -> String -> ScalarBlock -> [String]
+emitBlockBodyC mf dt ty indent argExpr dstElem (ScalarBlock bs res) =
+  [ indent ++ "const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCExpr mf dt argExpr e ++ ";"
   | (k, e) <- zip [0 :: Int ..] bs
   ]
-    ++ [indent ++ dstElem ++ " = " ++ emitScalarC dt argExpr res ++ ";"]
+    ++ [indent ++ dstElem ++ " = " ++ emitScalarCExpr mf dt argExpr res ++ ";"]
 
 has2DBroadcast :: [(NodeId, AccessMode)] -> Bool
 has2DBroadcast = any (\(_, m) -> case m of AccessBroadcastRow _ -> True; AccessBroadcastCol _ -> True; _ -> False)
 
-emitNodeC :: DType -> String -> (NodeId -> String) -> (NodeId -> BufferLoc) -> IRNode -> [String]
-emitNodeC dt ty nodePtr _locOf n =
+emitNodeC :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
+emitNodeC mf dt ty nodePtr n =
   let dst = nodePtr (nodeId n)
       sz = nodeSize n
       nidStr = show (nodeId n)
@@ -429,7 +512,7 @@ emitNodeC dt ty nodePtr _locOf n =
                             AccessScalar -> "s" ++ show i
                             AccessBroadcastRow _ -> "b" ++ show i
                             AccessBroadcastCol _ -> "a" ++ show i ++ "[i]"
-                          innerBody = emitBlockBodyC dt ty "        " argExpr2D "dst_col[i]" blk
+                          innerBody = emitBlockBodyC mf dt ty "        " argExpr2D "dst_col[i]" blk
                        in ["  { /* %" ++ nidStr ++ " elementwise (2D fused broadcast) */"]
                             ++ argDecls
                             ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
@@ -457,7 +540,7 @@ emitNodeC dt ty nodePtr _locOf n =
                         AccessScalar -> "s" ++ show i
                         AccessBroadcastRow m -> "a" ++ show i ++ "[i / (size_t)" ++ show m ++ "ULL]"
                         AccessBroadcastCol m -> "a" ++ show i ++ "[i % (size_t)" ++ show m ++ "ULL]"
-                      loopBody = emitBlockBodyC dt ty "      " argExpr1D "dst[i]" blk
+                      loopBody = emitBlockBodyC mf dt ty "      " argExpr1D "dst[i]" blk
                    in ["  { /* %" ++ nidStr ++ " elementwise */"]
                         ++ argDecls
                         ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
@@ -479,7 +562,7 @@ emitNodeC dt ty nodePtr _locOf n =
         OpMatMul a ta b tb m p n' ->
           let aPtr = nodePtr a
               bPtr = nodePtr b
-              flops = (fromIntegral m :: Int) * p * n'
+              flops = (fromIntegral m :: Integer) * fromIntegral p * fromIntegral n'
               useBlas = dt /= I64 && flops >= 2048
               blasFn = case dt of
                 F32 -> "cblas_sgemm"
@@ -496,6 +579,10 @@ emitNodeC dt ty nodePtr _locOf n =
                 if flops >= 65536
                   then "    #pragma omp parallel for schedule(static)"
                   else ""
+              gemmReducePragma =
+                if dt == I64 || allowReassoc mf
+                  then ["        #pragma omp simd reduction(+:acc)"]
+                  else []
            in if useBlas
                 then
                   [ "  { /* %" ++ nidStr ++ " gemm */",
@@ -538,16 +625,17 @@ emitNodeC dt ty nodePtr _locOf n =
                     ompGemm,
                     "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
                     "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {",
-                    "        " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-                    "        #pragma omp simd reduction(+:acc)",
-                    "        for (size_t k = 0; k < (size_t)" ++ show p ++ "ULL; ++k) {",
-                    "          acc += " ++ aElem ++ " * " ++ bElem ++ ";",
-                    "        }",
-                    "        C[i + (size_t)" ++ show m ++ "ULL * j] = acc;",
-                    "      }",
-                    "    }",
-                    "  }"
+                    "        " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";"
                   ]
+                    ++ gemmReducePragma
+                    ++ [ "        for (size_t k = 0; k < (size_t)" ++ show p ++ "ULL; ++k) {",
+                         "          acc += " ++ aElem ++ " * " ++ bElem ++ ";",
+                         "        }",
+                         "        C[i + (size_t)" ++ show m ++ "ULL * j] = acc;",
+                         "      }",
+                         "    }",
+                         "  }"
+                       ]
         OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
         OpBroadcastRow x m n' ->
           let ompB =
@@ -667,29 +755,63 @@ emitNodeC dt ty nodePtr _locOf n =
             "  }"
           ]
         OpSumAll x len ->
-          let pragma =
-                if len >= 65536
-                  then "    #pragma omp parallel for reduction(+:acc) schedule(static)"
-                  else "    #pragma omp simd reduction(+:acc)"
-           in [ "  { /* %" ++ nidStr ++ " sum_all */",
-                "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
-                "    " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-                pragma,
-                "    for (size_t i = 0; i < (size_t)" ++ show len ++ "ULL; ++i) {",
-                "      acc += src[i];",
-                "    }",
-                "    (" ++ dst ++ ")[0] = acc;",
-                "  }"
-              ]
+          case dt of
+            I64 ->
+              let pragma =
+                    if len >= 65536
+                      then "    #pragma omp parallel for reduction(+:acc) schedule(static)"
+                      else "    #pragma omp simd reduction(+:acc)"
+               in [ "  { /* %" ++ nidStr ++ " sum_all (i64) */",
+                    "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
+                    "    " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
+                    pragma,
+                    "    for (size_t i = 0; i < (size_t)" ++ show len ++ "ULL; ++i) {",
+                    "      acc += src[i];",
+                    "    }",
+                    "    (" ++ dst ++ ")[0] = acc;",
+                    "  }"
+                  ]
+            F32
+              | allowReassoc mf ->
+                  [ "  { /* %" ++ nidStr ++ " sum_all (deterministic pairwise) */",
+                    "    (" ++ dst ++ ")[0] = htensor_sum_det_f32(" ++ nodePtr x ++ ", (size_t)" ++ show len ++ "ULL);",
+                    "  }"
+                  ]
+            F64
+              | allowReassoc mf ->
+                  [ "  { /* %" ++ nidStr ++ " sum_all (deterministic pairwise) */",
+                    "    (" ++ dst ++ ")[0] = htensor_sum_det_f64(" ++ nodePtr x ++ ", (size_t)" ++ show len ++ "ULL);",
+                    "  }"
+                  ]
+            _ ->
+              [ "  { /* %" ++ nidStr ++ " sum_all (strict sequential) */",
+                    "    const " ++ ty ++ "* restrict src = " ++ nodePtr x ++ ";",
+                    "    " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
+                    "    for (size_t i = 0; i < (size_t)" ++ show len ++ "ULL; ++i) {",
+                    "      acc += src[i];",
+                    "    }",
+                    "    (" ++ dst ++ ")[0] = acc;",
+                    "  }"
+                  ]
 
 -- Compilation API
 compileRaw :: forall ins sh e. (TensorScalar e, Shape sh) => Tensor E sh e -> IO (CompiledPlan ins sh e)
 compileRaw arr = do
+  cfg <- loadJitConfig Nothing
+  compileRawWithConfig cfg arr
+
+compileRawWith :: forall ins sh e. (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (CompiledPlan ins sh e)
+compileRawWith compileCfg arr = do
+  cfg <- loadJitConfig (Just compileCfg)
+  compileRawWithConfig cfg arr
+
+compileRawWithConfig :: forall ins sh e. (TensorScalar e, Shape sh) => JitConfig -> Tensor E sh e -> IO (CompiledPlan ins sh e)
+compileRawWithConfig cfg arr = do
   let rawG = lowerTensor arr
-      (optG, plan, stats) = optimizeGraph rawG
-      srcC = emitCGraph optG plan
-      outSz = nodeSize (lastNode (gNodes optG) (gOutput optG))
-  fn <- compileAndLoadC srcC
+      (optG, plan, stats) = optimizeGraphWith (jcCompile cfg) rawG
+      srcC = emitCGraphWith (jcCompile cfg) optG plan
+      outSz = nodeSize (findOutputNode optG)
+  fn <- compileAndLoadC cfg srcC
   scratches <- mapM VSM.new (mpSlotSizes plan)
   scratchLock <- newMVar scratches
   return
@@ -704,32 +826,40 @@ compileRaw arr = do
         cpOutputSize = outSz
       }
 
-compile0 :: (TensorScalar e, Shape sh) => Tensor E sh e -> IO (CompiledPlan '[] sh e)
-compile0 = compileRaw
+-- | Polymorphic HOAS compilation for 0..N symbolic tensor arguments.
+class Compilable f where
+  type CompiledInputs f :: [Type]
+  type CompiledShape f :: Type
+  type CompiledElem f :: Type
+  toSymbolic :: Int -> f -> Tensor E (CompiledShape f) (CompiledElem f)
 
-compile1 ::
-  (TensorScalar e, Shape s1, Shape sh) =>
-  (Tensor E s1 e -> Tensor E sh e) ->
-  IO (CompiledPlan '[s1] sh e)
-compile1 f = compileRaw (f input0)
+instance (TensorScalar e, Shape sh) => Compilable (Tensor E sh e) where
+  type CompiledInputs (Tensor E sh e) = '[]
+  type CompiledShape (Tensor E sh e) = sh
+  type CompiledElem (Tensor E sh e) = e
+  toSymbolic _ expr = expr
 
-compile2 ::
-  (TensorScalar e, Shape s1, Shape s2, Shape sh) =>
-  (Tensor E s1 e -> Tensor E s2 e -> Tensor E sh e) ->
-  IO (CompiledPlan '[s1, s2] sh e)
-compile2 f = compileRaw (f input0 input1)
+instance
+  (Shape s, Compilable r, e ~ CompiledElem r) =>
+  Compilable (Tensor E s e -> r)
+  where
+  type CompiledInputs (Tensor E s e -> r) = s ': CompiledInputs r
+  type CompiledShape (Tensor E s e -> r) = CompiledShape r
+  type CompiledElem (Tensor E s e -> r) = CompiledElem r
+  toSymbolic k f = toSymbolic (k + 1) (f (input k))
 
-compile3 ::
-  (TensorScalar e, Shape s1, Shape s2, Shape s3, Shape sh) =>
-  (Tensor E s1 e -> Tensor E s2 e -> Tensor E s3 e -> Tensor E sh e) ->
-  IO (CompiledPlan '[s1, s2, s3] sh e)
-compile3 f = compileRaw (f input0 input1 input2)
+compile ::
+  (Compilable f, TensorScalar (CompiledElem f), Shape (CompiledShape f)) =>
+  f ->
+  IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
+compile f = compileRaw (toSymbolic 0 f)
 
-compile4 ::
-  (TensorScalar e, Shape s1, Shape s2, Shape s3, Shape s4, Shape sh) =>
-  (Tensor E s1 e -> Tensor E s2 e -> Tensor E s3 e -> Tensor E s4 e -> Tensor E sh e) ->
-  IO (CompiledPlan '[s1, s2, s3, s4] sh e)
-compile4 f = compileRaw (f input0 input1 input2 input3)
+compileWith ::
+  (Compilable f, TensorScalar (CompiledElem f), Shape (CompiledShape f)) =>
+  CompileConfig ->
+  f ->
+  IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
+compileWith cfg f = compileRawWith cfg (toSymbolic 0 f)
 
 clonePlan :: (Storable e) => CompiledPlan ins sh e -> IO (CompiledPlan ins sh e)
 clonePlan plan = do
@@ -828,90 +958,66 @@ runN plan inputs = do
   outVec <- VS.unsafeFreeze outMVec
   return (TStorable @sh outVec)
 
-run0 :: (Shape sh, Storable e) => CompiledPlan '[] sh e -> IO (Tensor S sh e)
-run0 plan = runN plan []
-
-run1 ::
-  (Shape sh, Shape s1, Storable e) =>
-  CompiledPlan '[s1] sh e ->
-  Tensor S s1 e ->
-  IO (Tensor S sh e)
-run1 plan a = runN plan [SomeTensorS a]
-
-run2 ::
-  (Shape sh, Shape s1, Shape s2, Storable e) =>
-  CompiledPlan '[s1, s2] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  IO (Tensor S sh e)
-run2 plan a b = runN plan [SomeTensorS a, SomeTensorS b]
-
-run3 ::
-  (Shape sh, Shape s1, Shape s2, Shape s3, Storable e) =>
-  CompiledPlan '[s1, s2, s3] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  Tensor S s3 e ->
-  IO (Tensor S sh e)
-run3 plan a b c = runN plan [SomeTensorS a, SomeTensorS b, SomeTensorS c]
-
-run4 ::
-  (Shape sh, Shape s1, Shape s2, Shape s3, Shape s4, Storable e) =>
-  CompiledPlan '[s1, s2, s3, s4] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  Tensor S s3 e ->
-  Tensor S s4 e ->
-  IO (Tensor S sh e)
-run4 plan a b c d = runN plan [SomeTensorS a, SomeTensorS b, SomeTensorS c, SomeTensorS d]
-
 runNInto :: (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> MTensor sh e -> IO ()
-runNInto plan inputs (MTensor mv) =
+runNInto plan inputs (MTensor mv) = do
+  let expected = cpOutputSize plan
+      actual = VSM.length mv
+  unless (actual == expected) $
+    error $
+      "Data.Tensor.Compiler.CPU.runNInto: output MTensor length mismatch (expected "
+        ++ show expected
+        ++ ", got "
+        ++ show actual
+        ++ ")"
   VSM.unsafeWith mv $ \outPtr ->
     runNIntoPtr plan inputs outPtr
 
-run0Into :: (Storable e) => CompiledPlan '[] sh e -> MTensor sh e -> IO ()
-run0Into plan = runNInto plan []
+type family RunFn (ins :: [Type]) sh e :: Type where
+  RunFn '[] sh e = IO (Tensor S sh e)
+  RunFn (s ': ss) sh e = Tensor S s e -> RunFn ss sh e
 
-run1Into ::
-  (Shape s1, Storable e) =>
-  CompiledPlan '[s1] sh e ->
-  Tensor S s1 e ->
-  MTensor sh e ->
-  IO ()
-run1Into plan a = runNInto plan [SomeTensorS a]
+type family RunIntoFn (ins :: [Type]) sh e :: Type where
+  RunIntoFn '[] sh e = MTensor sh e -> IO ()
+  RunIntoFn (s ': ss) sh e = Tensor S s e -> RunIntoFn ss sh e
 
-run2Into ::
-  (Shape s1, Shape s2, Storable e) =>
-  CompiledPlan '[s1, s2] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  MTensor sh e ->
-  IO ()
-run2Into plan a b = runNInto plan [SomeTensorS a, SomeTensorS b]
+popInputPlan :: CompiledPlan (s ': ss) sh e -> CompiledPlan ss sh e
+popInputPlan p =
+  CompiledPlan
+    { cpGraph = cpGraph p,
+      cpMemoryPlan = cpMemoryPlan p,
+      cpOptStats = cpOptStats p,
+      cpSourceC = cpSourceC p,
+      cpKernel = cpKernel p,
+      cpScratch = cpScratch p,
+      cpConsts = cpConsts p,
+      cpOutputSize = cpOutputSize p
+    }
 
-run3Into ::
-  (Shape s1, Shape s2, Shape s3, Storable e) =>
-  CompiledPlan '[s1, s2, s3] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  Tensor S s3 e ->
-  MTensor sh e ->
-  IO ()
-run3Into plan a b c = runNInto plan [SomeTensorS a, SomeTensorS b, SomeTensorS c]
+-- | Polymorphic type-safe plan execution for 0..N tensor inputs.
+class Runnable (ins :: [Type]) where
+  runGo :: (Shape sh, Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> RunFn ins sh e
+  runIntoGo :: (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> RunIntoFn ins sh e
 
-run4Into ::
-  (Shape s1, Shape s2, Shape s3, Shape s4, Storable e) =>
-  CompiledPlan '[s1, s2, s3, s4] sh e ->
-  Tensor S s1 e ->
-  Tensor S s2 e ->
-  Tensor S s3 e ->
-  Tensor S s4 e ->
-  MTensor sh e ->
-  IO ()
-run4Into plan a b c d = runNInto plan [SomeTensorS a, SomeTensorS b, SomeTensorS c, SomeTensorS d]
+instance Runnable '[] where
+  runGo plan acc = runN plan (reverse acc)
+  runIntoGo plan acc = runNInto plan (reverse acc)
+
+instance (Shape s, Runnable ss) => Runnable (s ': ss) where
+  runGo plan acc x = runGo (popInputPlan plan) (SomeTensorS x : acc)
+  runIntoGo plan acc x = runIntoGo (popInputPlan plan) (SomeTensorS x : acc)
+
+run :: (Runnable ins, Shape sh, Storable e) => CompiledPlan ins sh e -> RunFn ins sh e
+run plan = runGo plan []
+
+runInto :: (Runnable ins, Storable e) => CompiledPlan ins sh e -> RunIntoFn ins sh e
+runInto plan = runIntoGo plan []
 
 compute :: (TensorScalar e, Shape sh) => Tensor E sh e -> IO (Tensor S sh e)
 compute arr = do
-  plan <- compile0 arr
-  run0 plan
+  plan <- compile arr
+  run plan
+
+computeWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (Tensor S sh e)
+computeWith cfg arr = do
+  plan <- compileWith cfg arr
+  run plan

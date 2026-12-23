@@ -1,6 +1,8 @@
 module Data.Tensor.Compiler.CUDA
   ( emitCUDA,
+    emitCUDAWith,
     emitCUDAGraph,
+    emitCUDAGraphWith,
   )
 where
 
@@ -13,13 +15,20 @@ import Data.Tensor.Source (Tensor)
 import Data.Tensor.Symbolic (E)
 
 emitCUDA :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
-emitCUDA arr =
-  let (optG, plan, _stats) = optimizeGraph (lowerTensor arr)
-   in emitCUDAGraph optG plan
+emitCUDA = emitCUDAWith defaultConfig
+
+emitCUDAWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
+emitCUDAWith cfg arr =
+  let (optG, plan, _stats) = optimizeGraphWith cfg (lowerTensor arr)
+   in emitCUDAGraphWith cfg optG plan
 
 emitCUDAGraph :: Graph -> MemoryPlan -> String
-emitCUDAGraph g mp =
-  let dt = gDType g
+emitCUDAGraph = emitCUDAGraphWith defaultConfig
+
+emitCUDAGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
+emitCUDAGraphWith cfg g mp =
+  let mf = mathFlags cfg
+      dt = gDType g
       ty = cTypeName dt
       locOf nid = mpNodeLoc mp IM.! nid
       ptrExpr loc = case loc of
@@ -28,39 +37,44 @@ emitCUDAGraph g mp =
         LocScratch s -> "d_scratch[" ++ show s ++ "]"
         LocOutput -> "d_output"
       nodePtr nid = ptrExpr (locOf nid)
-      outNode = findOut (gNodes g) (gOutput g)
-      kernels = concatMap (emitDeviceKernel dt ty) (gNodes g)
-      needsTransposeHelper = any isTranspose (gNodes g)
+      outNode = findOutputNode g
+      kernels = concatMap (emitDeviceKernel mf dt ty) (gNodes g)
+      needsTransposeHelper = any isNonEmptyTranspose (gNodes g)
       needsReduceHelper = any isSumAll (gNodes g)
-      needsIntGemmHelper = dt == I64 && any isMatMul (gNodes g)
-      intMinMaxHelpers =
-        if dt == I64
-          then
-            [ "__device__ static inline int64_t htensor_imax64(int64_t a, int64_t b) { return a > b ? a : b; }",
-              "__device__ static inline int64_t htensor_imin64(int64_t a, int64_t b) { return a < b ? a : b; }",
-              ""
-            ]
-          else []
+      needsIntGemmHelper = dt == I64 && any isNonEmptyMatMul (gNodes g)
+      typeHelpers = cMathHelpers "__device__ " mf dt (graphScalarFeatures g)
       helperKernels =
-        intMinMaxHelpers
+        typeHelpers
           ++ (if needsTransposeHelper then tiledTransposeKernel ty else [])
           ++ (if needsReduceHelper then sumAllKernel dt ty else [])
           ++ (if needsIntGemmHelper then intGemmKernel ty else [])
       hostDispatches = concatMap (emitHostLaunch dt ty nodePtr) (gNodes g)
       copyOut =
-        if mpOutputNeedsCopy mp
+        if mpOutputNeedsCopy mp && nodeSize outNode > 0
           then
             [ "  cudaMemcpyAsync(d_output, "
                 ++ nodePtr (gOutput g)
                 ++ ", (size_t)"
                 ++ show (nodeSize outNode)
-                ++ " * sizeof("
+                ++ "ULL * sizeof("
                 ++ ty
                 ++ "), cudaMemcpyDeviceToDevice, stream);"
             ]
           else []
+      nvccHint =
+        "/* HTensor CUDA backend: "
+          ++ mathFlagsLabel mf
+          ++ ( if allowApproxMath mf
+                 then " (nvcc: --use_fast_math)"
+                 else
+                   if allowFMA mf
+                     then " (nvcc: --fmad=true)"
+                     else " (nvcc: --fmad=false)"
+             )
+          ++ " */"
    in unlines $
-        [ "#include <cuda_runtime.h>",
+        [ nvccHint,
+          "#include <cuda_runtime.h>",
           "#include <cublas_v2.h>",
           "#include <math.h>",
           "#include <stddef.h>",
@@ -83,15 +97,9 @@ emitCUDAGraph g mp =
           ++ copyOut
           ++ ["}"]
 
-findOut :: [IRNode] -> NodeId -> IRNode
-findOut nodes nid =
-  case filter (\n -> nodeId n == nid) nodes of
-    (n : _) -> n
-    [] -> error ("emitCUDAGraph: missing output node " ++ show nid)
-
-isTranspose :: IRNode -> Bool
-isTranspose n = case nodeOp n of
-  OpTranspose {} -> True
+isNonEmptyTranspose :: IRNode -> Bool
+isNonEmptyTranspose n = case nodeOp n of
+  OpTranspose _ m n' -> m > 0 && n' > 0
   _ -> False
 
 isSumAll :: IRNode -> Bool
@@ -99,19 +107,19 @@ isSumAll n = case nodeOp n of
   OpSumAll {} -> True
   _ -> False
 
-isMatMul :: IRNode -> Bool
-isMatMul n = case nodeOp n of
-  OpMatMul {} -> True
+isNonEmptyMatMul :: IRNode -> Bool
+isNonEmptyMatMul n = case nodeOp n of
+  OpMatMul _ _ _ _ m p n' -> m > 0 && p > 0 && n' > 0
   _ -> False
 
 intGemmKernel :: String -> [String]
 intGemmKernel ty =
-  [ "__global__ void htensor_int_gemm(const " ++ ty ++ "* __restrict__ A, int transA, const " ++ ty ++ "* __restrict__ B, int transB, " ++ ty ++ "* __restrict__ C, int m, int p, int n) {",
-    "  int i = blockIdx.x * blockDim.x + threadIdx.x;",
-    "  int j = blockIdx.y * blockDim.y + threadIdx.y;",
+  [ "__global__ void htensor_int_gemm(const " ++ ty ++ "* __restrict__ A, int transA, const " ++ ty ++ "* __restrict__ B, int transB, " ++ ty ++ "* __restrict__ C, size_t m, size_t p, size_t n) {",
+    "  size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+    "  size_t j = (size_t)blockIdx.y * (size_t)blockDim.y + (size_t)threadIdx.y;",
     "  if (i < m && j < n) {",
     "    " ++ ty ++ " acc = 0;",
-    "    for (int k = 0; k < p; ++k) {",
+    "    for (size_t k = 0; k < p; ++k) {",
     "      " ++ ty ++ " av = transA ? A[k + p * i] : A[i + m * k];",
     "      " ++ ty ++ " bv = transB ? B[j + n * k] : B[k + p * j];",
     "      acc += av * bv;",
@@ -122,49 +130,16 @@ intGemmKernel ty =
     ""
   ]
 
-emitScalarCUDA :: DType -> (Int -> String) -> ScalarOp -> String
-emitScalarCUDA dt argExpr = go
-  where
-    ty = cTypeName dt
-    fn = cMathFn dt
-    go s = case s of
-      SLit x -> cLiteral dt x
-      SArg i -> argExpr i
-      SLocal k -> "t" ++ show k
-      SNeg a -> "(-(" ++ go a ++ "))"
-      SAbs a -> case dt of
-        I64 -> "llabs(" ++ go a ++ ")"
-        _ -> fn "fabs" ++ "(" ++ go a ++ ")"
-      SSignum a ->
-        "((" ++ ty ++ ")(((" ++ go a ++ ") > " ++ cZeroLit dt ++ ") - ((" ++ go a ++ ") < " ++ cZeroLit dt ++ ")))"
-      SAdd a b -> "(" ++ go a ++ " + " ++ go b ++ ")"
-      SSub a b -> "(" ++ go a ++ " - " ++ go b ++ ")"
-      SMul a b -> "(" ++ go a ++ " * " ++ go b ++ ")"
-      SDiv a b -> "(" ++ go a ++ " / " ++ go b ++ ")"
-      SExp a -> fn "exp" ++ "(" ++ go a ++ ")"
-      SLog a -> fn "log" ++ "(" ++ go a ++ ")"
-      SSqrt a -> fn "sqrt" ++ "(" ++ go a ++ ")"
-      SSin a -> fn "sin" ++ "(" ++ go a ++ ")"
-      SCos a -> fn "cos" ++ "(" ++ go a ++ ")"
-      STanh a -> fn "tanh" ++ "(" ++ go a ++ ")"
-      SPow a b -> fn "pow" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-      SMax a b -> case dt of
-        I64 -> "htensor_imax64(" ++ go a ++ ", " ++ go b ++ ")"
-        _ -> fn "fmax" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-      SMin a b -> case dt of
-        I64 -> "htensor_imin64(" ++ go a ++ ", " ++ go b ++ ")"
-        _ -> fn "fmin" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-
 tiledTransposeKernel :: String -> [String]
 tiledTransposeKernel ty =
-  [ "__global__ void htensor_tiled_transpose(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, int m, int n) {",
+  [ "__global__ void htensor_tiled_transpose(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t m, size_t n) {",
     "  __shared__ " ++ ty ++ " tile[32][33];",
-    "  int x = blockIdx.x * 32 + threadIdx.x;",
-    "  int y = blockIdx.y * 32 + threadIdx.y;",
+    "  size_t x = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.x;",
+    "  size_t y = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.y;",
     "  if (x < m && y < n) tile[threadIdx.y][threadIdx.x] = src[x + m * y];",
     "  __syncthreads();",
-    "  int ox = blockIdx.y * 32 + threadIdx.x;",
-    "  int oy = blockIdx.x * 32 + threadIdx.y;",
+    "  size_t ox = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.x;",
+    "  size_t oy = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.y;",
     "  if (ox < n && oy < m) dst[ox + n * oy] = tile[threadIdx.x][threadIdx.y];",
     "}",
     ""
@@ -172,45 +147,46 @@ tiledTransposeKernel ty =
 
 sumAllKernel :: DType -> String -> [String]
 sumAllKernel dt ty =
-  [ "__global__ void htensor_sum_all(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, int n) {",
+  [ "__global__ void htensor_sum_all(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
     "  __shared__ " ++ ty ++ " sdata[256];",
-    "  int tid = threadIdx.x;",
+    "  size_t tid = (size_t)threadIdx.x;",
     "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-    "  for (int i = tid; i < n; i += blockDim.x) acc += src[i];",
+    "  for (size_t i = tid; i < n; i += (size_t)blockDim.x) acc += src[i];",
     "  sdata[tid] = acc;",
     "  __syncthreads();",
-    "  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {",
+    "  for (size_t stride = (size_t)blockDim.x / 2ULL; stride > 0ULL; stride >>= 1) {",
     "    if (tid < stride) sdata[tid] += sdata[tid + stride];",
     "    __syncthreads();",
     "  }",
-    "  if (tid == 0) dst[0] = sdata[0];",
+    "  if (tid == 0ULL) dst[0] = sdata[0];",
     "}",
     ""
   ]
 
-emitDeviceKernel :: DType -> String -> IRNode -> [String]
-emitDeviceKernel dt ty n = case nodeOp n of
+emitDeviceKernel :: MathFlags -> DType -> String -> IRNode -> [String]
+emitDeviceKernel mf dt ty n = case nodeOp n of
+  OpElementwise _ _ | nodeSize n == 0 -> []
   OpElementwise xs (ScalarBlock bs res) ->
     let params =
           [ "const " ++ ty ++ "* __restrict__ a" ++ show i
           | (i, _) <- zip [0 :: Int ..] xs
           ]
-            ++ [ty ++ "* __restrict__ dst", "int n"]
+            ++ [ty ++ "* __restrict__ dst", "size_t n"]
         kName = "htensor_fused_ew_" ++ show (nodeId n)
         argExpr i = case snd (xs !! i) of
           AccessLinear -> "a" ++ show i ++ "[i]"
           AccessScalar -> "a" ++ show i ++ "[0]"
-          AccessBroadcastRow m -> "a" ++ show i ++ "[i / " ++ show m ++ "]"
-          AccessBroadcastCol m -> "a" ++ show i ++ "[i % " ++ show m ++ "]"
+          AccessBroadcastRow m -> "a" ++ show i ++ "[i / " ++ show m ++ "ULL]"
+          AccessBroadcastCol m -> "a" ++ show i ++ "[i % " ++ show m ++ "ULL]"
         bindLines =
-          [ "    const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCUDA dt argExpr e ++ ";"
+          [ "    const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCExpr mf dt argExpr e ++ ";"
           | (k, e) <- zip [0 :: Int ..] bs
           ]
-        resLine = "    dst[i] = " ++ emitScalarCUDA dt argExpr res ++ ";"
+        resLine = "    dst[i] = " ++ emitScalarCExpr mf dt argExpr res ++ ";"
      in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
-          "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  int stride = blockDim.x * gridDim.x;",
-          "  for (int i = idx; i < n; i += stride) {"
+          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+          "  for (size_t i = idx; i < n; i += stride) {"
         ]
           ++ bindLines
           ++ [ resLine,
@@ -218,43 +194,48 @@ emitDeviceKernel dt ty n = case nodeOp n of
                "}",
                ""
              ]
+  OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
   OpBroadcastRow _ m n' ->
     let kName = "htensor_bcast_row_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  if (idx < " ++ show (m * n') ++ ") dst[idx] = src[idx / " ++ show m ++ "];",
+          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  if (idx < (size_t)" ++ show (m * n') ++ "ULL) dst[idx] = src[idx / (size_t)" ++ show m ++ "ULL];",
           "}",
           ""
         ]
+  OpBroadcastCol _ m n' | m == 0 || n' == 0 -> []
   OpBroadcastCol _ m n' ->
     let kName = "htensor_bcast_col_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  if (idx < " ++ show (m * n') ++ ") dst[idx] = src[idx % " ++ show m ++ "];",
+          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  if (idx < (size_t)" ++ show (m * n') ++ "ULL) dst[idx] = src[idx % (size_t)" ++ show m ++ "ULL];",
           "}",
           ""
         ]
+  OpBroadcastScalar _ len | len == 0 -> []
   OpBroadcastScalar _ len ->
     let kName = "htensor_bcast_scalar_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  int idx = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  if (idx < " ++ show len ++ ") dst[idx] = src[0];",
+          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  if (idx < (size_t)" ++ show len ++ "ULL) dst[idx] = src[0];",
           "}",
           ""
         ]
+  OpRow _ _ _ n' | n' == 0 -> []
   OpRow _ rowIdx m n' ->
     let kName = "htensor_row_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  int j = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  if (j < " ++ show n' ++ ") dst[j] = src[" ++ show rowIdx ++ " + " ++ show m ++ " * j];",
+          "  size_t j = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  if (j < (size_t)" ++ show n' ++ "ULL) dst[j] = src[(size_t)" ++ show rowIdx ++ "ULL + (size_t)" ++ show m ++ "ULL * j];",
           "}",
           ""
         ]
+  OpDiag _ n' | n' == 0 -> []
   OpDiag _ n' ->
     let kName = "htensor_diag_" ++ show (nodeId n)
      in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  int i = blockIdx.x * blockDim.x + threadIdx.x;",
-          "  if (i < " ++ show n' ++ ") dst[i] = src[i + " ++ show n' ++ " * i];",
+          "  size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+          "  if (i < (size_t)" ++ show n' ++ "ULL) dst[i] = src[i + (size_t)" ++ show n' ++ "ULL * i];",
           "}",
           ""
         ]
@@ -269,8 +250,9 @@ emitHostLaunch dt ty nodePtr n =
         OpInput _ -> []
         OpConst _ -> []
         OpReshape _ -> []
+        OpElementwise _ _ | sz == 0 -> []
         OpElementwise xs _ ->
-          let args = map (nodePtr . fst) xs ++ [dst, show sz]
+          let args = map (nodePtr . fst) xs ++ [dst, "(size_t)" ++ show sz ++ "ULL"]
               blocks = max 1 (min 65535 ((sz + 255) `div` 256))
            in [ "  htensor_fused_ew_"
                   ++ nidStr
@@ -279,6 +261,19 @@ emitHostLaunch dt ty nodePtr n =
                   ++ ", 256, 0, stream>>>("
                   ++ intercalate ", " args
                   ++ ");"
+              ]
+        OpMatMul _ _ _ _ m p n'
+          | m == 0 || n' == 0 -> []
+          | p == 0 ->
+              [ "  cudaMemsetAsync("
+                  ++ dst
+                  ++ ", 0, (size_t)"
+                  ++ show m
+                  ++ "ULL * (size_t)"
+                  ++ show n'
+                  ++ "ULL * sizeof("
+                  ++ ty
+                  ++ "), stream);"
               ]
         OpMatMul a ta b tb m p n' ->
           case dt of
@@ -301,13 +296,13 @@ emitHostLaunch dt ty nodePtr n =
                       ++ tbInt
                       ++ ", "
                       ++ dst
-                      ++ ", "
+                      ++ ", (size_t)"
                       ++ show m
-                      ++ ", "
+                      ++ "ULL, (size_t)"
                       ++ show p
-                      ++ ", "
+                      ++ "ULL, (size_t)"
                       ++ show n'
-                      ++ ");"
+                      ++ "ULL);"
                   ]
             _ ->
               let gemmFn = case dt of
@@ -348,6 +343,7 @@ emitHostLaunch dt ty nodePtr n =
                       ++ ");",
                     "  }"
                   ]
+        OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
         OpBroadcastRow x m n' ->
           let blocks = max 1 ((m * n' + 255) `div` 256)
            in [ "  htensor_bcast_row_"
@@ -360,6 +356,7 @@ emitHostLaunch dt ty nodePtr n =
                   ++ dst
                   ++ ");"
               ]
+        OpBroadcastCol _ m n' | m == 0 || n' == 0 -> []
         OpBroadcastCol x m n' ->
           let blocks = max 1 ((m * n' + 255) `div` 256)
            in [ "  htensor_bcast_col_"
@@ -372,6 +369,7 @@ emitHostLaunch dt ty nodePtr n =
                   ++ dst
                   ++ ");"
               ]
+        OpBroadcastScalar _ len | len == 0 -> []
         OpBroadcastScalar x len ->
           let blocks = max 1 ((len + 255) `div` 256)
            in [ "  htensor_bcast_scalar_"
@@ -384,6 +382,7 @@ emitHostLaunch dt ty nodePtr n =
                   ++ dst
                   ++ ");"
               ]
+        OpTranspose _ m n' | m == 0 || n' == 0 -> []
         OpTranspose x m n' ->
           let gx = (m + 31) `div` 32
               gy = (n' + 31) `div` 32
@@ -395,12 +394,13 @@ emitHostLaunch dt ty nodePtr n =
                   ++ nodePtr x
                   ++ ", "
                   ++ dst
-                  ++ ", "
+                  ++ ", (size_t)"
                   ++ show m
-                  ++ ", "
+                  ++ "ULL, (size_t)"
                   ++ show n'
-                  ++ ");"
+                  ++ "ULL);"
               ]
+        OpRow _ _ _ n' | n' == 0 -> []
         OpRow x _ _ n' ->
           let blocks = max 1 ((n' + 255) `div` 256)
            in [ "  htensor_row_"
@@ -413,19 +413,21 @@ emitHostLaunch dt ty nodePtr n =
                   ++ dst
                   ++ ");"
               ]
+        OpCol _ _ m _ | m == 0 -> []
         OpCol x colIdx m _ ->
           [ "  cudaMemcpyAsync("
               ++ dst
               ++ ", "
               ++ nodePtr x
-              ++ " + "
+              ++ " + (size_t)"
               ++ show (m * colIdx)
-              ++ ", (size_t)"
+              ++ "ULL, (size_t)"
               ++ show m
-              ++ " * sizeof("
+              ++ "ULL * sizeof("
               ++ ty
               ++ "), cudaMemcpyDeviceToDevice, stream);"
           ]
+        OpDiag _ n' | n' == 0 -> []
         OpDiag x n' ->
           let blocks = max 1 ((n' + 255) `div` 256)
            in [ "  htensor_diag_"
@@ -443,7 +445,7 @@ emitHostLaunch dt ty nodePtr n =
               ++ nodePtr x
               ++ ", "
               ++ dst
-              ++ ", "
+              ++ ", (size_t)"
               ++ show len
-              ++ ");"
+              ++ "ULL);"
           ]

@@ -82,10 +82,10 @@ svm ::
 svm gamma xTest xTrain yTrain alpha bVal = do
   let kCross = computeCrossKernel gamma xTest xTrain
       bScalar = repeatTensor bVal :: Scalar S a
-  plan <- compile4 $ \alphaE yE kE bE ->
+  plan <- compile $ \alphaE yE kE bE ->
     let scores = cv2v (kE |*| cv (alphaE |⊙| yE))
      in scores |+| broadcastScalar bE
-  run4 plan alpha yTrain kCross bScalar
+  run plan alpha yTrain kCross bScalar
 
 -- | SMO optimizer using precomputed kernel matrix and compiled decision score.
 smo ::
@@ -103,7 +103,7 @@ smo g0 steps trainX trainY gamma c = do
       a0 = repeatTensor 0 :: Vector S m a
       mLen = fromIntegral (natVal (Proxy @m))
   -- Compile decision-score vector: scores = K * (a ⊙ y)
-  scorePlan <- compile3 $ \kE aE yE ->
+  scorePlan <- compile $ \kE aE yE ->
     cv2v (kE |*| cv (aE |⊙| yE))
   go steps mLen kMat scorePlan g0 (SMOST a0 0)
   where
@@ -118,7 +118,7 @@ smo g0 steps trainX trainY gamma c = do
           pair = take 2 . nub $ randomRs (0, mLen - 1) g1
           i = head pair
           j = pair !! 1
-      scores <- run3 scorePlan kMat aVec trainY
+      scores <- run scorePlan kMat aVec trainY
       let pi' = (scores !? (i :. Z)) + bVal
           pj' = (scores !? (j :. Z)) + bVal
           yi = trainY !? (i :. Z)

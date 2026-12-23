@@ -15,7 +15,7 @@ Haskell type-level multi-dimensional tensor library powered by a symbolic delaye
    - Multi-operator elementwise + zero-copy broadcast view fusion (eliminating intermediate broadcast buffers)
    - Static buffer liveness analysis & scratch slot reuse
 4. **Compilation Backends (`Data.Tensor.Compiler.{CPU,CUDA}`)**:
-   - **CPU**: C99 + OpenMP/SIMD + OpenBLAS JIT compiler with 128-bit architecture-fingerprinted atomic XDG `.so` caching, thread-safe `CompiledPlan`, input/output aliasing protection, and zero-allocation `MTensor` (`newTensor`/`run*Into`/`freeze`) execution.
+   - **CPU**: C99 + OpenMP/SIMD + OpenBLAS JIT compiler with 128-bit architecture-fingerprinted atomic XDG `.so` caching, polymorphic `compile`/`compileWith` & `run`/`runInto`, thread-safe `CompiledPlan`, input/output aliasing protection, and zero-allocation `MTensor` (`newTensor`/`runInto`/`freeze`) execution.
    - **CUDA**: Fused CUDA `__global__` kernels + tiled transpose + `cublas{S,D}gemm` code generation.
 
 ## System Prerequisites (CPU JIT)
@@ -27,8 +27,12 @@ The CPU backend compiles generated C99 kernels at runtime and links OpenBLAS + O
 
 Optional runtime environment variables:
 - `HTENSOR_CC` / `CC`: C compiler executable (default: `gcc`)
-- `HTENSOR_CFLAGS`: custom compiler flags (default: `-O3 -march=native -fno-math-errno -fno-trapping-math -fassociative-math -fopenmp -shared -fPIC`)
-- `HTENSOR_FAST_MATH=1`: enable `-ffast-math`
+- `HTENSOR_MATH_MODE`: floating-point semantics preset (`strict` | `balanced` | `fast`, default: `balanced`).
+  - `strict`: full IEEE-754 (preserves `NaN`/`Inf`/`-0.0`, disables FMA contraction via `-ffp-contract=off`, sequential `sumAll`)
+  - `balanced` (default): preserves `NaN`/`Inf`/`-0.0`, enables FMA contraction and deterministic fixed-block pairwise parallel `sumAll`
+  - `fast`: enables all fast-math IR rewrites and `-ffast-math`
+- `HTENSOR_FAST_MATH=1`: shorthand for `HTENSOR_MATH_MODE=fast`
+- `HTENSOR_CFLAGS`: custom compiler flags (overrides generated `MathFlags` GCC flags)
 - `HTENSOR_LDFLAGS`: custom linker flags (default: `-lopenblas -lm`)
 - `HTENSOR_CACHE_DIR`: override JIT `.so` cache directory (default: `$XDG_CACHE_HOME/htensor-jit`)
 - When running many `clonePlan` instances concurrently across Haskell threads (`+RTS -N`), set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to avoid thread oversubscription.
@@ -52,10 +56,10 @@ main = do
       w = repeatTensor 0.2  :: Matrix S 12 8 Float
       b = repeatTensor 0.1  :: Vector S 12 Float
 
-  plan <- compile3 $ \xE wE bE ->
+  plan <- compile $ \xE wE bE ->
     mapTensor sigmoid ((xE |*| transpose wE) |+| broadcastRow bE)
 
-  out <- run3 plan x w b
+  out <- run plan x w b
   print out
 ```
 

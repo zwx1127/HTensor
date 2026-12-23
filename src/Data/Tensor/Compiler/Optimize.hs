@@ -5,6 +5,7 @@ module Data.Tensor.Compiler.Optimize
     BufferLoc (..),
     MemoryPlan (..),
     optimizeGraph,
+    optimizeGraphWith,
     planMemory,
   )
 where
@@ -12,7 +13,7 @@ where
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (elemIndex, foldl', sortBy)
+import Data.List (foldl', sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
 import Data.Tensor.Compiler.IR
@@ -46,9 +47,13 @@ maxFusedBindings :: Int
 maxFusedBindings = 128
 
 optimizeGraph :: Graph -> (Graph, MemoryPlan, OptStats)
-optimizeGraph rawG =
-  let rawCount = length (gNodes rawG)
-      (optG, algCount, tgCount, ewCount) = runFixpoint 64 rawG 0 0 0
+optimizeGraph = optimizeGraphWith defaultConfig
+
+optimizeGraphWith :: CompileConfig -> Graph -> (Graph, MemoryPlan, OptStats)
+optimizeGraphWith cfg rawG =
+  let mf = mathFlags cfg
+      rawCount = length (gNodes rawG)
+      (optG, algCount, tgCount, ewCount) = runFixpoint mf 64 rawG 0 0 0
       (plan, naiveCount) = planMemoryWithNaive optG
       stats =
         OptStats
@@ -62,16 +67,16 @@ optimizeGraph rawG =
           }
    in (optG, plan, stats)
 
-runFixpoint :: Int -> Graph -> Int -> Int -> Int -> (Graph, Int, Int, Int)
-runFixpoint 0 g a tg ew = (g, a, tg, ew)
-runFixpoint k g a tg ew =
-  let (g1, a1) = passAlgebraic g
+runFixpoint :: MathFlags -> Int -> Graph -> Int -> Int -> Int -> (Graph, Int, Int, Int)
+runFixpoint _ 0 g a tg ew = (g, a, tg, ew)
+runFixpoint mf k g a tg ew =
+  let (g1, a1) = passAlgebraic mf g
       (g2, tg1) = passTransposeMatMul g1
-      (g3, ew1) = passFuseElementwise g2
+      (g3, ew1) = passFuseElementwise mf g2
       g4 = passDCEandCSE g3
       changed = a1 > 0 || tg1 > 0 || ew1 > 0 || g4 /= g
    in if changed
-        then runFixpoint (k - 1) g4 (a + a1) (tg + tg1) (ew + ew1)
+        then runFixpoint mf (k - 1) g4 (a + a1) (tg + tg1) (ew + ew1)
         else (g4, a, tg, ew)
 
 nodeMap :: Graph -> IntMap IRNode
@@ -88,8 +93,8 @@ useCounts g =
         (gNodes g)
 
 -- Algebraic and structural simplifications
-passAlgebraic :: Graph -> (Graph, Int)
-passAlgebraic g =
+passAlgebraic :: MathFlags -> Graph -> (Graph, Int)
+passAlgebraic mf g =
   let nmap = nodeMap g
       (nodes', rewrites, aliasMap) = foldl' (step nmap) ([], 0, IM.empty) (gNodes g)
       resolve x = IM.findWithDefault x x aliasMap
@@ -121,7 +126,7 @@ passAlgebraic g =
             OpElementwise [(x, AccessLinear)] (ScalarBlock [] (SArg 0)) ->
               (acc, cnt + 1, IM.insert (nodeId n) x aliases)
             OpElementwise xs blk ->
-              let (xs', blk') = canonicalizeElementwise xs blk
+              let (xs', blk') = canonicalizeElementwise mf xs blk
                in case (xs', blk') of
                     ([(x, AccessLinear)], ScalarBlock [] (SArg 0)) ->
                       (acc, cnt + 1, IM.insert (nodeId n) x aliases)
@@ -133,10 +138,11 @@ passAlgebraic g =
               (n {nodeOp = op} : acc, cnt, aliases)
 
 canonicalizeElementwise ::
+  MathFlags ->
   [(NodeId, AccessMode)] ->
   ScalarBlock ->
   ([(NodeId, AccessMode)], ScalarBlock)
-canonicalizeElementwise xs blk =
+canonicalizeElementwise mf xs blk =
   let -- Deduplicate identical (NodeId, AccessMode) arguments first so local CSE can merge them
       (dedupRev, oldToDedup, _) =
         foldl'
@@ -155,7 +161,7 @@ canonicalizeElementwise xs blk =
           { sbBindings = map (substScalar (\i -> SArg (oldToDedup IM.! i))) (sbBindings blk),
             sbResult = substScalar (\i -> SArg (oldToDedup IM.! i)) (sbResult blk)
           }
-      blkSimp = simplifyScalarBlock blkDedup
+      blkSimp = simplifyScalarBlock mf blkDedup
    in pruneUnusedArgs dedupXs blkSimp
 
 pruneUnusedArgs ::
@@ -194,8 +200,8 @@ passTransposeMatMul g =
       _ -> (nid, flag, 0)
 
 -- Multi-operator elementwise kernel fusion + zero-copy broadcast view fusion
-passFuseElementwise :: Graph -> (Graph, Int)
-passFuseElementwise g =
+passFuseElementwise :: MathFlags -> Graph -> (Graph, Int)
+passFuseElementwise mf g =
   let nmap = nodeMap g
       uses = useCounts g
       (nodes', cnt, _nmap') = foldl' (step uses) ([], 0, nmap) (gNodes g)
@@ -213,22 +219,22 @@ passFuseElementwise g =
       case findBroadcastView nmap targetDims xs of
         Just (argPos, newArg) ->
           let xs' = updateAt argPos newArg xs
-              (canonXs, canonBlk) = canonicalizeElementwise xs' blk
+              (canonXs, canonBlk) = canonicalizeElementwise mf xs' blk
            in fuseNodeAll nmap uses targetDims targetSz canonXs canonBlk (fusedAcc + 1)
         Nothing ->
           case findFusible nmap uses targetSz xs blk of
             Nothing -> (xs, blk, fusedAcc)
             Just (argPos, pXs, pBlk) ->
               let (mergedXs, mergedBlk) = inlineProducer argPos xs blk pXs pBlk
-                  (canonXs, canonBlk) = canonicalizeElementwise mergedXs mergedBlk
+                  (canonXs, canonBlk) = canonicalizeElementwise mf mergedXs mergedBlk
                in fuseNodeAll nmap uses targetDims targetSz canonXs canonBlk (fusedAcc + 1)
 
     -- Fuse OpBroadcastRow / OpBroadcastCol / OpBroadcastScalar into elementwise access modes
     findBroadcastView nmap targetDims xs = go 0 xs
       where
         go _ [] = Nothing
-        go !idx ((nid, mode) : rest) =
-          case mode of
+        go !idx ((nid, accessMode) : rest) =
+          case accessMode of
             AccessLinear ->
               case IM.lookup nid nmap of
                 Just (IRNode _ _ _ (OpBroadcastScalar src _)) ->
@@ -246,8 +252,8 @@ passFuseElementwise g =
       where
         cBindCount = length (sbBindings cBlk)
         go _ [] = Nothing
-        go !idx ((nid, mode) : rest) =
-          case mode of
+        go !idx ((nid, accessMode) : rest) =
+          case accessMode of
             AccessLinear ->
               case IM.lookup nid nmap of
                 Just (IRNode _ _ pSz (OpElementwise pXs pBlk))
@@ -263,30 +269,17 @@ passFuseElementwise g =
 
     -- Linear-time ANF/SSA inlining: append producer bindings and bind its result as an SLocal
     inlineProducer argPos cXs cBlk pXs pBlk =
-      let baseArgs = [(i, arg) | (i, arg) <- zip [0 ..] cXs, i /= argPos]
-          (dedupList, posMap) =
-            foldl'
-              ( \(lst, mp) (_, arg) ->
-                  case Map.lookup arg mp of
-                    Just _ -> (lst, mp)
-                    Nothing ->
-                      let newIdx = length lst
-                       in (lst ++ [arg], Map.insert arg newIdx mp)
-              )
-              ([], Map.empty)
-              baseArgs
-          (finalArgs, finalPosMap) =
-            foldl'
-              ( \(lst, mp) arg ->
-                  case Map.lookup arg mp of
-                    Just _ -> (lst, mp)
-                    Nothing ->
-                      let newIdx = length lst
-                       in (lst ++ [arg], Map.insert arg newIdx mp)
-              )
-              (dedupList, posMap)
-              pXs
-          remapP = substScalar (\pIdx -> SArg (finalPosMap Map.! (pXs !! pIdx)))
+      let addArg (revLst, !nextIdx, mp) arg =
+            case Map.lookup arg mp of
+              Just _ -> (revLst, nextIdx, mp)
+              Nothing -> (arg : revLst, nextIdx + 1, Map.insert arg nextIdx mp)
+          baseArgs = [arg | (i, arg) <- zip [0 ..] cXs, i /= argPos]
+          (rev1, next1, mp1) = foldl' addArg ([], 0 :: Int, Map.empty) baseArgs
+          (rev2, _, finalPosMap) = foldl' addArg (rev1, next1, mp1) pXs
+          finalArgs = reverse rev2
+          pIdxMap = IM.fromList [(i, finalPosMap Map.! arg) | (i, arg) <- zip [0 :: Int ..] pXs]
+          cIdxMap = IM.fromList [(i, finalPosMap Map.! arg) | (i, arg) <- zip [0 :: Int ..] cXs, i /= argPos]
+          remapP = substScalar (\pIdx -> SArg (pIdxMap IM.! pIdx))
           pBindsRemapped = map remapP (sbBindings pBlk)
           pResRemapped = remapP (sbResult pBlk)
           pBindCount = length pBindsRemapped
@@ -301,7 +294,7 @@ passFuseElementwise g =
               ( \ci ->
                   if ci == argPos
                     then replacementExpr
-                    else SArg (finalPosMap Map.! (cXs !! ci))
+                    else SArg (cIdxMap IM.! ci)
               )
               (\k -> SLocal (k + cShift))
           cBindsRemapped = map remapC (sbBindings cBlk)
@@ -328,22 +321,20 @@ passDCEandCSE g =
             )
             IS.empty
             liveNodes
-      -- Deduplicate small live constants (len <= 16) by value while preserving O(1) pass for large constants
-      (constsRev, constRemap) =
+      constById = IM.fromList (zip [0 :: Int ..] (gConsts g))
+      -- Deduplicate small live constants (len <= 16) in O(log K) via bitwise-ordered ConstVec Map
+      (constsRev, _, constRemap, _) =
         foldl'
-          ( \(acc, rmap) oldCid ->
-              let cv = gConsts g !! oldCid
-                  existing =
-                    if constVecLength cv <= 16
-                      then elemIndex cv (reverse acc)
-                      else Nothing
-               in case existing of
-                    Just dupIdx -> (acc, IM.insert oldCid dupIdx rmap)
+          ( \(acc, !nextCid, rmap, seenSmall) oldCid ->
+              let cv = constById IM.! oldCid
+                  isSmall = constVecLength cv <= 16
+               in case if isSmall then Map.lookup cv seenSmall else Nothing of
+                    Just dupIdx -> (acc, nextCid, IM.insert oldCid dupIdx rmap, seenSmall)
                     Nothing ->
-                      let newIdx = length acc
-                       in (cv : acc, IM.insert oldCid newIdx rmap)
+                      let seen' = if isSmall then Map.insert cv nextCid seenSmall else seenSmall
+                       in (cv : acc, nextCid + 1, IM.insert oldCid nextCid rmap, seen')
           )
-          ([], IM.empty)
+          ([], 0 :: Int, IM.empty, Map.empty)
           usedConsts
       consts' = reverse constsRev
       remappedConsts =
@@ -407,12 +398,12 @@ planMemoryWithNaive g =
           )
           (IM.singleton outRoot (length nodes))
           (zip [0 ..] nodes)
-      initState = (IM.empty, [], [], 0 :: Int)
+      initState = (IM.empty, IM.empty, IS.empty, 0 :: Int)
       (locMap, slotSizes, _, naiveCount) =
         foldl' (assignStep rootOf outRoot outRootCanWriteDirect lastUse) initState (zip [0 ..] nodes)
       needsCopy = not outRootCanWriteDirect
    in ( MemoryPlan
-          { mpSlotSizes = slotSizes,
+          { mpSlotSizes = IM.elems slotSizes,
             mpNodeLoc = locMap,
             mpOutputNeedsCopy = needsCopy
           },
@@ -447,23 +438,22 @@ planMemoryWithNaive g =
               IM.findWithDefault (-1) r lastUse == stepIdx,
               Just (LocScratch sId) <- [IM.lookup r locMap']
             ]
-          freeSlotsFinal = foldl' (\fs s -> if s `elem` fs then fs else s : fs) freeSlots' freedNow
+          freeSlotsFinal = foldl' (flip IS.insert) freeSlots' freedNow
        in (locMap', slotSizes', freeSlotsFinal, naiveCnt')
 
     allocSlot reqSz slotSizes freeSlots =
-      let indexedFree = [(sId, slotSizes !! sId) | sId <- freeSlots]
+      let indexedFree = [(sId, slotSizes IM.! sId) | sId <- IS.toList freeSlots]
           fitting = sortBy (comparing snd) [p | p@(_, sz) <- indexedFree, sz >= reqSz]
        in case fitting of
             (bestId, _) : _ ->
-              (bestId, slotSizes, filter (/= bestId) freeSlots)
+              (bestId, slotSizes, IS.delete bestId freeSlots)
             [] ->
               case sortBy (comparing (negate . snd)) indexedFree of
                 (largestId, _) : _ ->
-                  let slotSizes' = updateAt largestId reqSz slotSizes
-                   in (largestId, slotSizes', filter (/= largestId) freeSlots)
+                  (largestId, IM.insert largestId reqSz slotSizes, IS.delete largestId freeSlots)
                 [] ->
-                  let newId = length slotSizes
-                   in (newId, slotSizes ++ [reqSz], freeSlots)
+                  let newId = IM.size slotSizes
+                   in (newId, IM.insert newId reqSz slotSizes, freeSlots)
 
 updateAt :: Int -> a -> [a] -> [a]
 updateAt idx val xs =

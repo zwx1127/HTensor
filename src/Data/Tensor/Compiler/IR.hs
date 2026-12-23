@@ -7,6 +7,17 @@
 
 module Data.Tensor.Compiler.IR
   ( DType (..),
+    MathFlags (..),
+    strictMath,
+    balancedMath,
+    fastMath,
+    mathFlagsLabel,
+    CompileConfig (..),
+    strictConfig,
+    balancedConfig,
+    fastConfig,
+    defaultConfig,
+    withMath,
     ScalarLit (..),
     TensorScalar (..),
     NodeId,
@@ -19,6 +30,7 @@ module Data.Tensor.Compiler.IR
     NodeOp (..),
     IRNode (..),
     Graph (..),
+    findOutputNode,
     lowerTensor,
     simplifyScalar,
     simplifyScalarBlock,
@@ -31,11 +43,15 @@ module Data.Tensor.Compiler.IR
     collectBlockArgs,
     nodeInputs,
     remapNodeInputs,
+    ScalarFeatures (..),
+    graphScalarFeatures,
     cTypeName,
     cMathFn,
     cLiteral,
     cZeroLit,
     cOneLit,
+    cMathHelpers,
+    emitScalarCExpr,
   )
 where
 
@@ -53,18 +69,111 @@ import Data.Tensor.Shape
 import Data.Tensor.Source.Storable
 import Data.Tensor.Symbolic.Internal
 import qualified Data.Vector.Storable as VS
+import Data.Word (Word32, Word64)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (Storable, sizeOf)
+import GHC.Float (castDoubleToWord64, castFloatToWord32)
 import GHC.TypeLits (natVal)
 
 data DType = F32 | F64 | I64
   deriving (Eq, Ord, Show)
 
-data ScalarLit
-  = LitFloat !Double
-  | LitInt !Int64
+-- | Orthogonal floating-point optimization flags (modeled after LLVM fast-math flags).
+-- All flags are @False@ in 'strictMath' and @True@ in 'fastMath'.
+data MathFlags = MathFlags
+  { -- | Assume floating-point arguments and results are never NaN.
+    ignoreNaNs :: !Bool,
+    -- | Assume floating-point arguments and results are never ±Infinity.
+    ignoreInfs :: !Bool,
+    -- | Treat the sign of zero (@+0.0@ vs @-0.0@) as insignificant.
+    ignoreSignedZeros :: !Bool,
+    -- | Allow floating-point reassociation (e.g., deterministic parallel/pairwise reductions).
+    allowReassoc :: !Bool,
+    -- | Allow FMA contraction (@a * b + c@).
+    allowFMA :: !Bool,
+    -- | Allow approximate transcendental / reciprocal math (e.g., @-freciprocal-math@ / @--use_fast_math@).
+    allowApproxMath :: !Bool
+  }
   deriving (Eq, Ord, Show)
+
+-- | Strict IEEE-754 semantics: preserves NaN, Infinity, signed zero, sequential reductions, and forbids FMA contraction.
+strictMath :: MathFlags
+strictMath =
+  MathFlags
+    { ignoreNaNs = False,
+      ignoreInfs = False,
+      ignoreSignedZeros = False,
+      allowReassoc = False,
+      allowFMA = False,
+      allowApproxMath = False
+    }
+
+-- | Balanced default for tensor computing: preserves NaN, Infinity, and signed zero,
+-- while permitting FMA contraction and deterministic parallel/pairwise reductions.
+balancedMath :: MathFlags
+balancedMath =
+  strictMath
+    { allowReassoc = True,
+      allowFMA = True
+    }
+
+-- | Maximum-throughput fast-math preset (corresponds to @-ffast-math@).
+fastMath :: MathFlags
+fastMath =
+  MathFlags
+    { ignoreNaNs = True,
+      ignoreInfs = True,
+      ignoreSignedZeros = True,
+      allowReassoc = True,
+      allowFMA = True,
+      allowApproxMath = True
+    }
+
+mathFlagsLabel :: MathFlags -> String
+mathFlagsLabel mf
+  | mf == strictMath = "strict"
+  | mf == balancedMath = "balanced"
+  | mf == fastMath = "fast"
+  | otherwise = show mf
+
+-- | Pure compilation semantics configuration shared across IR optimization and backends.
+data CompileConfig = CompileConfig
+  { mathFlags :: !MathFlags
+  }
+  deriving (Eq, Ord, Show)
+
+strictConfig :: CompileConfig
+strictConfig = CompileConfig {mathFlags = strictMath}
+
+balancedConfig :: CompileConfig
+balancedConfig = CompileConfig {mathFlags = balancedMath}
+
+fastConfig :: CompileConfig
+fastConfig = CompileConfig {mathFlags = fastMath}
+
+defaultConfig :: CompileConfig
+defaultConfig = balancedConfig
+
+withMath :: MathFlags -> CompileConfig
+withMath mf = defaultConfig {mathFlags = mf}
+
+data ScalarLit
+  = LitF32 !Float
+  | LitF64 !Double
+  | LitI64 !Int64
+  deriving (Show)
+
+scalarLitKey :: ScalarLit -> (Int, Word64)
+scalarLitKey (LitF32 x) = (0, fromIntegral (castFloatToWord32 x))
+scalarLitKey (LitF64 x) = (1, castDoubleToWord64 x)
+scalarLitKey (LitI64 n) = (2, fromIntegral n)
+
+instance Eq ScalarLit where
+  a == b = scalarLitKey a == scalarLitKey b
+
+instance Ord ScalarLit where
+  compare a b = compare (scalarLitKey a) (scalarLitKey b)
 
 cTypeName :: DType -> String
 cTypeName F32 = "float"
@@ -76,14 +185,19 @@ cMathFn F32 fn = fn ++ "f"
 cMathFn F64 fn = fn
 cMathFn I64 fn = fn
 
-cFloatLit :: DType -> Double -> String
-cFloatLit dt x
+cFloat32Lit :: Float -> String
+cFloat32Lit x
   | isNaN x = "NAN"
   | isInfinite x = if x > 0 then "INFINITY" else "(-INFINITY)"
-  | otherwise = case dt of
-      F32 -> show x ++ "f"
-      F64 -> show x
-      I64 -> show (round x :: Int64) ++ "LL"
+  | isNegativeZero x = "(-0.0f)"
+  | otherwise = show x ++ "f"
+
+cFloat64Lit :: Double -> String
+cFloat64Lit x
+  | isNaN x = "NAN"
+  | isInfinite x = if x > 0 then "INFINITY" else "(-INFINITY)"
+  | isNegativeZero x = "(-0.0)"
+  | otherwise = show x
 
 cInt64Lit :: Int64 -> String
 cInt64Lit n
@@ -91,9 +205,15 @@ cInt64Lit n
   | otherwise = show n ++ "LL"
 
 cLiteral :: DType -> ScalarLit -> String
-cLiteral dt (LitFloat x) = cFloatLit dt x
-cLiteral I64 (LitInt n) = cInt64Lit n
-cLiteral dt (LitInt n) = cFloatLit dt (fromIntegral n)
+cLiteral F32 (LitF32 x) = cFloat32Lit x
+cLiteral F64 (LitF32 x) = cFloat64Lit (realToFrac x)
+cLiteral I64 (LitF32 x) = cInt64Lit (round x)
+cLiteral F32 (LitF64 x) = cFloat32Lit (realToFrac x)
+cLiteral F64 (LitF64 x) = cFloat64Lit x
+cLiteral I64 (LitF64 x) = cInt64Lit (round x)
+cLiteral F32 (LitI64 n) = cFloat32Lit (fromIntegral n)
+cLiteral F64 (LitI64 n) = cFloat64Lit (fromIntegral n)
+cLiteral I64 (LitI64 n) = cInt64Lit n
 
 cZeroLit :: DType -> String
 cZeroLit F32 = "0.0f"
@@ -111,10 +231,23 @@ data ConstVec
   | ConstI64 !(VS.Vector Int)
 
 instance Eq ConstVec where
-  ConstF32 a == ConstF32 b = a == b
-  ConstF64 a == ConstF64 b = a == b
+  ConstF32 a == ConstF32 b =
+    (VS.unsafeCast a :: VS.Vector Word32) == VS.unsafeCast b
+  ConstF64 a == ConstF64 b =
+    (VS.unsafeCast a :: VS.Vector Word64) == VS.unsafeCast b
   ConstI64 a == ConstI64 b = a == b
   _ == _ = False
+
+instance Ord ConstVec where
+  compare (ConstF32 a) (ConstF32 b) =
+    compare (VS.unsafeCast a :: VS.Vector Word32) (VS.unsafeCast b)
+  compare (ConstF32 _) _ = LT
+  compare _ (ConstF32 _) = GT
+  compare (ConstF64 a) (ConstF64 b) =
+    compare (VS.unsafeCast a :: VS.Vector Word64) (VS.unsafeCast b)
+  compare (ConstF64 _) _ = LT
+  compare _ (ConstF64 _) = GT
+  compare (ConstI64 a) (ConstI64 b) = compare a b
 
 instance Show ConstVec where
   show (ConstF32 v) = "ConstF32[" ++ show (VS.length v) ++ "]"
@@ -145,12 +278,12 @@ class (Storable e, Num e, Real e) => TensorScalar e where
 
 instance TensorScalar Float where
   dtypeOf _ = F32
-  toScalarLit = LitFloat . realToFrac
+  toScalarLit = LitF32
   packConstVec = ConstF32
 
 instance TensorScalar Double where
   dtypeOf _ = F64
-  toScalarLit = LitFloat
+  toScalarLit = LitF64
   packConstVec = ConstF64
 
 instance TensorScalar Int where
@@ -158,7 +291,7 @@ instance TensorScalar Int where
     if sizeOf (0 :: Int) == 8
       then I64
       else error "HTensor: Int backend requires 64-bit Int (sizeOf Int == 8)"
-  toScalarLit = LitInt . fromIntegral
+  toScalarLit = LitI64 . fromIntegral
   packConstVec = ConstI64
 
 type NodeId = Int
@@ -238,7 +371,7 @@ data Graph = Graph
   deriving (Eq, Show)
 
 lowerExp :: (TensorScalar e) => Exp e -> ScalarBlock
-lowerExp = simplifyScalarBlock . scalarBlock . go
+lowerExp = simplifyScalarBlock strictMath . scalarBlock . go
   where
     go (ELit x) = SLit (toScalarLit x)
     go (EVar i) = SArg i
@@ -259,103 +392,173 @@ lowerExp = simplifyScalarBlock . scalarBlock . go
     go (EMax a b) = SMax (go a) (go b)
     go (EMin a b) = SMin (go a) (go b)
 
-isZeroLit :: ScalarLit -> Bool
-isZeroLit (LitFloat 0) = True
-isZeroLit (LitInt 0) = True
-isZeroLit _ = False
+isAnyZeroLit :: ScalarLit -> Bool
+isAnyZeroLit (LitF32 x) = x == 0
+isAnyZeroLit (LitF64 x) = x == 0
+isAnyZeroLit (LitI64 n) = n == 0
+
+isPosZeroLit :: ScalarLit -> Bool
+isPosZeroLit (LitF32 x) = x == 0 && not (isNegativeZero x)
+isPosZeroLit (LitF64 x) = x == 0 && not (isNegativeZero x)
+isPosZeroLit (LitI64 n) = n == 0
+
+isNegZeroLit :: ScalarLit -> Bool
+isNegZeroLit (LitF32 x) = isNegativeZero x
+isNegZeroLit (LitF64 x) = isNegativeZero x
+isNegZeroLit (LitI64 n) = n == 0
+
+isIntLit :: ScalarLit -> Bool
+isIntLit (LitI64 _) = True
+isIntLit _ = False
 
 isOneLit :: ScalarLit -> Bool
-isOneLit (LitFloat 1) = True
-isOneLit (LitInt 1) = True
+isOneLit (LitF32 1) = True
+isOneLit (LitF64 1) = True
+isOneLit (LitI64 1) = True
 isOneLit _ = False
 
 isNegOneLit :: ScalarLit -> Bool
-isNegOneLit (LitFloat (-1)) = True
-isNegOneLit (LitInt (-1)) = True
+isNegOneLit (LitF32 (-1)) = True
+isNegOneLit (LitF64 (-1)) = True
+isNegOneLit (LitI64 (-1)) = True
 isNegOneLit _ = False
 
-foldUnaryLit :: (Double -> Double) -> (Int64 -> Int64) -> ScalarLit -> ScalarLit
-foldUnaryLit ff _ (LitFloat x) = LitFloat (ff x)
-foldUnaryLit _ fi (LitInt n) = LitInt (fi n)
+isTwoLit :: ScalarLit -> Bool
+isTwoLit (LitF32 2) = True
+isTwoLit (LitF64 2) = True
+isTwoLit (LitI64 2) = True
+isTwoLit _ = False
 
-foldBinLit :: (Double -> Double -> Double) -> (Int64 -> Int64 -> Int64) -> ScalarLit -> ScalarLit -> ScalarLit
-foldBinLit ff _ (LitFloat x) (LitFloat y) = LitFloat (ff x y)
-foldBinLit _ fi (LitInt x) (LitInt y) = LitInt (fi x y)
-foldBinLit ff _ (LitFloat x) (LitInt y) = LitFloat (ff x (fromIntegral y))
-foldBinLit ff _ (LitInt x) (LitFloat y) = LitFloat (ff (fromIntegral x) y)
+litOneLike :: ScalarLit -> ScalarLit
+litOneLike (LitF32 _) = LitF32 1
+litOneLike (LitF64 _) = LitF64 1
+litOneLike (LitI64 _) = LitI64 1
 
-simplifyScalar :: ScalarOp -> ScalarOp
-simplifyScalar s = case s of
-  SLit x -> SLit x
-  SArg i -> SArg i
-  SLocal i -> SLocal i
-  SNeg a -> case simplifyScalar a of
-    SLit x -> SLit (foldUnaryLit negate negate x)
-    SNeg x -> x
-    x -> SNeg x
-  SAbs a -> case simplifyScalar a of
-    SLit x -> SLit (foldUnaryLit abs abs x)
-    SAbs x -> SAbs x
-    x -> SAbs x
-  SSignum a -> case simplifyScalar a of
-    SLit x -> SLit (foldUnaryLit signum signum x)
-    x -> SSignum x
-  SAdd a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit x, SLit y) -> SLit (foldBinLit (+) (+) x y)
-    (SLit x, y) | isZeroLit x -> y
-    (x, SLit y) | isZeroLit y -> x
-    (x, SNeg y) -> simplifyScalar (SSub x y)
-    (x, y) -> SAdd x y
-  SSub a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit x, SLit y) -> SLit (foldBinLit (-) (-) x y)
-    (x, SLit y) | isZeroLit y -> x
-    (SLit x, y) | isZeroLit x -> simplifyScalar (SNeg y)
-    (x, SNeg y) -> simplifyScalar (SAdd x y)
-    (x, y) -> SSub x y
-  SMul a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit x, SLit y) -> SLit (foldBinLit (*) (*) x y)
-    (SLit x, _) | isZeroLit x -> SLit x
-    (_, SLit y) | isZeroLit y -> SLit y
-    (SLit x, y) | isOneLit x -> y
-    (x, SLit y) | isOneLit y -> x
-    (SLit x, y) | isNegOneLit x -> simplifyScalar (SNeg y)
-    (x, SLit y) | isNegOneLit y -> simplifyScalar (SNeg x)
-    (x, y) -> SMul x y
-  SDiv a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit (LitFloat x), SLit (LitFloat y)) | y /= 0 -> SLit (LitFloat (x / y))
-    (x, SLit y) | isOneLit y -> x
-    (x, SLit y) | isNegOneLit y -> simplifyScalar (SNeg x)
-    (x, y) -> SDiv x y
-  SExp a -> case simplifyScalar a of
-    SLit (LitFloat x) -> SLit (LitFloat (exp x))
-    x -> SExp x
-  SLog a -> case simplifyScalar a of
-    SLit (LitFloat x) | x > 0 -> SLit (LitFloat (log x))
-    x -> SLog x
-  SSqrt a -> case simplifyScalar a of
-    SLit (LitFloat x) | x >= 0 -> SLit (LitFloat (sqrt x))
-    x -> SSqrt x
-  SSin a -> case simplifyScalar a of
-    SLit (LitFloat x) -> SLit (LitFloat (sin x))
-    x -> SSin x
-  SCos a -> case simplifyScalar a of
-    SLit (LitFloat x) -> SLit (LitFloat (cos x))
-    x -> SCos x
-  STanh a -> case simplifyScalar a of
-    SLit (LitFloat x) -> SLit (LitFloat (tanh x))
-    x -> STanh x
-  SPow a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit (LitFloat x), SLit (LitFloat y)) -> SLit (LitFloat (x ** y))
-    (x, SLit y) | isOneLit y -> x
-    (_, SLit y) | isZeroLit y -> SLit (LitFloat 1)
-    (x, SLit (LitFloat 2)) -> simplifyScalar (SMul x x)
-    (x, y) -> SPow x y
-  SMax a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit x, SLit y) -> SLit (foldBinLit max max x y)
-    (x, y) -> SMax x y
-  SMin a b -> case (simplifyScalar a, simplifyScalar b) of
-    (SLit x, SLit y) -> SLit (foldBinLit min min x y)
-    (x, y) -> SMin x y
+cFmax :: (RealFloat a) => a -> a -> a
+cFmax x y
+  | isNaN x = y
+  | isNaN y = x
+  | x == 0 && y == 0 = if isNegativeZero x then y else x
+  | otherwise = if x >= y then x else y
+
+cFmin :: (RealFloat a) => a -> a -> a
+cFmin x y
+  | isNaN x = y
+  | isNaN y = x
+  | x == 0 && y == 0 = if isNegativeZero x then x else y
+  | otherwise = if x <= y then x else y
+
+foldUnaryLit ::
+  (Float -> Float) ->
+  (Double -> Double) ->
+  (Int64 -> Int64) ->
+  ScalarLit ->
+  ScalarLit
+foldUnaryLit f32 _ _ (LitF32 x) = LitF32 (f32 x)
+foldUnaryLit _ f64 _ (LitF64 x) = LitF64 (f64 x)
+foldUnaryLit _ _ fi (LitI64 n) = LitI64 (fi n)
+
+foldBinLit ::
+  (Float -> Float -> Float) ->
+  (Double -> Double -> Double) ->
+  (Int64 -> Int64 -> Int64) ->
+  ScalarLit ->
+  ScalarLit ->
+  ScalarLit
+foldBinLit f32 _ _ (LitF32 x) (LitF32 y) = LitF32 (f32 x y)
+foldBinLit _ f64 _ (LitF64 x) (LitF64 y) = LitF64 (f64 x y)
+foldBinLit _ _ fi (LitI64 x) (LitI64 y) = LitI64 (fi x y)
+foldBinLit f32 _ _ (LitF32 x) (LitI64 y) = LitF32 (f32 x (fromIntegral y))
+foldBinLit f32 _ _ (LitI64 x) (LitF32 y) = LitF32 (f32 (fromIntegral x) y)
+foldBinLit _ f64 _ (LitF64 x) (LitI64 y) = LitF64 (f64 x (fromIntegral y))
+foldBinLit _ f64 _ (LitI64 x) (LitF64 y) = LitF64 (f64 (fromIntegral x) y)
+foldBinLit _ f64 _ (LitF32 x) (LitF64 y) = LitF64 (f64 (realToFrac x) y)
+foldBinLit _ f64 _ (LitF64 x) (LitF32 y) = LitF64 (f64 x (realToFrac y))
+
+simplifyScalar :: MathFlags -> ScalarOp -> ScalarOp
+simplifyScalar mf = go
+  where
+    allowZeroMul = ignoreNaNs mf && ignoreInfs mf && ignoreSignedZeros mf
+    allowZeroSign = ignoreSignedZeros mf
+    go s = case s of
+      SLit x -> SLit x
+      SArg i -> SArg i
+      SLocal i -> SLocal i
+      SNeg a -> case go a of
+        SLit x -> SLit (foldUnaryLit negate negate negate x)
+        SNeg x -> x
+        x -> SNeg x
+      SAbs a -> case go a of
+        SLit x -> SLit (foldUnaryLit abs abs abs x)
+        SAbs x -> SAbs x
+        x -> SAbs x
+      SSignum a -> case go a of
+        SLit x -> SLit (foldUnaryLit signum signum signum x)
+        x -> SSignum x
+      SAdd a b -> case (go a, go b) of
+        (SLit x, SLit y) -> SLit (foldBinLit (+) (+) (+) x y)
+        (SLit x, y) | isNegZeroLit x || (allowZeroSign && isAnyZeroLit x) -> y
+        (x, SLit y) | isNegZeroLit y || (allowZeroSign && isAnyZeroLit y) -> x
+        (x, SNeg y) -> go (SSub x y)
+        (x, y) -> SAdd x y
+      SSub a b -> case (go a, go b) of
+        (SLit x, SLit y) -> SLit (foldBinLit (-) (-) (-) x y)
+        (x, SLit y) | isPosZeroLit y || (allowZeroSign && isAnyZeroLit y) -> x
+        (SLit x, y) | isNegZeroLit x || (allowZeroSign && isAnyZeroLit x) -> go (SNeg y)
+        (x, SNeg y) -> go (SAdd x y)
+        (x, y) -> SSub x y
+      SMul a b -> case (go a, go b) of
+        (SLit x, SLit y) -> SLit (foldBinLit (*) (*) (*) x y)
+        (SLit x, _) | (isIntLit x || allowZeroMul) && isAnyZeroLit x -> SLit x
+        (_, SLit y) | (isIntLit y || allowZeroMul) && isAnyZeroLit y -> SLit y
+        (SLit x, y) | isOneLit x -> y
+        (x, SLit y) | isOneLit y -> x
+        (SLit x, y) | isNegOneLit x -> go (SNeg y)
+        (x, SLit y) | isNegOneLit y -> go (SNeg x)
+        (x, y) -> SMul x y
+      SDiv a b -> case (go a, go b) of
+        (SLit (LitF32 x), SLit (LitF32 y)) | y /= 0 -> SLit (LitF32 (x / y))
+        (SLit (LitF64 x), SLit (LitF64 y)) | y /= 0 -> SLit (LitF64 (x / y))
+        (x, SLit y) | isOneLit y -> x
+        (x, SLit y) | isNegOneLit y -> go (SNeg x)
+        (x, y) -> SDiv x y
+      SExp a -> case go a of
+        SLit (LitF32 x) -> SLit (LitF32 (exp x))
+        SLit (LitF64 x) -> SLit (LitF64 (exp x))
+        x -> SExp x
+      SLog a -> case go a of
+        SLit (LitF32 x) | x > 0 -> SLit (LitF32 (log x))
+        SLit (LitF64 x) | x > 0 -> SLit (LitF64 (log x))
+        x -> SLog x
+      SSqrt a -> case go a of
+        SLit (LitF32 x) | x >= 0 -> SLit (LitF32 (sqrt x))
+        SLit (LitF64 x) | x >= 0 -> SLit (LitF64 (sqrt x))
+        x -> SSqrt x
+      SSin a -> case go a of
+        SLit (LitF32 x) -> SLit (LitF32 (sin x))
+        SLit (LitF64 x) -> SLit (LitF64 (sin x))
+        x -> SSin x
+      SCos a -> case go a of
+        SLit (LitF32 x) -> SLit (LitF32 (cos x))
+        SLit (LitF64 x) -> SLit (LitF64 (cos x))
+        x -> SCos x
+      STanh a -> case go a of
+        SLit (LitF32 x) -> SLit (LitF32 (tanh x))
+        SLit (LitF64 x) -> SLit (LitF64 (tanh x))
+        x -> STanh x
+      SPow a b -> case (go a, go b) of
+        (SLit (LitF32 x), SLit (LitF32 y)) -> SLit (LitF32 (x ** y))
+        (SLit (LitF64 x), SLit (LitF64 y)) -> SLit (LitF64 (x ** y))
+        (x, SLit y) | isOneLit y -> x
+        (_, SLit y) | isAnyZeroLit y -> SLit (litOneLike y)
+        (x, SLit y) | isTwoLit y -> go (SMul x x)
+        (x, y) -> SPow x y
+      SMax a b -> case (go a, go b) of
+        (SLit x, SLit y) -> SLit (foldBinLit cFmax cFmax max x y)
+        (x, y) -> SMax x y
+      SMin a b -> case (go a, go b) of
+        (SLit x, SLit y) -> SLit (foldBinLit cFmin cFmin min x y)
+        (x, y) -> SMin x y
 
 isAtomicScalar :: ScalarOp -> Bool
 isAtomicScalar (SLit _) = True
@@ -435,14 +638,14 @@ internDag op = do
 -- | Simplify a 'ScalarBlock': algebraic folding, atomic propagation,
 -- hash-consing local CSE (hoisting only shared subexpressions and non-atomic
 -- 'SSignum' operands into 'SLocal' bindings), and dead-local pruning.
-simplifyScalarBlock :: ScalarBlock -> ScalarBlock
-simplifyScalarBlock (ScalarBlock bs res) =
+simplifyScalarBlock :: MathFlags -> ScalarBlock -> ScalarBlock
+simplifyScalarBlock mf (ScalarBlock bs res) =
   let -- Step 1: Algebraic simplification + propagate atomic locals
       (bs1Rev, atomicEnv, _) =
         foldl'
           ( \(acc, aEnv, nextL) (oldIdx, expr) ->
               let subst' = substScalarWithLocals SArg (\k -> IM.findWithDefault (SLocal k) k aEnv) expr
-                  expr' = simplifyScalar subst'
+                  expr' = simplifyScalar mf subst'
                in if isAtomicScalar expr'
                     then (acc, IM.insert oldIdx expr' aEnv, nextL)
                     else (expr' : acc, IM.insert oldIdx (SLocal nextL) aEnv, nextL + 1)
@@ -450,7 +653,7 @@ simplifyScalarBlock (ScalarBlock bs res) =
           ([], IM.empty, 0 :: Int)
           (zip [0 :: Int ..] bs)
       bs1 = reverse bs1Rev
-      res1 = simplifyScalar (substScalarWithLocals SArg (\k -> IM.findWithDefault (SLocal k) k atomicEnv) res)
+      res1 = simplifyScalar mf (substScalarWithLocals SArg (\k -> IM.findWithDefault (SLocal k) k atomicEnv) res)
 
       -- Step 2: Hash-cons into a maximal-sharing DAG
       buildAll = do
@@ -459,26 +662,31 @@ simplifyScalarBlock (ScalarBlock bs res) =
       buildBinding env (idx, expr) = do
         did <- buildExpr env expr
         return (IM.insert idx did env)
-      buildExpr env e = case e of
-        SLit x -> internDag (DLit x)
-        SArg i -> internDag (DArg i)
-        SLocal k -> return (env IM.! k)
-        SNeg a -> buildExpr env a >>= internDag . DNeg
-        SAbs a -> buildExpr env a >>= internDag . DAbs
-        SSignum a -> buildExpr env a >>= internDag . DSignum
-        SAdd a b -> join (liftM2 (\x y -> internDag (DAdd x y)) (buildExpr env a) (buildExpr env b))
-        SSub a b -> join (liftM2 (\x y -> internDag (DSub x y)) (buildExpr env a) (buildExpr env b))
-        SMul a b -> join (liftM2 (\x y -> internDag (DMul x y)) (buildExpr env a) (buildExpr env b))
-        SDiv a b -> join (liftM2 (\x y -> internDag (DDiv x y)) (buildExpr env a) (buildExpr env b))
-        SExp a -> buildExpr env a >>= internDag . DExp
-        SLog a -> buildExpr env a >>= internDag . DLog
-        SSqrt a -> buildExpr env a >>= internDag . DSqrt
-        SSin a -> buildExpr env a >>= internDag . DSin
-        SCos a -> buildExpr env a >>= internDag . DCos
-        STanh a -> buildExpr env a >>= internDag . DTanh
-        SPow a b -> join (liftM2 (\x y -> internDag (DPow x y)) (buildExpr env a) (buildExpr env b))
-        SMax a b -> join (liftM2 (\x y -> internDag (DMax x y)) (buildExpr env a) (buildExpr env b))
-        SMin a b -> join (liftM2 (\x y -> internDag (DMin x y)) (buildExpr env a) (buildExpr env b))
+      buildExpr env e =
+        let bin ctor a b = do
+              x <- buildExpr env a
+              y <- buildExpr env b
+              internDag (ctor x y)
+         in case e of
+              SLit x -> internDag (DLit x)
+              SArg i -> internDag (DArg i)
+              SLocal k -> return (env IM.! k)
+              SNeg a -> buildExpr env a >>= internDag . DNeg
+              SAbs a -> buildExpr env a >>= internDag . DAbs
+              SSignum a -> buildExpr env a >>= internDag . DSignum
+              SAdd a b -> bin DAdd a b
+              SSub a b -> bin DSub a b
+              SMul a b -> bin DMul a b
+              SDiv a b -> bin DDiv a b
+              SExp a -> buildExpr env a >>= internDag . DExp
+              SLog a -> buildExpr env a >>= internDag . DLog
+              SSqrt a -> buildExpr env a >>= internDag . DSqrt
+              SSin a -> buildExpr env a >>= internDag . DSin
+              SCos a -> buildExpr env a >>= internDag . DCos
+              STanh a -> buildExpr env a >>= internDag . DTanh
+              SPow a b -> bin DPow a b
+              SMax a b -> bin DMax a b
+              SMin a b -> bin DMin a b
 
       (rootDagId, dagSt) = runState buildAll (DagBuild 0 IM.empty Map.empty)
       dagNodes = dbNodes dagSt
@@ -649,6 +857,116 @@ collectBlockArgs :: ScalarBlock -> IntSet
 collectBlockArgs (ScalarBlock bs r) =
   foldl' (\acc e -> IS.union acc (collectArgs e)) (collectArgs r) bs
 
+findOutputNode :: Graph -> IRNode
+findOutputNode g =
+  case filter (\n -> nodeId n == gOutput g) (gNodes g) of
+    (n : _) -> n
+    [] -> error ("Data.Tensor.Compiler.IR.findOutputNode: missing output node %" ++ show (gOutput g))
+
+data ScalarFeatures = ScalarFeatures
+  { sfSignum :: !Bool,
+    sfMax :: !Bool,
+    sfMin :: !Bool
+  }
+  deriving (Eq, Show)
+
+noScalarFeatures :: ScalarFeatures
+noScalarFeatures = ScalarFeatures False False False
+
+mergeFeatures :: ScalarFeatures -> ScalarFeatures -> ScalarFeatures
+mergeFeatures (ScalarFeatures s1 x1 n1) (ScalarFeatures s2 x2 n2) =
+  ScalarFeatures (s1 || s2) (x1 || x2) (n1 || n2)
+
+scalarFeaturesOp :: ScalarOp -> ScalarFeatures
+scalarFeaturesOp s = case s of
+  SLit _ -> noScalarFeatures
+  SArg _ -> noScalarFeatures
+  SLocal _ -> noScalarFeatures
+  SNeg a -> scalarFeaturesOp a
+  SAbs a -> scalarFeaturesOp a
+  SSignum a -> mergeFeatures (ScalarFeatures True False False) (scalarFeaturesOp a)
+  SAdd a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
+  SSub a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
+  SMul a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
+  SDiv a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
+  SExp a -> scalarFeaturesOp a
+  SLog a -> scalarFeaturesOp a
+  SSqrt a -> scalarFeaturesOp a
+  SSin a -> scalarFeaturesOp a
+  SCos a -> scalarFeaturesOp a
+  STanh a -> scalarFeaturesOp a
+  SPow a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
+  SMax a b -> mergeFeatures (ScalarFeatures False True False) (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
+  SMin a b -> mergeFeatures (ScalarFeatures False False True) (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
+
+graphScalarFeatures :: Graph -> ScalarFeatures
+graphScalarFeatures g = foldl' step noScalarFeatures (gNodes g)
+  where
+    step acc n = case nodeOp n of
+      OpElementwise _ (ScalarBlock bs r) | nodeSize n > 0 ->
+        foldl' (\a e -> mergeFeatures a (scalarFeaturesOp e)) (mergeFeatures acc (scalarFeaturesOp r)) bs
+      _ -> acc
+
+-- | Emit only the C / CUDA scalar helper functions actually referenced by the graph.
+cMathHelpers :: String -> MathFlags -> DType -> ScalarFeatures -> [String]
+cMathHelpers qual mf dt feats =
+  let fastSignum = ignoreNaNs mf && ignoreSignedZeros mf
+      fastMinMax = ignoreSignedZeros mf
+      helpers = case dt of
+        I64 ->
+          [qual ++ "static inline int64_t htensor_imax64(int64_t a, int64_t b) { return a > b ? a : b; }" | sfMax feats]
+            ++ [qual ++ "static inline int64_t htensor_imin64(int64_t a, int64_t b) { return a < b ? a : b; }" | sfMin feats]
+        F32 ->
+          [qual ++ "static inline float htensor_signum_f32(float x) { if (isnan(x) || x == 0.0f) return x; return x > 0.0f ? 1.0f : -1.0f; }" | sfSignum feats && not fastSignum]
+            ++ [qual ++ "static inline float htensor_fmax_f32(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return signbit(a) ? b : a; return a > b ? a : b; }" | sfMax feats && not fastMinMax]
+            ++ [qual ++ "static inline float htensor_fmin_f32(float a, float b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0f && b == 0.0f) return signbit(a) ? a : b; return a < b ? a : b; }" | sfMin feats && not fastMinMax]
+        F64 ->
+          [qual ++ "static inline double htensor_signum_f64(double x) { if (isnan(x) || x == 0.0) return x; return x > 0.0 ? 1.0 : -1.0; }" | sfSignum feats && not fastSignum]
+            ++ [qual ++ "static inline double htensor_fmax_f64(double a, double b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0 && b == 0.0) return signbit(a) ? b : a; return a > b ? a : b; }" | sfMax feats && not fastMinMax]
+            ++ [qual ++ "static inline double htensor_fmin_f64(double a, double b) { if (isnan(a)) return b; if (isnan(b)) return a; if (a == 0.0 && b == 0.0) return signbit(a) ? a : b; return a < b ? a : b; }" | sfMin feats && not fastMinMax]
+   in if null helpers then [] else helpers ++ [""]
+
+-- | Shared C99 / CUDA scalar expression emitter.
+emitScalarCExpr :: MathFlags -> DType -> (Int -> String) -> ScalarOp -> String
+emitScalarCExpr mf dt argExpr = go
+  where
+    ty = cTypeName dt
+    fn = cMathFn dt
+    fastSignum = ignoreNaNs mf && ignoreSignedZeros mf
+    fastMinMax = ignoreSignedZeros mf
+    go s = case s of
+      SLit x -> cLiteral dt x
+      SArg i -> argExpr i
+      SLocal k -> "t" ++ show k
+      SNeg a -> "(-(" ++ go a ++ "))"
+      SAbs a -> case dt of
+        I64 -> "llabs(" ++ go a ++ ")"
+        _ -> fn "fabs" ++ "(" ++ go a ++ ")"
+      SSignum a -> case dt of
+        F32 | not fastSignum -> "htensor_signum_f32(" ++ go a ++ ")"
+        F64 | not fastSignum -> "htensor_signum_f64(" ++ go a ++ ")"
+        _ ->
+          "((" ++ ty ++ ")(((" ++ go a ++ ") > " ++ cZeroLit dt ++ ") - ((" ++ go a ++ ") < " ++ cZeroLit dt ++ ")))"
+      SAdd a b -> "(" ++ go a ++ " + " ++ go b ++ ")"
+      SSub a b -> "(" ++ go a ++ " - " ++ go b ++ ")"
+      SMul a b -> "(" ++ go a ++ " * " ++ go b ++ ")"
+      SDiv a b -> "(" ++ go a ++ " / " ++ go b ++ ")"
+      SExp a -> fn "exp" ++ "(" ++ go a ++ ")"
+      SLog a -> fn "log" ++ "(" ++ go a ++ ")"
+      SSqrt a -> fn "sqrt" ++ "(" ++ go a ++ ")"
+      SSin a -> fn "sin" ++ "(" ++ go a ++ ")"
+      SCos a -> fn "cos" ++ "(" ++ go a ++ ")"
+      STanh a -> fn "tanh" ++ "(" ++ go a ++ ")"
+      SPow a b -> fn "pow" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
+      SMax a b -> case dt of
+        I64 -> "htensor_imax64(" ++ go a ++ ", " ++ go b ++ ")"
+        F32 -> (if fastMinMax then "fmaxf" else "htensor_fmax_f32") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
+        F64 -> (if fastMinMax then "fmax" else "htensor_fmax_f64") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
+      SMin a b -> case dt of
+        I64 -> "htensor_imin64(" ++ go a ++ ", " ++ go b ++ ")"
+        F32 -> (if fastMinMax then "fminf" else "htensor_fmin_f32") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
+        F64 -> (if fastMinMax then "fmin" else "htensor_fmin_f64") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
+
 nodeInputs :: NodeOp -> [NodeId]
 nodeInputs op = case op of
   OpInput _ -> []
@@ -801,7 +1119,17 @@ lowerTensor arr =
               recordInput slot dims
               emitNode dims sz (OpInput slot)
             EConst ts -> do
-              cid <- addConst (packConstVec (toStorableVector ts))
+              let vec = toStorableVector ts
+              when (VS.length vec /= sz) $
+                error $
+                  "Data.Tensor.Compiler.IR.lowerTensor: constTensor backing length mismatch (expected "
+                    ++ show sz
+                    ++ " for shape "
+                    ++ show dims
+                    ++ ", got "
+                    ++ show (VS.length vec)
+                    ++ ")"
+              cid <- addConst (packConstVec vec)
               emitNode dims sz (OpConst cid)
             EFill s -> do
               let blk = lowerExp s
@@ -818,6 +1146,7 @@ lowerTensor arr =
                 then
                   let blk' =
                         simplifyScalarBlock
+                          strictMath
                           ScalarBlock
                             { sbBindings = map (substScalar (\_ -> SArg 0)) (sbBindings blk),
                               sbResult = substScalar (\_ -> SArg 0) (sbResult blk)
@@ -829,16 +1158,16 @@ lowerTensor arr =
               let m = fromIntegral (natVal (Proxy @m))
                   n = fromIntegral (natVal (Proxy @n))
               emitNode dims sz (OpTranspose aid m n)
-            EBroadcastRow (a :: Tensor E (n >< Z) e) -> do
+            EBroadcastRow a -> do
               aid <- go a
-              let m = head dims
-                  n = fromIntegral (natVal (Proxy @n))
-              emitNode dims sz (OpBroadcastRow aid m n)
-            EBroadcastCol (a :: Tensor E (m >< Z) e) -> do
+              case dims of
+                [m, n] -> emitNode dims sz (OpBroadcastRow aid m n)
+                _ -> error ("Data.Tensor.Compiler.IR.lowerTensor: invalid broadcastRow dims " ++ show dims)
+            EBroadcastCol a -> do
               aid <- go a
-              let m = fromIntegral (natVal (Proxy @m))
-                  n = dims !! 1
-              emitNode dims sz (OpBroadcastCol aid m n)
+              case dims of
+                [m, n] -> emitNode dims sz (OpBroadcastCol aid m n)
+                _ -> error ("Data.Tensor.Compiler.IR.lowerTensor: invalid broadcastCol dims " ++ show dims)
             EBroadcastScalar a -> do
               aid <- go a
               emitNode dims sz (OpBroadcastScalar aid sz)
@@ -847,6 +1176,20 @@ lowerTensor arr =
               emitNode dims sz (OpReshape aid)
             EView a -> do
               aid <- go a
+              st <- get
+              let srcDims = lsNodeDims st IM.! aid
+                  srcSz = product srcDims
+              when (srcSz /= sz) $
+                error $
+                  "Data.Tensor.Compiler.IR.lowerTensor: unsafeReshape size mismatch ("
+                    ++ show srcDims
+                    ++ " ["
+                    ++ show srcSz
+                    ++ " elems] -> "
+                    ++ show dims
+                    ++ " ["
+                    ++ show sz
+                    ++ " elems])"
               emitNode dims sz (OpReshape aid)
             EMatMul (a :: Tensor E (m >< p >< Z) e) (b :: Tensor E (p >< n >< Z) e) -> do
               aid <- go a

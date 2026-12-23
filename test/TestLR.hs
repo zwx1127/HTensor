@@ -24,8 +24,8 @@ predict ::
   Matrix S n m e ->
   IO (Matrix S n 1 e)
 predict wb x' = do
-  plan <- compile2 $ \xE wbE -> mapTensor sigmoid (xE |*| cv wbE)
-  run2 plan x' wb
+  plan <- compile $ \xE wbE -> mapTensor sigmoid (xE |*| cv wbE)
+  run plan x' wb
 
 -- | Logistic Regression negative log-likelihood loss (compiled, shared z via letTensor).
 loss ::
@@ -36,12 +36,12 @@ loss ::
   Vector S n e ->
   IO e
 loss wb x' y = do
-  plan <- compile3 $ \xE wbE yE ->
+  plan <- compile $ \xE wbE yE ->
     letTensor (xE |*| cv wbE) $ \z ->
       sumAll $
         mapTensor negate (cv yE |⊙| z)
           |+| mapTensor (\z' -> log (1 + exp z')) z
-  s <- run3 plan x' wb y
+  s <- run plan x' wb y
   return (s ! Z)
 
 -- | Compiled gradient descent training loop (single compile, N zero-overhead runs).
@@ -55,14 +55,14 @@ train ::
   Vector S n e ->
   IO (Vector S m e)
 train iters rate wb0 x' y = do
-  gdPlan <- compile3 $ \wbE xE yE ->
+  gdPlan <- compile $ \wbE xE yE ->
     let grad = cv2v $ transpose xE |*| (cv yE |-| mapTensor sigmoid (xE |*| cv wbE))
      in wbE |+| (rate .*| grad)
   go iters wb0 gdPlan
   where
     go 0 !wb _ = return wb
     go k !wb plan = do
-      wb' <- run3 plan wb x' y
+      wb' <- run plan wb x' y
       go (k - 1) wb' plan
 
 -- Watermelon 3.0a dataset (17 samples x 3 features: density, sugar_rate, bias=1)

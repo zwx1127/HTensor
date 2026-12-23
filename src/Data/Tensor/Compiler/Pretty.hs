@@ -4,6 +4,7 @@ module Data.Tensor.Compiler.Pretty
     prettyScalarBlock,
     prettyMemoryPlan,
     prettyOptReport,
+    prettyOptReportWith,
   )
 where
 
@@ -17,8 +18,9 @@ import Data.Tensor.Symbolic (E)
 
 prettyScalar :: ScalarOp -> String
 prettyScalar s = case s of
-  SLit (LitFloat x) -> show x
-  SLit (LitInt n) -> show n
+  SLit (LitF32 x) -> show x ++ "f"
+  SLit (LitF64 x) -> show x
+  SLit (LitI64 n) -> show n
   SArg i -> "a" ++ show i
   SLocal i -> "t" ++ show i
   SNeg a -> "(-" ++ prettyScalar a ++ ")"
@@ -126,13 +128,16 @@ prettyMemoryPlan mp =
          ]
 
 prettyOptReport :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
-prettyOptReport arr =
+prettyOptReport = prettyOptReportWith defaultConfig
+
+prettyOptReportWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
+prettyOptReportWith cfg arr =
   let rawG = lowerTensor arr
-      (optG, plan, stats) = optimizeGraph rawG
+      (optG, plan, stats) = optimizeGraphWith cfg rawG
    in unlines
         [ "=== Raw SSA Graph ===",
           prettyGraph rawG,
-          "=== Optimization Stats ===",
+          "=== Optimization Stats (" ++ mathFlagsLabel (mathFlags cfg) ++ ") ===",
           "  nodes: " ++ show (statsRawNodes stats) ++ " -> " ++ show (statsOptNodes stats),
           "  algebraic rewrites:     " ++ show (statsAlgebraicRewrites stats),
           "  transpose->GEMM fused:  " ++ show (statsTransposeGemmFusions stats),

@@ -17,7 +17,7 @@ t = fromList [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 
 testEF :: IO ()
 testEF = do
-  plan <- compile1 (\m -> m |*| transpose m)
-  tt'' <- run1 plan t
+  plan <- compile (\m -> m |*| transpose m)
+  tt'' <- run plan t
   VS.toList (toStorableVector tt'')
     `shouldBe` [126, 144, 162, 144, 166, 188, 162, 188, 214]

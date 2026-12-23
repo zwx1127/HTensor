@@ -68,16 +68,16 @@ compileLayer ::
   Layer m n a ->
   IO (CompiledLayer p m n a)
 compileLayer rate l@Layer {f = act, f' = act'} = do
-  pForwardZ <- compile3 $ \x wE bE -> (x |*| transpose wE) |+| broadcastRow bE
-  pActivate <- compile1 $ \z -> mapTensor act z
-  pForwardA <- compile3 $ \x wE bE -> mapTensor act ((x |*| transpose wE) |+| broadcastRow bE)
-  pBackward <- compile3 $ \e wE z -> (e |*| wE) |⊙| mapTensor act' z
-  pBackwardEnd <- compile4 $ \x wE bE y ->
+  pForwardZ <- compile $ \x wE bE -> (x |*| transpose wE) |+| broadcastRow bE
+  pActivate <- compile $ \z -> mapTensor act z
+  pForwardA <- compile $ \x wE bE -> mapTensor act ((x |*| transpose wE) |+| broadcastRow bE)
+  pBackward <- compile $ \e wE z -> (e |*| wE) |⊙| mapTensor act' z
+  pBackwardEnd <- compile $ \x wE bE y ->
     letTensor ((x |*| transpose wE) |+| broadcastRow bE) $ \z ->
       (mapTensor act z |-| y) |⊙| mapTensor act' z
-  pUpdateW <- compile3 $ \wE e aIn ->
+  pUpdateW <- compile $ \wE e aIn ->
     wE |-| (rate .*| (transpose e |*| aIn))
-  pUpdateB <- compile2 $ \bE e ->
+  pUpdateB <- compile $ \bE e ->
     bE |-| cv2v (rate .*| (transpose e |*| (oneTensor :: Matrix E p 1 a)))
   return
     CompiledLayer
@@ -113,18 +113,18 @@ stepCompiledRoot ::
   IO (CompiledNeural p m n a)
 stepCompiledRoot xIn y (CNeural cl) = do
   let l = clLayer cl
-  e <- run4 (clBackwardEnd cl) xIn (w l) (b l) y
-  w' <- run3 (clUpdateW cl) (w l) e xIn
-  b' <- run2 (clUpdateB cl) (b l) e
+  e <- run (clBackwardEnd cl) xIn (w l) (b l) y
+  w' <- run (clUpdateW cl) (w l) e xIn
+  b' <- run (clUpdateB cl) (b l) e
   let !l' = l {w = w', b = b'}
   return (CNeural cl {clLayer = l'})
 stepCompiledRoot xIn y (CNeural cl :~~: rest) = do
   let l = clLayer cl
-  zNext <- run3 (clForwardZ cl) xIn (w l) (b l)
-  aNext <- run1 (clActivate cl) zNext
+  zNext <- run (clForwardZ cl) xIn (w l) (b l)
+  aNext <- run (clActivate cl) zNext
   (rest', e) <- stepCompiled (zNext, aNext) y rest
-  w' <- run3 (clUpdateW cl) (w l) e xIn
-  b' <- run2 (clUpdateB cl) (b l) e
+  w' <- run (clUpdateW cl) (w l) e xIn
+  b' <- run (clUpdateB cl) (b l) e
   let !l' = l {w = w', b = b'}
   return (CNeural cl {clLayer = l'} :~~: rest')
 stepCompiledRoot _ _ ((_ :~~: _) :~~: _) =
@@ -139,21 +139,21 @@ stepCompiled ::
   IO (CompiledNeural p m n a, Matrix S p m a)
 stepCompiled (zIn, xIn) y (CNeural cl) = do
   let l = clLayer cl
-  e <- run4 (clBackwardEnd cl) xIn (w l) (b l) y
-  ePrev <- run3 (clBackward cl) e (w l) zIn
-  w' <- run3 (clUpdateW cl) (w l) e xIn
-  b' <- run2 (clUpdateB cl) (b l) e
+  e <- run (clBackwardEnd cl) xIn (w l) (b l) y
+  ePrev <- run (clBackward cl) e (w l) zIn
+  w' <- run (clUpdateW cl) (w l) e xIn
+  b' <- run (clUpdateB cl) (b l) e
   let !l' = l {w = w', b = b'}
   return (CNeural cl {clLayer = l'}, ePrev)
 stepCompiled (zIn, xIn) y (CNeural cl :~~: rest) = do
   let l = clLayer cl
   -- Compute pre-activation z once, then apply activation directly to zNext (no duplicate GEMM!)
-  zNext <- run3 (clForwardZ cl) xIn (w l) (b l)
-  aNext <- run1 (clActivate cl) zNext
+  zNext <- run (clForwardZ cl) xIn (w l) (b l)
+  aNext <- run (clActivate cl) zNext
   (rest', e) <- stepCompiled (zNext, aNext) y rest
-  ePrev <- run3 (clBackward cl) e (w l) zIn
-  w' <- run3 (clUpdateW cl) (w l) e xIn
-  b' <- run2 (clUpdateB cl) (b l) e
+  ePrev <- run (clBackward cl) e (w l) zIn
+  w' <- run (clUpdateW cl) (w l) e xIn
+  b' <- run (clUpdateB cl) (b l) e
   let !l' = l {w = w', b = b'}
   return (CNeural cl {clLayer = l'} :~~: rest', ePrev)
 stepCompiled _ _ ((_ :~~: _) :~~: _) =
@@ -195,10 +195,10 @@ predictCompiled ::
   IO (Matrix S p n a)
 predictCompiled x (CNeural cl) =
   let l = clLayer cl
-   in run3 (clForwardA cl) x (w l) (b l)
+   in run (clForwardA cl) x (w l) (b l)
 predictCompiled x (CNeural cl :~~: rest) = do
   let l = clLayer cl
-  a <- run3 (clForwardA cl) x (w l) (b l)
+  a <- run (clForwardA cl) x (w l) (b l)
   predictCompiled a rest
 predictCompiled _ ((_ :~~: _) :~~: _) =
   error "Neural.predictCompiled: left-nested (:~:) networks are not supported; associate to the right"
