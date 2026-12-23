@@ -4,9 +4,9 @@ Haskell type-level multi-dimensional tensor library powered by a symbolic delaye
 
 ## Architecture
 
-1. **Shape (`Data.Tensor.Shape`)**: Compile-time shape checking via `DataKinds`, `GHC.TypeLits`, and `Size sh` element-count verification on `reshape`. Tensors use **column-major** (Fortran / BLAS native) storage; use `fromList` for column-major flat lists and `fromRowMajor` for row-major matrix literals.
+1. **Shape (`Data.Tensor.Shape`)**: Compile-time shape checking via `DataKinds`, `GHC.TypeLits`, and `Size sh` element-count verification on `reshape`. Tensors use **column-major** (Fortran / BLAS native) storage; use `fromList` (or `fromListWith ColMajor`) for column-major flat lists, `fromListWith RowMajor` for N-D row-major flat lists, and `fromLists` for nested 2D row lists.
 2. **Unified Representation (`Data.Tensor.Source`, `Data.Tensor.Source.{Storable,Unbox,Vector}`, `Data.Tensor.Symbolic`)**:
-   - `TensorRepr` unifies manifest storage (`S`, `U`, `V`) and symbolic delayed graphs (`E`) under one `Tensor r sh e` family (`Matrix`, `Vector`, `RVector`, `CVector`, `Scalar`, `reshape`, `rv`, `cv`, `rv2v`, `cv2v`, `fromRowMajor`, `repeatTensor`, `zeroTensor`, `oneTensor`).
+   - `TensorRepr` unifies manifest storage (`S`, `U`, `V`) and symbolic delayed graphs (`E`) under one `Tensor r sh e` family (`Matrix`, `Vector`, `RVector`, `CVector`, `Scalar`, `reshape`, `rv`, `cv`, `rv2v`, `cv2v`, `fromListWith`, `fromLists`, `repeatTensor`, `zeroTensor`, `oneTensor`).
    - `Tensor E sh e` is a deeply-embedded GADT supporting `letTensor`, `broadcastRow`/`broadcastCol`/`broadcastScalar`, `scaleTensor`, `rowAt`/`columnAt` (`CmpNat` bounds-checked), and linear algebra combinators.
 3. **Graph IR & Optimizer (`Data.Tensor.Compiler.{IR,Optimize,Pretty}`)**:
    - Hash-consing CSE & DCE (including dead constant pruning and `constTensor` deduplication)

@@ -18,14 +18,13 @@ module Data.Tensor.Linear.Base
     cv2rv,
     rv2v,
     cv2v,
-    fromRowMajor,
+    fromLists,
   )
 where
 
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import Data.Tensor.Source
-import qualified Data.Vector as V
 import GHC.TypeLits (KnownNat, natVal)
 
 type Scalar r e = Tensor r Z e
@@ -62,16 +61,17 @@ rv2v = unsafeReshape
 cv2v :: (TensorRepr r, KnownNat m) => CVector r m e -> Vector r m e
 cv2v = unsafeReshape
 
--- | Construct a column-major 'Matrix' from a row-major flat list of length @m * n@.
-{-# INLINE fromRowMajor #-}
-fromRowMajor ::
+-- | Construct a column-major 'Matrix' from a list of @m@ row lists, each of length @n@.
+{-# INLINE fromLists #-}
+fromLists ::
   forall r m n e.
   (Source r e, KnownNat m, KnownNat n) =>
-  [e] ->
+  [[e]] ->
   Matrix r m n e
-fromRowMajor xs =
+fromLists rows =
   let m = fromIntegral (natVal (Proxy @m))
       n = fromIntegral (natVal (Proxy @n))
-      elems = exactList "Data.Tensor.Linear.Base.fromRowMajor" (m * n) (shapeToString (Proxy @(m >< n >< Z))) xs
-      vec = V.fromListN (m * n) elems
-   in generate $ \(i :. j :. Z) -> vec `V.unsafeIndex` (i * n + j)
+      shStr = shapeToString (Proxy @(m >< n >< Z))
+      exactRows = exactList "Data.Tensor.Linear.Base.fromLists (rows)" m shStr rows
+      checkedRows = map (exactList "Data.Tensor.Linear.Base.fromLists (cols)" n shStr) exactRows
+   in fromListWith RowMajor (concat checkedRows)

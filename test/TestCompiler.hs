@@ -238,7 +238,7 @@ testCompiler = do
       length (mpSlotSizes plan) `shouldSatisfy` (<= 2)
 
   describe "CPU JIT + OpenBLAS Correctness & Safety" $ do
-    it "enforces exact fromList lengths across S/U/V and supports fromRowMajor" $ do
+    it "enforces exact fromList lengths across S/U/V and supports fromListWith (ColMajor/RowMajor) and fromLists" $ do
       evaluate (fromList [1, 2] :: Vector S 4 Float) `shouldThrow` anyErrorCall
       evaluate (fromList [1 .. 6] :: Vector S 4 Float) `shouldThrow` anyErrorCall
       evaluate (fromList [1 ..] :: Vector S 4 Float) `shouldThrow` anyErrorCall
@@ -250,11 +250,24 @@ testCompiler = do
       evaluate (fromList [1 ..] :: Vector VT.V 4 Float) `shouldThrow` anyErrorCall
 
       let rm :: Matrix S 2 3 Int
-          rm = fromRowMajor [1, 2, 3, 4, 5, 6]
+          rm = fromListWith RowMajor [1, 2, 3, 4, 5, 6]
+          nested :: Matrix S 2 3 Int
+          nested = fromLists [[1, 2, 3], [4, 5, 6]]
+          cm :: Matrix S 2 3 Int
+          cm = fromListWith ColMajor [1, 4, 2, 5, 3, 6]
       (rm ! (0 :. 0 :. Z)) `shouldBe` 1
       (rm ! (0 :. 2 :. Z)) `shouldBe` 3
       (rm ! (1 :. 0 :. Z)) `shouldBe` 4
       (rm ! (1 :. 2 :. Z)) `shouldBe` 6
+      VS.toList (toStorableVector nested) `shouldBe` VS.toList (toStorableVector rm)
+      VS.toList (toStorableVector cm) `shouldBe` VS.toList (toStorableVector rm)
+
+      -- N-dimensional RowMajor support (3D: 2 x 3 x 4)
+      let rm3d :: Tensor S (2 >< 3 >< 4 >< Z) Int
+          rm3d = fromListWith RowMajor [0 .. 23]
+      (rm3d ! (0 :. 0 :. 0 :. Z)) `shouldBe` 0
+      (rm3d ! (0 :. 1 :. 2 :. Z)) `shouldBe` 6
+      (rm3d ! (1 :. 2 :. 3 :. Z)) `shouldBe` 23
 
     it "computes exact Int (I64) MatMul, maxScalar, signum, and >2^53 literals" $ do
       let m :: Matrix S 3 4 Int
@@ -857,9 +870,13 @@ testCompiler = do
       aliased <- unsafeFreeze buf
       runInto planId aliased buf `shouldThrow` anyErrorCall
 
-      -- fromRowMajor and fromStorableVector length checks
-      evaluate (fromRowMajor [1, 2, 3] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
-      evaluate (fromRowMajor [1 ..] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      -- fromListWith RowMajor, fromLists, and fromStorableVector length checks
+      evaluate (fromListWith RowMajor [1, 2, 3] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      evaluate (fromListWith RowMajor [1 ..] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      evaluate (fromLists [[1, 2, 3]] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      evaluate (fromLists [[1, 2, 3], [4, 5]] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      evaluate (fromLists (repeat [1, 2, 3]) :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
+      evaluate (fromLists [[1 ..], [4, 5, 6]] :: Matrix S 2 3 Float) `shouldThrow` anyErrorCall
       evaluate (fromStorableVector (VS.fromList [1, 2]) :: Vector S 4 Float) `shouldThrow` anyErrorCall
 
   describe "CUDA Codegen" $ do

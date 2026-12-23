@@ -56,6 +56,7 @@ class Shape sh where
 
 
   toIndex :: Proxy sh -> Index sh -> Int
+  toRowMajorIndex :: Proxy sh -> Index sh -> Int
   fromIndex :: Proxy sh -> Int -> Index sh
 
   inShape :: Proxy sh -> Index sh -> Bool
@@ -76,6 +77,9 @@ instance Shape Z where
 
   {-# INLINE [1] toIndex #-}
   toIndex _ Z = 0
+
+  {-# INLINE [1] toRowMajorIndex #-}
+  toRowMajorIndex _ Z = 0
 
   {-# INLINE [1] fromIndex #-}
   fromIndex _ _ = Z
@@ -107,6 +111,9 @@ instance (Shape sh, KnownNat d) => Shape ((d :: Nat) >< sh) where
   toIndex _ (x :. xs) = x + dd * (toIndex (Proxy @sh) xs)
     where
       dd = fromIntegral (natVal (Proxy @d))
+
+  {-# INLINE [1] toRowMajorIndex #-}
+  toRowMajorIndex _ (x :. xs) = x * size (Proxy @sh) + toRowMajorIndex (Proxy @sh) xs
 
   {-# INLINE [1] fromIndex #-}
   fromIndex _ x = r :. (fromIndex (Proxy @sh) (x `quotInt` dd))

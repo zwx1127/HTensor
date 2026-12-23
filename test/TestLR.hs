@@ -95,7 +95,7 @@ trainWB = [0, 0, 0]
 
 testLR :: IO ()
 testLR = do
-  let trainX' = fromRowMajor trainX :: Matrix S 17 3 Double
+  let trainX' = fromListWith RowMajor trainX :: Matrix S 17 3 Double
       trainY' = fromList trainY :: Vector S 17 Double
       wb0 = fromList trainWB :: Vector S 3 Double
   loss0 <- loss wb0 trainX' trainY'

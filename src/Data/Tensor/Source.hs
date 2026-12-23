@@ -13,9 +13,11 @@
 {-# LANGUAGE TypeOperators #-}
 
 module Data.Tensor.Source
-  ( TensorRepr (..),
+  ( Layout (..),
+    TensorRepr (..),
     Fillable (..),
     Source (..),
+    fromListWith,
     zeroTensor,
     oneTensor,
     exactList,
@@ -25,6 +27,13 @@ where
 import Data.Kind (Type)
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
+import qualified Data.Vector as V
+
+-- | Linearization order for flat list tensor construction.
+data Layout
+  = ColMajor
+  | RowMajor
+  deriving (Eq, Ord, Show)
 
 class TensorRepr (r :: Type) where
   data Tensor r sh e
@@ -65,6 +74,22 @@ class (TensorRepr r, Fillable r e) => Source (r :: Type) e where
 
 instance (Source r e, Shape sh, Show e) => Show (Tensor r sh e) where
   show = tensorToString
+
+-- | Construct a tensor from a flat list in the specified 'Layout' ('ColMajor' or 'RowMajor').
+-- Works for arbitrary N-dimensional shapes.
+{-# INLINE fromListWith #-}
+fromListWith ::
+  forall r sh e.
+  (Source r e, Shape sh) =>
+  Layout ->
+  [e] ->
+  Tensor r sh e
+fromListWith ColMajor xs = fromList xs
+fromListWith RowMajor xs =
+  let n = size (Proxy @sh)
+      elems = exactList "Data.Tensor.Source.fromListWith" n (shapeToString (Proxy @sh)) xs
+      vec = V.fromListN n elems
+   in generate $ \ix -> vec `V.unsafeIndex` toRowMajorIndex (Proxy @sh) ix
 
 {-# INLINE zeroTensor #-}
 zeroTensor :: (Fillable r e, Num e, Shape sh) => Tensor r sh e

@@ -68,7 +68,7 @@ trainY = replicate 8 1.0 <> replicate 9 0.0
 
 testBP :: IO ()
 testBP = do
-  let x' = fromRowMajor trainX :: Matrix S 17 2 Float
+  let x' = fromListWith RowMajor trainX :: Matrix S 17 2 Float
       y' = fromList trainY :: Matrix S 17 1 Float
   r <- trainLoop 20000 0.2 x' y' model
   pr <- predict x' r
