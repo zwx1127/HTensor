@@ -9,6 +9,7 @@
 module Data.Tensor.Linear.Base
   ( Scalar,
     Matrix,
+    BatchedMatrix,
     Vector,
     RVector,
     CVector,
@@ -30,6 +31,8 @@ import GHC.TypeLits (KnownNat, natVal)
 type Scalar r e = Tensor r Z e
 
 type Matrix r m n e = Tensor r (m >< n >< Z) e
+
+type BatchedMatrix r m n b e = Tensor r (m >< n >< b >< Z) e
 
 type Vector r m e = Tensor r (m >< Z) e
 

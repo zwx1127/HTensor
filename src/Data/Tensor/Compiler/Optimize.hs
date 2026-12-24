@@ -4,8 +4,10 @@ module Data.Tensor.Compiler.Optimize
   ( OptStats (..),
     BufferLoc (..),
     MemoryPlan (..),
+    mpOutputNeedsCopy,
     optimizeGraph,
     optimizeGraphWith,
+    optimizeGraphWithCost,
     planMemory,
   )
 where
@@ -16,12 +18,15 @@ import qualified Data.IntSet as IS
 import Data.List (foldl', sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
+import Data.Tensor.Compiler.EGraph
 import Data.Tensor.Compiler.IR
+import Data.Tensor.Compiler.Layout
 
 data OptStats = OptStats
   { statsRawNodes :: !Int,
     statsOptNodes :: !Int,
     statsAlgebraicRewrites :: !Int,
+    statsEGraphRewrites :: !Int,
     statsTransposeGemmFusions :: !Int,
     statsElementwiseFusions :: !Int,
     statsScratchSlots :: !Int,
@@ -33,15 +38,19 @@ data BufferLoc
   = LocInput !Int
   | LocConst !Int
   | LocScratch !Int
-  | LocOutput
+  | LocOutput !Int
   deriving (Eq, Ord, Show)
 
 data MemoryPlan = MemoryPlan
   { mpSlotSizes :: ![Int],
     mpNodeLoc :: !(IntMap BufferLoc),
-    mpOutputNeedsCopy :: !Bool
+    mpOutputsNeedsCopy :: ![Bool]
   }
   deriving (Eq, Show)
+
+-- | True if any output requires a copy into its output buffer (backwards-compatible single-output query).
+mpOutputNeedsCopy :: MemoryPlan -> Bool
+mpOutputNeedsCopy = or . mpOutputsNeedsCopy
 
 maxFusedBindings :: Int
 maxFusedBindings = 128
@@ -50,33 +59,44 @@ optimizeGraph :: Graph -> (Graph, MemoryPlan, OptStats)
 optimizeGraph = optimizeGraphWith defaultConfig
 
 optimizeGraphWith :: CompileConfig -> Graph -> (Graph, MemoryPlan, OptStats)
-optimizeGraphWith cfg rawG =
+optimizeGraphWith cfg = optimizeGraphWithCost cfg defaultCostModel
+
+-- | Full 3-phase optimization pipeline parameterized by 'CompileConfig' and backend 'CostModel':
+--   1. View normalization, Map-Reduce fusion, and BLAS view/degenerate lowering (exposing clean contractions)
+--   2. 'MathFlags'-guarded Equality Saturation (e-graph) + hardware 'CostModel' extraction
+--   3. Final fixpoint (including 'OpContract' @alpha/beta/C@ epilogue absorption) + static 'MemoryPlan'
+optimizeGraphWithCost :: CompileConfig -> CostModel -> Graph -> (Graph, MemoryPlan, OptStats)
+optimizeGraphWithCost cfg cm rawG =
   let mf = mathFlags cfg
       rawCount = length (gNodes rawG)
-      (optG, algCount, tgCount, ewCount) = runFixpoint mf 64 rawG 0 0 0
+      (preG, a0, tg0, ew0) = runFixpoint False mf cm 16 rawG 0 0 0
+      (satG, egSteps) = saturateAndExtract mf cm preG
+      (optG0, a1, tg1, ew1) = runFixpoint True mf cm 64 satG 0 0 0
+      optG = passDCEandCSE (passMaterializeNonBlasViews optG0)
       (plan, naiveCount) = planMemoryWithNaive optG
       stats =
         OptStats
           { statsRawNodes = rawCount,
             statsOptNodes = length (gNodes optG),
-            statsAlgebraicRewrites = algCount,
-            statsTransposeGemmFusions = tgCount,
-            statsElementwiseFusions = ewCount,
+            statsAlgebraicRewrites = a0 + a1,
+            statsEGraphRewrites = egSteps,
+            statsTransposeGemmFusions = tg0 + tg1,
+            statsElementwiseFusions = ew0 + ew1,
             statsScratchSlots = length (mpSlotSizes plan),
             statsNaiveScratchSlots = naiveCount
           }
    in (optG, plan, stats)
 
-runFixpoint :: MathFlags -> Int -> Graph -> Int -> Int -> Int -> (Graph, Int, Int, Int)
-runFixpoint _ 0 g a tg ew = (g, a, tg, ew)
-runFixpoint mf k g a tg ew =
-  let (g1, a1) = passAlgebraic mf g
-      (g2, tg1) = passTransposeMatMul g1
-      (g3, ew1) = passFuseElementwise mf g2
+runFixpoint :: Bool -> MathFlags -> CostModel -> Int -> Graph -> Int -> Int -> Int -> (Graph, Int, Int, Int)
+runFixpoint _ _ _ 0 g a tg ew = (g, a, tg, ew)
+runFixpoint enableEpilogue mf cm k g a tg ew =
+  let (g1, a1) = passAlgebraicAndViews mf g
+      (g2, ew1) = passFuseMapReduce mf cm g1
+      (g3, a2, tg1) = passOptimizeContract enableEpilogue mf g2
       g4 = passDCEandCSE g3
-      changed = a1 > 0 || tg1 > 0 || ew1 > 0 || g4 /= g
+      changed = a1 > 0 || a2 > 0 || tg1 > 0 || ew1 > 0 || g4 /= g
    in if changed
-        then runFixpoint mf (k - 1) g4 (a + a1) (tg + tg1) (ew + ew1)
+        then runFixpoint enableEpilogue mf cm (k - 1) g4 (a + a1 + a2) (tg + tg1) (ew + ew1)
         else (g4, a, tg, ew)
 
 nodeMap :: Graph -> IntMap IRNode
@@ -84,7 +104,7 @@ nodeMap g = IM.fromList [(nodeId n, n) | n <- gNodes g]
 
 useCounts :: Graph -> IntMap Int
 useCounts g =
-  let initMap = IM.singleton (gOutput g) 1
+  let initMap = foldl' (\m o -> IM.insertWith (+) o 1 m) IM.empty (gOutputs g)
    in foldl'
         ( \acc n ->
             foldl' (\m dep -> IM.insertWith (+) dep 1 m) acc (nodeInputs (nodeOp n))
@@ -92,58 +112,77 @@ useCounts g =
         initMap
         (gNodes g)
 
--- Algebraic and structural simplifications
-passAlgebraic :: MathFlags -> Graph -> (Graph, Int)
-passAlgebraic mf g =
-  let nmap = nodeMap g
-      (nodes', rewrites, aliasMap) = foldl' (step nmap) ([], 0, IM.empty) (gNodes g)
+-- | Algebraic simplifications and Category-of-Layouts composition on 'OpView'.
+passAlgebraicAndViews :: MathFlags -> Graph -> (Graph, Int)
+passAlgebraicAndViews mf g =
+  let dt = gDType g
+      nmap = nodeMap g
+      (nodes', rewrites, aliasMap) = foldl' (step dt nmap) ([], 0, IM.empty) (gNodes g)
       resolve x = IM.findWithDefault x x aliasMap
       finalNodes =
         [ n {nodeOp = remapNodeInputs resolve (nodeOp n)}
         | n <- reverse nodes'
         ]
-      out' = resolve (gOutput g)
-   in (g {gNodes = finalNodes, gOutput = out'}, rewrites)
+      outs' = map resolve (gOutputs g)
+   in (g {gNodes = finalNodes, gOutputs = outs'}, rewrites)
   where
-    step nmap (acc, cnt, aliases) n =
+    step dt nmap (acc, cnt, aliases) n =
       let resolve x = IM.findWithDefault x x aliases
           op = remapNodeInputs resolve (nodeOp n)
+          sz = nodeSize n
+          dims = nodeDims n
+          sameDims nid = case IM.lookup nid nmap of
+            Just orig -> nodeDims orig == dims
+            Nothing -> False
        in case op of
-            OpTranspose x _ _
-              | Just (IRNode _ _ _ (OpTranspose orig _ _)) <- IM.lookup x nmap ->
-                  (acc, cnt + 1, IM.insert (nodeId n) (resolve orig) aliases)
-            OpReshape x
-              | Just origNode <- IM.lookup x nmap,
-                nodeDims origNode == nodeDims n ->
-                  (acc, cnt + 1, IM.insert (nodeId n) x aliases)
-            OpReshape x
-              | Just (IRNode _ _ _ (OpReshape orig)) <- IM.lookup x nmap ->
-                  let n' = n {nodeOp = OpReshape (resolve orig)}
-                   in (n' : acc, cnt + 1, aliases)
-            OpBroadcastScalar x 1
-              | null (nodeDims n) ->
-                  (acc, cnt + 1, IM.insert (nodeId n) x aliases)
-            OpElementwise [(x, AccessLinear)] (ScalarBlock [] (SArg 0)) ->
-              (acc, cnt + 1, IM.insert (nodeId n) x aliases)
-            OpElementwise xs blk ->
-              let (xs', blk') = canonicalizeElementwise mf xs blk
-               in case (xs', blk') of
-                    ([(x, AccessLinear)], ScalarBlock [] (SArg 0)) ->
-                      (acc, cnt + 1, IM.insert (nodeId n) x aliases)
+            OpView (ViewRef x layRaw) ->
+              let lay = normalizeLayout layRaw
+               in case IM.lookup x nmap of
+                    Just (IRNode _ _ _ (OpView (ViewRef orig origLay))) ->
+                      let orig' = resolve orig
+                       in case composeLayout origLay lay of
+                            Just composed ->
+                              if isIdentityLayout sz composed && sameDims orig'
+                                then (acc, cnt + 1, IM.insert (nodeId n) orig' aliases)
+                                else (n {nodeOp = OpView (ViewRef orig' composed)} : acc, cnt + 1, aliases)
+                            Nothing ->
+                              let changed = lay /= layRaw
+                               in (n {nodeOp = OpView (ViewRef x lay)} : acc, cnt + if changed then 1 else 0, aliases)
+                    _
+                      | isIdentityLayout sz lay && sameDims x ->
+                          (acc, cnt + 1, IM.insert (nodeId n) x aliases)
+                      | otherwise ->
+                          let changed = lay /= layRaw
+                           in (n {nodeOp = OpView (ViewRef x lay)} : acc, cnt + if changed then 1 else 0, aliases)
+            OpMapReduce _ _ (Just (ReduceSpec RedSum 0)) ->
+              -- Empty reduction evaluates nothing; drop any unused input refs so DCE can prune them.
+              let cleanOp = OpMapReduce [] (scalarBlock (SLit (litZero dt))) (Just (ReduceSpec RedSum 0))
+                  changed = cleanOp /= op
+               in (n {nodeOp = cleanOp} : acc, cnt + if changed then 1 else 0, aliases)
+            OpMapReduce xs blk mRed ->
+              let (xs', blk') = canonicalizeMapReduce mf xs blk
+               in case (mRed, xs', blk') of
+                    (Nothing, [ViewRef x lay], ScalarBlock [] (SArg 0))
+                      | isIdentityLayout sz lay && sameDims x ->
+                          (acc, cnt + 1, IM.insert (nodeId n) x aliases)
+                      | otherwise ->
+                          -- Pure layout copy lowers to first-class OpView so it composes with neighbors
+                          (n {nodeOp = OpView (ViewRef x lay)} : acc, cnt + 1, aliases)
                     _ ->
                       let changed = xs' /= xs || blk' /= blk
-                          n' = n {nodeOp = OpElementwise xs' blk'}
+                          n' = n {nodeOp = OpMapReduce xs' blk' mRed}
                        in (n' : acc, cnt + if changed then 1 else 0, aliases)
             _ ->
               (n {nodeOp = op} : acc, cnt, aliases)
 
-canonicalizeElementwise ::
+canonicalizeMapReduce ::
   MathFlags ->
-  [(NodeId, AccessMode)] ->
+  [ViewRef] ->
   ScalarBlock ->
-  ([(NodeId, AccessMode)], ScalarBlock)
-canonicalizeElementwise mf xs blk =
-  let -- Deduplicate identical (NodeId, AccessMode) arguments first so local CSE can merge them
+  ([ViewRef], ScalarBlock)
+canonicalizeMapReduce mf xs blk =
+  let normXs = [vr {vrLayout = normalizeLayout (vrLayout vr)} | vr <- xs]
+      -- Deduplicate identical ViewRefs first so local CSE can merge them
       (dedupRev, oldToDedup, _) =
         foldl'
           ( \(acc, idxMap, seen) (oldIdx, arg) ->
@@ -154,7 +193,7 @@ canonicalizeElementwise mf xs blk =
                    in (arg : acc, IM.insert oldIdx newIdx idxMap, Map.insert arg newIdx seen)
           )
           ([], IM.empty, Map.empty)
-          (zip [0 :: Int ..] xs)
+          (zip [0 :: Int ..] normXs)
       dedupXs = reverse dedupRev
       blkDedup =
         ScalarBlock
@@ -165,9 +204,9 @@ canonicalizeElementwise mf xs blk =
    in pruneUnusedArgs dedupXs blkSimp
 
 pruneUnusedArgs ::
-  [(NodeId, AccessMode)] ->
+  [ViewRef] ->
   ScalarBlock ->
-  ([(NodeId, AccessMode)], ScalarBlock)
+  ([ViewRef], ScalarBlock)
 pruneUnusedArgs xs blk =
   let used = collectBlockArgs blk
       kept = [(i, arg) | (i, arg) <- zip [0 ..] xs, IS.member i used]
@@ -181,91 +220,269 @@ pruneUnusedArgs xs blk =
           }
    in (xs', blk')
 
--- Fold transpose into BLAS GEMM flags
-passTransposeMatMul :: Graph -> (Graph, Int)
-passTransposeMatMul g =
-  let nmap = nodeMap g
-      (nodes', cnt) = foldl' (step nmap) ([], 0) (gNodes g)
-   in (g {gNodes = reverse nodes'}, cnt)
-  where
-    step nmap (acc, cnt) n = case nodeOp n of
-      OpMatMul a ta b tb m p n' ->
-        let (a', ta', c1) = unfoldTrans nmap a ta
-            (b', tb', c2) = unfoldTrans nmap b tb
-         in (n {nodeOp = OpMatMul a' ta' b' tb' m p n'} : acc, cnt + c1 + c2)
-      _ -> (n : acc, cnt)
-
-    unfoldTrans nmap nid flag = case IM.lookup nid nmap of
-      Just (IRNode _ _ _ (OpTranspose orig _ _)) -> (orig, not flag, 1)
-      _ -> (nid, flag, 0)
-
--- Multi-operator elementwise kernel fusion + zero-copy broadcast view fusion
-passFuseElementwise :: MathFlags -> Graph -> (Graph, Int)
-passFuseElementwise mf g =
-  let nmap = nodeMap g
+-- | Optimize 'OpContract':
+--   1. Absorb BLAS-compatible 'OpView's (transpose, slice, permute, reshape) into @ctA@ / @ctB@ / @ctC@.
+--   2. Lower degenerate @K == 1@ outer products into fused 'OpMapReduce' (IEEE-exact, 0 BLAS overhead).
+--   3. Lower degenerate @1 x K * K x 1@ dot products into fused 'OpMapReduce' reductions.
+--   4. Absorb linear epilogues (@alpha * (A * B)@ and @beta * C + alpha * (A * B)@) when permitted by 'MathFlags'.
+passOptimizeContract :: Bool -> MathFlags -> Graph -> (Graph, Int, Int)
+passOptimizeContract enableEpilogue mf g =
+  let dt = gDType g
+      nmap = nodeMap g
       uses = useCounts g
-      (nodes', cnt, _nmap') = foldl' (step uses) ([], 0, nmap) (gNodes g)
+      (nodes', algCnt, viewCnt) = foldl' (step dt nmap uses) ([], 0, 0) (gNodes g)
+   in (g {gNodes = reverse nodes'}, algCnt, viewCnt)
+  where
+    allowEpilogue dt = enableEpilogue && (dt == I64 || allowFMA mf)
+
+    step dt nmap uses (acc, aCnt, tgCnt) n = case nodeOp n of
+      OpContract cs ->
+        let (a', c1) = pullContractView nmap (ctM cs) (ctK cs) (ctBatch cs) (ctA cs)
+            (b', c2) = pullContractView nmap (ctK cs) (ctN cs) (ctBatch cs) (ctB cs)
+            (mC', c3) = case ctC cs of
+              Nothing -> (Nothing, 0)
+              Just cRef ->
+                let (cRef', cc) = pullContigView nmap (nodeSize n) cRef
+                 in (Just cRef', cc)
+            cs1 = cs {ctA = a', ctB = b', ctC = mC'}
+            tgDelta = c1 + c2 + c3
+         in case tryLowerDegenerate mf cs1 of
+              Just loweredOp ->
+                (n {nodeOp = loweredOp} : acc, aCnt + 1, tgCnt + tgDelta)
+              Nothing ->
+                (n {nodeOp = OpContract cs1} : acc, aCnt, tgCnt + tgDelta)
+      OpView (ViewRef mmId lay)
+        | Just swapped <- tryPushTransposeIntoContract nmap uses mmId lay ->
+            (n {nodeOp = OpContract swapped} : acc, aCnt + 1, tgCnt + 1)
+      OpMapReduce xs blk Nothing
+        | allowEpilogue dt,
+          Just fusedContract <- tryFuseContractEpilogue dt nmap uses (nodeSize n) xs blk ->
+            (n {nodeOp = OpContract fusedContract} : acc, aCnt + 1, tgCnt)
+      _ -> (n : acc, aCnt, tgCnt)
+
+    -- (A * B)^T == B^T * A^T: push a single-use pure transpose directly into OpContract
+    -- (eliminates transpose kernels in AD backward passes like dw = transpose (x^T * e) -> e^T * x!).
+    tryPushTransposeIntoContract nmap uses mmId lay =
+      case IM.lookup mmId nmap of
+        Just (IRNode _ _ _ (OpContract cs))
+          | IM.findWithDefault 0 mmId uses == 1,
+            Nothing <- ctC cs,
+            let batch = ctBatch cs
+                m = ctM cs
+                k = ctK cs
+                n' = ctN cs,
+            normalizeLayout lay == batchedTransposeLayout m n' batch,
+            Just bT <- composeLayout (vrLayout (ctB cs)) (batchedTransposeLayout k n' batch),
+            Just aT <- composeLayout (vrLayout (ctA cs)) (batchedTransposeLayout m k batch),
+            Just _ <- matchBatchedMatrixLayout n' k batch bT,
+            Just _ <- matchBatchedMatrixLayout k m batch aT ->
+              Just
+                cs
+                  { ctA = ViewRef (vrNode (ctB cs)) bT,
+                    ctB = ViewRef (vrNode (ctA cs)) aT,
+                    ctM = n',
+                    ctN = m
+                  }
+        _ -> Nothing
+
+    pullContractView nmap rows cols batch vr@(ViewRef nid lay) =
+      case IM.lookup nid nmap of
+        Just (IRNode _ _ _ (OpView (ViewRef orig origLay))) ->
+          case composeLayout origLay lay of
+            Just comp
+              | Just _ <- matchBatchedMatrixLayout rows cols batch comp ->
+                  (ViewRef orig comp, 1)
+            _ -> (vr, 0)
+        _ -> (vr, 0)
+
+    pullContigView nmap sz vr@(ViewRef nid lay) =
+      case IM.lookup nid nmap of
+        Just (IRNode _ _ _ (OpView (ViewRef orig origLay))) ->
+          case composeLayout origLay lay of
+            Just comp
+              | isContiguousLayout sz comp -> (ViewRef orig comp, 1)
+            _ -> (vr, 0)
+        _ -> (vr, 0)
+
+    tryLowerDegenerate mf' cs
+      -- K == 1 outer product (batch == 1, no accum): exact elementwise broadcast multiply!
+      | ctBatch cs == 1,
+        ctK cs == 1,
+        ctM cs > 0,
+        ctN cs > 0,
+        Nothing <- ctC cs,
+        Just aBcast <- composeLayout (vrLayout (ctA cs)) (broadcastColLayout (ctM cs) (ctN cs)),
+        Just bBcast <- composeLayout (vrLayout (ctB cs)) (broadcastRowLayout (ctM cs) (ctN cs)) =
+          let prod = SMul (SArg 0) (SArg 1)
+              expr = if isOneLit (ctAlpha cs) then prod else SMul (SLit (ctAlpha cs)) prod
+              blk = simplifyScalarBlock mf' (scalarBlock expr)
+           in Just (OpMapReduce [ViewRef (vrNode (ctA cs)) aBcast, ViewRef (vrNode (ctB cs)) bBcast] blk Nothing)
+      -- 1 x K * K x 1 dot product (batch == 1, no accum, alpha == 1): fused map-reduce!
+      | ctBatch cs == 1,
+        ctM cs == 1,
+        ctN cs == 1,
+        ctK cs > 1,
+        Nothing <- ctC cs,
+        isOneLit (ctAlpha cs) =
+          Just
+            ( OpMapReduce
+                [ctA cs, ctB cs]
+                (scalarBlock (SMul (SArg 0) (SArg 1)))
+                (Just (ReduceSpec RedSum (ctK cs)))
+            )
+      | otherwise = Nothing
+
+    -- Match pure scaling or linear combination of a single-use OpContract:
+    --   alpha' * mm  OR  beta * C + alpha' * mm
+    tryFuseContractEpilogue dt nmap uses sz xs (ScalarBlock [] res) = case xs of
+      [ViewRef nid lay]
+        | isIdentityLayout sz lay,
+          Just (0, k) <- matchScaledArg dt res,
+          Just (IRNode _ _ _ (OpContract cs)) <- IM.lookup nid nmap,
+          IM.findWithDefault 0 nid uses == 1,
+          Nothing <- ctC cs,
+          ctK cs > 1 ->
+            let alpha' = mulScalarLit (ctAlpha cs) k
+             in if isFiniteNonZeroLit alpha'
+                  then Just cs {ctAlpha = alpha'}
+                  else Nothing
+      [vr0, vr1]
+        | Just (c0, c1) <- matchLinearComb2 dt res ->
+            tryAbsorbAdd nid0 lay0 c0 vr1 c1 `orMaybe` tryAbsorbAdd nid1 lay1 c1 vr0 c0
+        where
+          ViewRef nid0 lay0 = vr0
+          ViewRef nid1 lay1 = vr1
+          tryAbsorbAdd mmId mmLay mmCoeff cRef cCoeff =
+            case (IM.lookup mmId nmap, IM.lookup (vrNode cRef) nmap) of
+              (Just (IRNode _ _ _ (OpContract cs)), Just cNode)
+                | isIdentityLayout sz mmLay,
+                  isContiguousLayout sz (vrLayout cRef),
+                  not (isNonIdentityViewNode cNode),
+                  IM.findWithDefault 0 mmId uses == 1,
+                  Nothing <- ctC cs,
+                  ctK cs > 1,
+                  vrNode cRef /= vrNode (ctA cs),
+                  vrNode cRef /= vrNode (ctB cs),
+                  let alpha' = mulScalarLit (ctAlpha cs) mmCoeff,
+                  isFiniteNonZeroLit alpha',
+                  isFiniteNonZeroLit cCoeff ->
+                    Just cs {ctAlpha = alpha', ctBeta = cCoeff, ctC = Just cRef}
+              _ -> Nothing
+          isNonIdentityViewNode cNode = case nodeOp cNode of
+            OpView (ViewRef _ lay) -> not (isIdentityLayout (nodeSize cNode) lay)
+            _ -> False
+      _ -> Nothing
+    tryFuseContractEpilogue _ _ _ _ _ _ = Nothing
+
+    orMaybe (Just x) _ = Just x
+    orMaybe Nothing y = y
+
+    matchScaledArg dt e = case e of
+      SArg i -> Just (i, litOne dt)
+      SNeg (SArg i) -> Just (i, negScalarLit (litOne dt))
+      SMul (SLit k) (SArg i) | isFiniteNonZeroLit k -> Just (i, k)
+      SMul (SArg i) (SLit k) | isFiniteNonZeroLit k -> Just (i, k)
+      _ -> Nothing
+
+    matchLinearComb2 dt e = case e of
+      SAdd a b -> combine AddOp a b
+      SSub a b -> combine SubOp a b
+      _ -> Nothing
+      where
+        combine op a b = do
+          (i, ci) <- matchScaledArg dt a
+          (j, cjRaw) <- matchScaledArg dt b
+          let cj = case op of
+                AddOp -> cjRaw
+                SubOp -> negScalarLit cjRaw
+          case (i, j) of
+            (0, 1) -> Just (ci, cj)
+            (1, 0) -> Just (cj, ci)
+            _ -> Nothing
+
+data LinOp = AddOp | SubOp
+
+-- | Unified Layout-View absorption and Producer-Consumer Map-Reduce fusion.
+-- Fuses:
+--   * Any composable 'OpView' (broadcast, slice, row, col, diag, reshape, transpose, permute)
+--     directly into 'OpMapReduce' inputs.
+--   * Any upstream pure elementwise 'OpMapReduce' into both downstream elementwise AND
+--     downstream reduction 'OpMapReduce' nodes, composing layouts automatically.
+passFuseMapReduce :: MathFlags -> CostModel -> Graph -> (Graph, Int)
+passFuseMapReduce mf cm g =
+  let recompBudget = cmRecomputeBudget cm
+      transMatThresh = cmMaterializeTransposeMinElems cm
+      nmap = nodeMap g
+      uses = useCounts g
+      (nodes', cnt, _nmap') = foldl' (step recompBudget transMatThresh uses) ([], 0, nmap) (gNodes g)
    in (g {gNodes = reverse nodes'}, cnt)
   where
-    step uses (acc, cnt, nmap) n = case nodeOp n of
-      OpElementwise xs blk ->
-        let (xsFinal, blkFinal, fusedHere) =
-              fuseNodeAll nmap uses (nodeDims n) (nodeSize n) xs blk 0
-            n' = n {nodeOp = OpElementwise xsFinal blkFinal}
+    step recompBudget transMatThresh uses (acc, cnt, nmap) n = case nodeOp n of
+      OpMapReduce xs blk mRed ->
+        let isEmptyRed = case mRed of
+              Just (ReduceSpec _ 0) -> True
+              _ -> False
+            (xsFinal, blkFinal, fusedHere) =
+              if isEmptyRed
+                then (xs, blk, 0)
+                else fuseNodeAll recompBudget transMatThresh nmap uses xs blk 0
+            n' = n {nodeOp = OpMapReduce xsFinal blkFinal mRed}
          in (n' : acc, cnt + fusedHere, IM.insert (nodeId n') n' nmap)
       _ -> (n : acc, cnt, nmap)
 
-    fuseNodeAll nmap uses targetDims targetSz xs blk !fusedAcc =
-      case findBroadcastView nmap targetDims xs of
-        Just (argPos, newArg) ->
-          let xs' = updateAt argPos newArg xs
-              (canonXs, canonBlk) = canonicalizeElementwise mf xs' blk
-           in fuseNodeAll nmap uses targetDims targetSz canonXs canonBlk (fusedAcc + 1)
+    fuseNodeAll recompBudget transMatThresh nmap uses xs blk !fusedAcc =
+      case findComposableView transMatThresh nmap uses xs of
+        Just (argPos, newRef) ->
+          let xs' = updateAt argPos newRef xs
+              (canonXs, canonBlk) = canonicalizeMapReduce mf xs' blk
+           in fuseNodeAll recompBudget transMatThresh nmap uses canonXs canonBlk (fusedAcc + 1)
         Nothing ->
-          case findFusible nmap uses targetSz xs blk of
+          case findFusibleProducer recompBudget nmap uses xs blk of
             Nothing -> (xs, blk, fusedAcc)
-            Just (argPos, pXs, pBlk) ->
-              let (mergedXs, mergedBlk) = inlineProducer argPos xs blk pXs pBlk
-                  (canonXs, canonBlk) = canonicalizeElementwise mf mergedXs mergedBlk
-               in fuseNodeAll nmap uses targetDims targetSz canonXs canonBlk (fusedAcc + 1)
+            Just (argPos, composedPXs, pBlk) ->
+              let (mergedXs, mergedBlk) = inlineProducer argPos xs blk composedPXs pBlk
+                  (canonXs, canonBlk) = canonicalizeMapReduce mf mergedXs mergedBlk
+               in fuseNodeAll recompBudget transMatThresh nmap uses canonXs canonBlk (fusedAcc + 1)
 
-    -- Fuse OpBroadcastRow / OpBroadcastCol / OpBroadcastScalar into elementwise access modes
-    findBroadcastView nmap targetDims xs = go 0 xs
+    -- Absorb composable OpView into OpMapReduce; respect backend CostModel's transpose
+    -- materialization threshold (e.g. shared-memory coalesced tiled transpose on GPU).
+    findComposableView transMatThresh nmap uses xs = go 0 xs
       where
         go _ [] = Nothing
-        go !idx ((nid, accessMode) : rest) =
-          case accessMode of
-            AccessLinear ->
-              case IM.lookup nid nmap of
-                Just (IRNode _ _ _ (OpBroadcastScalar src _)) ->
-                  Just (idx, (src, AccessScalar))
-                Just (IRNode _ _ _ (OpBroadcastRow src m n'))
-                  | targetDims == [m, n'] ->
-                      Just (idx, (src, AccessBroadcastRow m))
-                Just (IRNode _ _ _ (OpBroadcastCol src m n'))
-                  | targetDims == [m, n'] ->
-                      Just (idx, (src, AccessBroadcastCol m))
-                _ -> go (idx + 1) rest
+        go !idx (ViewRef dep cLay : rest) =
+          case IM.lookup dep nmap of
+            Just (IRNode _ pDims pSz (OpView (ViewRef orig origLay)))
+              | not (shouldKeepTransposeMaterialized pDims pSz origLay (IM.findWithDefault 0 dep uses)),
+                Just composed <- composeLayout origLay cLay ->
+                  Just (idx, ViewRef orig composed)
             _ -> go (idx + 1) rest
 
-    findFusible nmap uses targetSz xs cBlk = go 0 xs
+        shouldKeepTransposeMaterialized [r, c] sz lay u =
+          matchTransposeLayout r c lay /= Nothing
+            && (sz >= transMatThresh || (u >= 2 && sz >= 65536))
+        shouldKeepTransposeMaterialized _ _ _ _ = False
+
+    -- Fuse upstream elementwise OpMapReduce into elementwise OR reduction consumer
+    -- whenever all producer input layouts compose cleanly with the consumer's access layout.
+    findFusibleProducer recompBudget nmap uses xs cBlk = go 0 xs
       where
         cBindCount = length (sbBindings cBlk)
         go _ [] = Nothing
-        go !idx ((nid, accessMode) : rest) =
-          case accessMode of
-            AccessLinear ->
-              case IM.lookup nid nmap of
-                Just (IRNode _ _ pSz (OpElementwise pXs pBlk))
-                  | pSz == targetSz && shouldFuse nid pXs pBlk ->
-                      Just (idx, pXs, pBlk)
-                _ -> go (idx + 1) rest
+        go !idx (ViewRef dep cLay : rest) =
+          case IM.lookup dep nmap of
+            Just (IRNode _ _ _ (OpMapReduce pXs pBlk Nothing))
+              | shouldFuse dep pXs pBlk,
+                Just composedPXs <- composeAll pXs cLay ->
+                  Just (idx, composedPXs, pBlk)
             _ -> go (idx + 1) rest
+
+        composeAll pXs cLay =
+          traverse (\(ViewRef pSrc pLay) -> ViewRef pSrc <$> composeLayout pLay cLay) pXs
 
         shouldFuse nid pXs pBlk =
           let u = IM.findWithDefault 0 nid uses
               withinBudget = cBindCount + length (sbBindings pBlk) + 1 <= maxFusedBindings
-           in withinBudget && (null pXs || u <= 1 || blockCost pBlk <= 4)
+           in withinBudget && (null pXs || u <= 1 || blockCost pBlk <= recompBudget)
 
     -- Linear-time ANF/SSA inlining: append producer bindings and bind its result as an SLocal
     inlineProducer argPos cXs cBlk pXs pBlk =
@@ -306,11 +523,52 @@ passFuseElementwise mf g =
               }
           )
 
--- CSE re-canonicalization, dead node and dead/duplicate small-constant elimination
+-- | Post-fixpoint invariant pass: ensure every 'OpContract' operand has a
+-- BLAS-compatible 'BatchedMatrixLayout' (and contiguous @ctC@), inserting an
+-- explicit materializing 'OpView' only if an exotic non-BLAS layout slipped through.
+passMaterializeNonBlasViews :: Graph -> Graph
+passMaterializeNonBlasViews g =
+  let startId = 1 + foldl' (\m n -> max m (nodeId n)) (-1) (gNodes g)
+      (nodesRev, _) = foldl' step ([], startId) (gNodes g)
+   in g {gNodes = reverse nodesRev}
+  where
+    step (acc, nextId) n = case nodeOp n of
+      OpContract cs ->
+        let dimsA = if ctBatch cs > 1 then [ctM cs, ctK cs, ctBatch cs] else [ctM cs, ctK cs]
+            dimsB = if ctBatch cs > 1 then [ctK cs, ctN cs, ctBatch cs] else [ctK cs, ctN cs]
+            (acc1, next1, a') =
+              ensureBlas acc nextId dimsA (ctM cs) (ctK cs) (ctBatch cs) (ctA cs)
+            (acc2, next2, b') =
+              ensureBlas acc1 next1 dimsB (ctK cs) (ctN cs) (ctBatch cs) (ctB cs)
+            (acc3, next3, mC') = case ctC cs of
+              Nothing -> (acc2, next2, Nothing)
+              Just cRef ->
+                let (a3, n3, c') = ensureContig acc2 next2 (nodeDims n) (nodeSize n) cRef
+                 in (a3, n3, Just c')
+            cs' = cs {ctA = a', ctB = b', ctC = mC'}
+         in (n {nodeOp = OpContract cs'} : acc3, next3)
+      _ -> (n : acc, nextId)
+
+    ensureBlas acc nextId dims rows cols batch vr =
+      case matchBatchedMatrixLayout rows cols batch (vrLayout vr) of
+        Just _ -> (acc, nextId, vr)
+        Nothing ->
+          let sz = product dims
+              matNode = IRNode nextId dims sz (OpView vr)
+           in (matNode : acc, nextId + 1, ViewRef nextId (idLayout dims))
+
+    ensureContig acc nextId dims sz vr =
+      if isContiguousLayout sz (vrLayout vr)
+        then (acc, nextId, vr)
+        else
+          let matNode = IRNode nextId dims sz (OpView vr)
+           in (matNode : acc, nextId + 1, ViewRef nextId (idLayout dims))
+
+-- | CSE re-canonicalization, dead node and dead/duplicate small-constant elimination.
 passDCEandCSE :: Graph -> Graph
 passDCEandCSE g =
   let nmap = nodeMap g
-      live = collectLive nmap (gOutput g) IS.empty
+      live = foldl' (\v o -> collectLive nmap o v) IS.empty (gOutputs g)
       liveNodes = [n | n <- gNodes g, IS.member (nodeId n) live]
       usedConsts =
         IS.toAscList $
@@ -322,7 +580,6 @@ passDCEandCSE g =
             IS.empty
             liveNodes
       constById = IM.fromList (zip [0 :: Int ..] (gConsts g))
-      -- Deduplicate small live constants (len <= 16) in O(log K) via bitwise-ordered ConstVec Map
       (constsRev, _, constRemap, _) =
         foldl'
           ( \(acc, !nextCid, rmap, seenSmall) oldCid ->
@@ -344,8 +601,8 @@ passDCEandCSE g =
         | n <- liveNodes
         ]
       (nodesRev, _, idMap, _) = foldl' reindex ([], 0, IM.empty, Map.empty) remappedConsts
-      out' = idMap IM.! gOutput g
-   in g {gConsts = consts', gNodes = reverse nodesRev, gOutput = out'}
+      outs' = map (idMap IM.!) (gOutputs g)
+   in g {gConsts = consts', gNodes = reverse nodesRev, gOutputs = outs'}
   where
     collectLive nmap nid visited
       | IS.member nid visited = visited
@@ -369,24 +626,47 @@ passDCEandCSE g =
                     Map.insert key nextId cseMap
                   )
 
--- Static buffer liveness analysis and scratch slot reuse
+-- | Static buffer liveness analysis, zero-copy identity view aliasing,
+-- in-place 'OpContract' accumulator reuse, and scratch slot reuse.
 planMemory :: Graph -> MemoryPlan
 planMemory = fst . planMemoryWithNaive
+
+isZeroCopyViewNode :: IRNode -> Bool
+isZeroCopyViewNode n = case nodeOp n of
+  OpView (ViewRef _ lay) -> isIdentityLayout (nodeSize n) lay
+  _ -> False
 
 planMemoryWithNaive :: Graph -> (MemoryPlan, Int)
 planMemoryWithNaive g =
   let nodes = gNodes g
       nmap = nodeMap g
-      outId = gOutput g
+      uses = useCounts g
+      outs = gOutputs g
       rootOf nid = case IM.lookup nid nmap of
-        Just (IRNode _ _ _ (OpReshape x)) -> rootOf x
+        Just n
+          | OpView (ViewRef x lay) <- nodeOp n,
+            isIdentityLayout (nodeSize n) lay ->
+              rootOf x
         _ -> nid
-      outRoot = rootOf outId
-      outRootCanWriteDirect = case IM.lookup outRoot nmap of
-        Just (IRNode _ _ _ (OpInput _)) -> False
-        Just (IRNode _ _ _ (OpConst _)) -> False
-        Just _ -> True
-        Nothing -> False
+      -- For each output index k, claim rootOf out_k -> LocOutput k if computable and unclaimed.
+      (directOutMap, needsCopyRev) =
+        foldl'
+          ( \(dom, ncRev) (outIdx, outId) ->
+              let r = rootOf outId
+                  canDirect = case IM.lookup r nmap of
+                    Just n -> canWriteDirect n && not (IM.member r dom)
+                    Nothing -> False
+               in if canDirect
+                    then
+                      let dom' = collectDirectAccumChain nmap uses rootOf outIdx r (IM.insert r outIdx dom)
+                       in (dom', False : ncRev)
+                    else (dom, True : ncRev)
+          )
+          (IM.empty, [])
+          (zip [0 :: Int ..] outs)
+      needsCopies = reverse needsCopyRev
+      initLastUse =
+        foldl' (\m o -> IM.insert (rootOf o) (length nodes) m) IM.empty outs
       lastUse :: IntMap Int
       lastUse =
         foldl'
@@ -396,47 +676,85 @@ planMemoryWithNaive g =
                 acc
                 (nodeInputs (nodeOp n))
           )
-          (IM.singleton outRoot (length nodes))
+          initLastUse
           (zip [0 ..] nodes)
       initState = (IM.empty, IM.empty, IS.empty, 0 :: Int)
       (locMap, slotSizes, _, naiveCount) =
-        foldl' (assignStep rootOf outRoot outRootCanWriteDirect lastUse) initState (zip [0 ..] nodes)
-      needsCopy = not outRootCanWriteDirect
+        foldl' (assignStep nmap uses rootOf directOutMap lastUse) initState (zip [0 ..] nodes)
    in ( MemoryPlan
           { mpSlotSizes = IM.elems slotSizes,
             mpNodeLoc = locMap,
-            mpOutputNeedsCopy = needsCopy
+            mpOutputsNeedsCopy = needsCopies
           },
         naiveCount
       )
   where
-    assignStep rootOf outRoot directOut lastUse (locMap, slotSizes, freeSlots, naiveCnt) (stepIdx, n) =
+    collectDirectAccumChain nmap uses rootOf outIdx cur dom =
+      case IM.lookup cur nmap of
+        Just (IRNode _ _ sz (OpContract cs))
+          | Just (ViewRef cId cLay) <- ctC cs,
+            isIdentityLayout sz cLay,
+            let cRoot = rootOf cId,
+            cRoot /= rootOf (vrNode (ctA cs)),
+            cRoot /= rootOf (vrNode (ctB cs)),
+            IM.findWithDefault 0 cRoot uses == 1,
+            not (IM.member cRoot dom),
+            Just cNode <- IM.lookup cRoot nmap,
+            nodeSize cNode == sz,
+            canWriteDirect cNode ->
+              collectDirectAccumChain nmap uses rootOf outIdx cRoot (IM.insert cRoot outIdx dom)
+        _ -> dom
+
+    canWriteDirect (IRNode _ _ _ (OpInput _)) = False
+    canWriteDirect (IRNode _ _ _ (OpConst _)) = False
+    canWriteDirect _ = True
+
+    assignStep nmap uses rootOf directOutMap lastUse (locMap, slotSizes, freeSlots, naiveCnt) (stepIdx, n) =
       let nid = nodeId n
-          (locMap', slotSizes', freeSlots', naiveCnt') = case nodeOp n of
+          inPlaceScratchSlot = case nodeOp n of
+            OpContract cs
+              | Just (ViewRef cId cLay) <- ctC cs,
+                isIdentityLayout (nodeSize n) cLay,
+                let cRoot = rootOf cId,
+                cRoot /= rootOf (vrNode (ctA cs)),
+                cRoot /= rootOf (vrNode (ctB cs)),
+                IM.findWithDefault 0 cRoot uses == 1,
+                IM.findWithDefault (-1) cRoot lastUse == stepIdx,
+                Just (LocScratch sId) <- IM.lookup cRoot locMap,
+                Just cNode <- IM.lookup cRoot nmap,
+                nodeSize cNode == nodeSize n ->
+                  Just sId
+            _ -> Nothing
+          (locMap', slotSizes', freeSlots', naiveCnt', reusedSlot) = case nodeOp n of
             OpInput k ->
-              (IM.insert nid (LocInput k) locMap, slotSizes, freeSlots, naiveCnt)
+              (IM.insert nid (LocInput k) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
             OpConst k ->
-              (IM.insert nid (LocConst k) locMap, slotSizes, freeSlots, naiveCnt)
-            OpReshape x ->
-              let loc = locMap IM.! x
-               in (IM.insert nid loc locMap, slotSizes, freeSlots, naiveCnt)
+              (IM.insert nid (LocConst k) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+            OpView (ViewRef x _)
+              | isZeroCopyViewNode n ->
+                  let loc = locMap IM.! x
+                   in (IM.insert nid loc locMap, slotSizes, freeSlots, naiveCnt, Nothing)
             _
-              | nid == outRoot && directOut ->
-                  (IM.insert nid LocOutput locMap, slotSizes, freeSlots, naiveCnt)
+              | Just outIdx <- IM.lookup nid directOutMap ->
+                  (IM.insert nid (LocOutput outIdx) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+              | Just sId <- inPlaceScratchSlot ->
+                  (IM.insert nid (LocScratch sId) locMap, slotSizes, freeSlots, naiveCnt, Just sId)
               | otherwise ->
                   let reqSz = nodeSize n
                       (slotId, slotSizesNext, freeAfterAlloc) = allocSlot reqSz slotSizes freeSlots
                    in ( IM.insert nid (LocScratch slotId) locMap,
                         slotSizesNext,
                         freeAfterAlloc,
-                        naiveCnt + 1
+                        naiveCnt + 1,
+                        Nothing
                       )
           freedNow =
             [ sId
             | dep <- nodeInputs (nodeOp n),
               let r = rootOf dep,
               IM.findWithDefault (-1) r lastUse == stepIdx,
-              Just (LocScratch sId) <- [IM.lookup r locMap']
+              Just (LocScratch sId) <- [IM.lookup r locMap'],
+              Just sId /= reusedSlot
             ]
           freeSlotsFinal = foldl' (flip IS.insert) freeSlots' freedNow
        in (locMap', slotSizes', freeSlotsFinal, naiveCnt')

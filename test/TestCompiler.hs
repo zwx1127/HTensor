@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -91,8 +92,8 @@ testCompiler = do
           (optG, _, stats) = optimizeGraph (lowerTensor expr)
       statsTransposeGemmFusions stats `shouldBe` 2
       length (gNodes optG) `shouldBe` 3
-      let hasTranspose = any (\n -> case nodeOp n of OpTranspose {} -> True; _ -> False) (gNodes optG)
-      hasTranspose `shouldBe` False
+      let hasView = any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes optG)
+      hasView `shouldBe` False
 
     it "fuses multi-operator elementwise chain (including 25-step deep chain)" $ do
       let a = input0 :: Matrix E 32 32 Float
@@ -135,8 +136,8 @@ testCompiler = do
               ((input0 :: Matrix E 17 8 Float) |*| transpose (input1 :: Matrix E 12 8 Float))
                 |+| broadcastRow (input2 :: Vector E 12 Float)
           (optG, plan, _) = optimizeGraph (lowerTensor expr)
-      let hasBcast = any (\n -> case nodeOp n of OpBroadcastRow {} -> True; _ -> False) (gNodes optG)
-      hasBcast `shouldBe` False
+      let hasView = any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes optG)
+      hasView `shouldBe` False
       -- Only 1 scratch slot needed (for the MatMul output); broadcastRow adds 0 scratch slots
       length (mpSlotSizes plan) `shouldBe` 1
 
@@ -198,9 +199,9 @@ testCompiler = do
           sharedConstExpr :: Matrix E 16 16 Float
           sharedConstExpr = (x |*| w) |+| mapTensor sigmoid (x |*| w)
           (optShared, _, _) = optimizeGraph (lowerTensor sharedConstExpr)
-          matmuls = length [n | n <- gNodes optShared, case nodeOp n of OpMatMul {} -> True; _ -> False]
+          contracts = length [n | n <- gNodes optShared, case nodeOp n of OpContract {} -> True; _ -> False]
       length (gConsts optShared) `shouldBe` 1
-      matmuls `shouldBe` 1
+      contracts `shouldBe` 1
 
     it "preserves sharing via letTensor and CSE" $ do
       let x = input0 :: Matrix E 16 16 Float
@@ -208,14 +209,14 @@ testCompiler = do
           exprCse :: Matrix E 16 16 Float
           exprCse = (x |*| w) |+| mapTensor sigmoid (x |*| w)
           (optCse, _, _) = optimizeGraph (lowerTensor exprCse)
-          matmuls = length [n | n <- gNodes optCse, case nodeOp n of OpMatMul {} -> True; _ -> False]
-      matmuls `shouldBe` 1
+          contracts = length [n | n <- gNodes optCse, case nodeOp n of OpContract {} -> True; _ -> False]
+      contracts `shouldBe` 1
 
       let exprLet :: Matrix E 16 16 Float
           exprLet = letTensor (x |*| w) $ \z -> (z |⊙| mapTensor sigmoid' z) |+| z
           (optLet, _, _) = optimizeGraph (lowerTensor exprLet)
-          matmulsLet = length [n | n <- gNodes optLet, case nodeOp n of OpMatMul {} -> True; _ -> False]
-      matmulsLet `shouldBe` 1
+          contractsLet = length [n | n <- gNodes optLet, case nodeOp n of OpContract {} -> True; _ -> False]
+      contractsLet `shouldBe` 1
 
       -- Local CSE shares sigmoid(z) across both (sigmoid z - y) and sigmoid' z -> 1 expf call!
       let bwdExpr :: Matrix E 16 16 Float
@@ -236,6 +237,155 @@ testCompiler = do
           (_, plan, stats) = optimizeGraph (lowerTensor h3)
       statsScratchSlots stats `shouldSatisfy` (< statsNaiveScratchSlots stats)
       length (mpSlotSizes plan) `shouldSatisfy` (<= 2)
+
+    it "verifies Layout algebra composition laws exhaustively against evalLayout" $ do
+      let checkCompose label inner outer =
+            case composeLayout inner outer of
+              Nothing -> expectationFailure (label ++ ": expected Just composition")
+              Just comp ->
+                forM_ [0 .. layoutSize outer - 1] $ \i ->
+                  evalLayout comp i `shouldBe` evalLayout inner (evalLayout outer i)
+      checkCompose "transpose.transpose" (transposeLayout 5 7) (transposeLayout 7 5)
+      checkCompose "row.transpose" (transposeLayout 5 7) (rowLayout 3 7 5)
+      checkCompose "col.transpose" (transposeLayout 5 7) (colLayout 2 7 5)
+      checkCompose "diag.transpose" (transposeLayout 6 6) (diagLayout 6)
+      checkCompose "diag.broadcastRow" (broadcastRowLayout 6 6) (diagLayout 6)
+      checkCompose "diag.broadcastCol" (broadcastColLayout 6 6) (diagLayout 6)
+      checkCompose "transpose.broadcastRow" (broadcastRowLayout 4 6) (transposeLayout 4 6)
+      checkCompose "reshape.broadcastRow" (broadcastRowLayout 3 5) (idLayout [15])
+      checkCompose "slice2D" (sliceAxisLayout [8, 9] 0 2 4) (sliceAxisLayout [4, 9] 1 3 5)
+      checkCompose "transpose.slice2D" (sliceAxisLayout [8, 9] 0 2 4) (transposeLayout 4 9)
+      checkCompose "permute3D.inv" (permuteLayout [2, 3, 4] [2, 0, 1]) (permuteLayout [4, 2, 3] [1, 2, 0])
+
+      -- Algebraic identities collapse to single-node / zero-scratch graphs
+      let diagBcast :: Vector E 6 Float
+          diagBcast = diagonal (broadcastRow (input0 :: Vector E 6 Float))
+          (optDiagB, _, _) = optimizeGraph (lowerTensor diagBcast)
+      length (gNodes optDiagB) `shouldBe` 1
+
+      -- reshape over broadcastRow fuses directly into downstream mapTensor with 0 scratch!
+      let bcastReshape :: Vector E 15 Double
+          bcastReshape = mapTensor (* 2) (reshape (broadcastRow (input0 :: Vector E 5 Double) :: Matrix E 3 5 Double))
+          (optBR, planBR, _) = optimizeGraph (lowerTensor bcastReshape)
+      length (gNodes optBR) `shouldBe` 2
+      mpSlotSizes planBR `shouldBe` []
+
+      -- transpose + elementwise fuses with 0 scratch
+      let transAdd :: Matrix E 6 4 Float
+          transAdd = transpose (input0 :: Matrix E 4 6 Float) |+| (input1 :: Matrix E 6 4 Float)
+          (optTA, planTA, _) = optimizeGraph (lowerTensor transAdd)
+      length (gNodes optTA) `shouldBe` 3
+      mpSlotSizes planTA `shouldBe` []
+
+      -- Map-View-Reduce fusion: trace, normSq, dot, and sumAxis(map) all need 0 scratch!
+      let (optTr, planTr, _) = optimizeGraph (lowerTensor (trace (input0 :: Matrix E 8 8 Float)))
+          (optNs, planNs, _) = optimizeGraph (lowerTensor (normSq (input0 :: Vector E 16 Float)))
+          (optDt, planDt, _) = optimizeGraph (lowerTensor (rv (input0 :: Vector E 16 Float) |⋅| cv (input1 :: Vector E 16 Float)))
+          (optAx, planAx, _) = optimizeGraph (lowerTensor (sumAxis @0 (mapTensor (\x -> x * x) (input0 :: Matrix E 8 6 Float))))
+      length (gNodes optTr) `shouldBe` 2
+      mpSlotSizes planTr `shouldBe` []
+      length (gNodes optNs) `shouldBe` 2
+      mpSlotSizes planNs `shouldBe` []
+      length (gNodes optDt) `shouldBe` 3
+      mpSlotSizes planDt `shouldBe` []
+      length (gNodes optAx) `shouldBe` 2
+      mpSlotSizes planAx `shouldBe` []
+
+      -- Contract epilogue fusion (w - rate * (e^T * a)) and in-place (A*B + C*D): 0 scratch!
+      let updW :: Matrix E 8 6 Float
+          updW = (input0 :: Matrix E 8 6 Float) |-| (0.1 .*| (transpose (input1 :: Matrix E 12 8 Float) |*| (input2 :: Matrix E 12 6 Float)))
+          (optUpdW, planUpdW, _) = optimizeGraph (lowerTensor updW)
+      length (gNodes optUpdW) `shouldBe` 4
+      mpSlotSizes planUpdW `shouldBe` []
+
+      let sumGemm :: Matrix E 8 8 Float
+          sumGemm = ((input0 :: Matrix E 8 6 Float) |*| (input1 :: Matrix E 6 8 Float)) |+| ((input2 :: Matrix E 8 6 Float) |*| (input3 :: Matrix E 6 8 Float))
+          (optSG, planSG, _) = optimizeGraph (lowerTensor sumGemm)
+      length (gNodes optSG) `shouldBe` 6
+      mpSlotSizes planSG `shouldBe` []
+
+      -- Outer product (K == 1) degenerates to fused OpMapReduce with 0 scratch and 0 OpContract!
+      let outerAdd :: Matrix E 8 6 Float
+          outerAdd = (cv (input0 :: Vector E 8 Float) |*| rv (input1 :: Vector E 6 Float)) |+| (input2 :: Matrix E 8 6 Float)
+          (optOA, planOA, _) = optimizeGraph (lowerTensor outerAdd)
+      length (gNodes optOA) `shouldBe` 4
+      mpSlotSizes planOA `shouldBe` []
+      any (\n -> case nodeOp n of OpContract {} -> True; _ -> False) (gNodes optOA) `shouldBe` False
+
+      -- Zero-copy 2D submatrix slice directly into GEMM: 0 scratch!
+      let sliceGemm :: Matrix E 4 5 Float
+          sliceGemm = slice2D @2 @4 @1 @6 (input0 :: Matrix E 10 10 Float) |*| slice2D @1 @6 @2 @5 (input1 :: Matrix E 9 9 Float)
+          (optSlG, planSlG, _) = optimizeGraph (lowerTensor sliceGemm)
+      length (gNodes optSlG) `shouldBe` 3
+      mpSlotSizes planSlG `shouldBe` []
+
+    it "applies MathFlags-guarded E-Graph equality saturation and Backend CostModel extraction" $ do
+      -- 1. Matrix chain reassociation: (64x64 * 64x64) * 64x4 -> 64x64 * (64x64 * 64x4)
+      --    Reduces scratch from 4096 -> 256 and FLOPs by 8.5x in balancedConfig, strictly preserved in strictConfig!
+      let chainR :: Matrix E 64 4 Float
+          chainR = ((input0 :: Matrix E 64 64 Float) |*| (input1 :: Matrix E 64 64 Float)) |*| (input2 :: Matrix E 64 4 Float)
+          (_, planRBal, statsRBal) = optimizeGraphWith balancedConfig (lowerTensor chainR)
+          (_, planRStrict, statsRStrict) = optimizeGraphWith strictConfig (lowerTensor chainR)
+      statsEGraphRewrites statsRBal `shouldSatisfy` (>= 1)
+      mpSlotSizes planRBal `shouldBe` [256]
+      statsEGraphRewrites statsRStrict `shouldBe` 0
+      mpSlotSizes planRStrict `shouldBe` [4096]
+
+      -- Symmetric left reassociation: 4x64 * (64x64 * 64x64) -> (4x64 * 64x64) * 64x64
+      let chainL :: Matrix E 4 64 Float
+          chainL = (input0 :: Matrix E 4 64 Float) |*| ((input1 :: Matrix E 64 64 Float) |*| (input2 :: Matrix E 64 64 Float))
+          (_, planLBal, statsLBal) = optimizeGraphWith balancedConfig (lowerTensor chainL)
+      statsEGraphRewrites statsLBal `shouldSatisfy` (>= 1)
+      mpSlotSizes planLBal `shouldBe` [256]
+
+      -- 2. Horizontal GEMM factoring: (A*B) + (A*C) -> A*(B + C) (2 GEMMs -> 1 GEMM!)
+      let distL :: Matrix E 32 32 Float
+          distL =
+            ((input0 :: Matrix E 32 32 Float) |*| (input1 :: Matrix E 32 32 Float))
+              |+| ((input0 :: Matrix E 32 32 Float) |*| (input2 :: Matrix E 32 32 Float))
+          (optDistL, _, statsDistL) = optimizeGraphWith balancedConfig (lowerTensor distL)
+          (optDistLStrict, _, _) = optimizeGraphWith strictConfig (lowerTensor distL)
+      statsEGraphRewrites statsDistL `shouldSatisfy` (>= 1)
+      length [n | n <- gNodes optDistL, case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 1
+      length [n | n <- gNodes optDistLStrict, case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 2
+
+      let distR :: Matrix E 32 32 Float
+          distR =
+            ((input0 :: Matrix E 32 32 Float) |*| (input2 :: Matrix E 32 32 Float))
+              |-| ((input1 :: Matrix E 32 32 Float) |*| (input2 :: Matrix E 32 32 Float))
+          (optDistR, _, _) = optimizeGraphWith balancedConfig (lowerTensor distR)
+      length [n | n <- gNodes optDistR, case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 1
+
+      -- 3. Attention scale hoisting: (0.125 .*| Q) |*| transpose K -> 1 OpContract with ctAlpha=0.125, 0 scratch!
+      let attnScale :: Matrix E 32 32 Float
+          attnScale = (0.125 .*| (input0 :: Matrix E 32 16 Float)) |*| transpose (input1 :: Matrix E 32 16 Float)
+          (optAttn, planAttn, statsAttn) = optimizeGraphWith balancedConfig (lowerTensor attnScale)
+      statsEGraphRewrites statsAttn `shouldSatisfy` (>= 1)
+      length (gNodes optAttn) `shouldBe` 3
+      mpSlotSizes planAttn `shouldBe` []
+
+      -- 4. IEEE-754 exact power-of-two division -> multiply even in strictConfig; exp(a)*exp(b) in fastConfig
+      let divPow2 :: Vector E 8 Float
+          divPow2 = mapTensor (\x -> x / lit 4.0) input0
+          srcDivPow2 = emitCWith strictConfig divPow2
+      srcDivPow2 `shouldSatisfy` ("* 0.25f" `isInfixOf`)
+      srcDivPow2 `shouldSatisfy` (not . ("/ 4.0f" `isInfixOf`))
+
+      let expMul :: Vector E 8 Float
+          expMul = mapTensor exp (input0 :: Vector E 8 Float) |⊙| mapTensor exp (input1 :: Vector E 8 Float)
+      countSubstr "expf(" (emitCWith fastConfig expMul) `shouldBe` 1
+      countSubstr "expf(" (emitCWith balancedConfig expMul) `shouldBe` 2
+
+      -- 5. Backend-differentiated CostModel extraction on Softmax diamond:
+      --    CPU keeps CSE (caches exp vector in scratch); CUDA recomputes exp in registers to drop full-vector scratch!
+      let smDiamond :: Vector E 256 Double
+          smDiamond =
+            letTensor (mapTensor exp (input0 :: Vector E 256 Double)) $ \ex ->
+              ex |/| broadcastScalar (sumAll ex)
+          (_, mpCpu, _) = optimizeGraphWithCost balancedConfig cpuCostModel (lowerTensor smDiamond)
+          (_, mpCuda, _) = optimizeGraphWithCost balancedConfig cudaCostModel (lowerTensor smDiamond)
+      maximum (0 : mpSlotSizes mpCpu) `shouldBe` 256
+      maximum (0 : mpSlotSizes mpCuda) `shouldBe` 1
 
   describe "CPU JIT + OpenBLAS Correctness & Safety" $ do
     it "enforces exact fromList lengths across S/U/V and supports fromListWith (ColMajor/RowMajor) and fromLists" $ do
@@ -802,6 +952,318 @@ testCompiler = do
       gotDot <- compute (rv (constTensor v) |⋅| cv (constTensor v2))
       abs (gotDot ! Z - refDot) `shouldSatisfy` (<= 1e-10)
 
+    it "matches oracle on unified Layout views, Map-View-Reduce, axis reductions, epilogue GEMM, outer products, slice2D GEMM, and bmm (CPU)" $ do
+      -- Fused transpose + elementwise + slice2D + permute
+      let a46 :: Matrix S 4 6 Double
+          a46 = generate (\(i :. j :. Z) -> fromIntegral (i * 6 + j + 1) * 0.25)
+          b64 :: Matrix S 6 4 Double
+          b64 = generate (\(i :. j :. Z) -> fromIntegral (i - 2 * j) * 0.5)
+          refTA :: Matrix S 6 4 Double
+          refTA = generate (\(i :. j :. Z) -> (a46 ! (j :. i :. Z)) + (b64 ! (i :. j :. Z)))
+      gotTA <- compute (transpose (constTensor a46) |+| constTensor b64)
+      shouldMatchS 1e-12 gotTA refTA
+
+      -- Zero-copy slice2D directly into BLAS GEMM (large enough to trigger cblas_dgemm)
+      let bigA :: Matrix S 28 24 Double
+          bigA = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 5 + j + 1)) * 0.4)
+          bigB :: Matrix S 26 22 Double
+          bigB = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 3 + 2)) * 0.3)
+          subA :: Matrix S 18 16 Double
+          subA = generate (\(i :. j :. Z) -> bigA ! ((i + 3) :. (j + 2) :. Z))
+          subB :: Matrix S 16 14 Double
+          subB = generate (\(i :. j :. Z) -> bigB ! ((i + 4) :. (j + 5) :. Z))
+          refSubGemm = refMatMul subA subB
+      planSubGemm <- compile $ \(x :: Matrix E 28 24 Double) (y :: Matrix E 26 22 Double) ->
+        slice2D @3 @18 @2 @16 x |*| slice2D @4 @16 @5 @14 y
+      run planSubGemm bigA bigB >>= \g -> shouldMatchS 1e-10 g refSubGemm
+
+      -- Fused trace, normSq, dot, sumAxis, maxAxis, minAxis (2D & 3D)
+      let mSq :: Matrix S 8 8 Double
+          mSq = generate (\(i :. j :. Z) -> fromIntegral (i * 8 + j - 20) * 0.25)
+          refTr = sum [mSq ! (i :. i :. Z) | i <- [0 .. 7]]
+      gotTr <- compute (trace (constTensor mSq))
+      abs (gotTr ! Z - refTr) `shouldSatisfy` (<= 1e-12)
+
+      let v16 :: Vector S 16 Double
+          v16 = generate (\(i :. Z) -> fromIntegral i * 0.3 - 2.0)
+          refNs = sum [(v16 ! (i :. Z)) ** 2 | i <- [0 .. 15]]
+      gotNs <- compute (normSq (constTensor v16))
+      abs (gotNs ! Z - refNs) `shouldSatisfy` (<= 1e-11)
+
+      let refSum0 :: Vector S 8 Double
+          refSum0 = generate (\(j :. Z) -> sum [mSq ! (i :. j :. Z) | i <- [0 .. 7]])
+          refSum1 :: Vector S 8 Double
+          refSum1 = generate (\(i :. Z) -> sum [mSq ! (i :. j :. Z) | j <- [0 .. 7]])
+          refMax0 :: Vector S 8 Double
+          refMax0 = generate (\(j :. Z) -> maximum [mSq ! (i :. j :. Z) | i <- [0 .. 7]])
+          refMin1 :: Vector S 8 Double
+          refMin1 = generate (\(i :. Z) -> minimum [mSq ! (i :. j :. Z) | j <- [0 .. 7]])
+      compute (sumAxis @0 (constTensor mSq)) >>= \g -> shouldMatchS 1e-12 g refSum0
+      compute (sumAxis @1 (constTensor mSq)) >>= \g -> shouldMatchS 1e-12 g refSum1
+      compute (maxAxis @0 (constTensor mSq)) >>= \g -> shouldMatchS 1e-12 g refMax0
+      compute (minAxis @1 (constTensor mSq)) >>= \g -> shouldMatchS 1e-12 g refMin1
+
+      -- 3D sumAxis @1 + permute
+      let t3 :: Tensor S (2 >< 4 >< 3 >< Z) Int
+          t3 = generate (\(i :. j :. k :. Z) -> i * 100 + j * 10 + k)
+          refT3Sum1 :: Matrix S 2 3 Int
+          refT3Sum1 = generate (\(i :. k :. Z) -> sum [t3 ! (i :. j :. k :. Z) | j <- [0 .. 3]])
+          refT3Perm :: Tensor S (3 >< 2 >< 4 >< Z) Int
+          refT3Perm = generate (\(k :. i :. j :. Z) -> t3 ! (i :. j :. k :. Z))
+      compute (sumAxis @1 (constTensor t3)) >>= \g -> shouldMatchS 0 g refT3Sum1
+      compute (permute @'[2, 0, 1] (constTensor t3)) >>= \g -> shouldMatchS 0 g refT3Perm
+
+      -- Contract epilogue (w - rate * (e^T * a)), in-place (A*B + C*D), and outer product + W
+      let w0 :: Matrix S 18 16 Double
+          w0 = generate (\(i :. j :. Z) -> fromIntegral (i - j) * 0.1)
+          e0 :: Matrix S 20 18 Double
+          e0 = generate (\(i :. j :. Z) -> sin (fromIntegral (i + j)) * 0.2)
+          a0 :: Matrix S 20 16 Double
+          a0 = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 2 + j)) * 0.3)
+          eTa = refMatMul (refTranspose e0) a0
+          refUpdW :: Matrix S 18 16 Double
+          refUpdW = generate (\ix -> (w0 ! ix) - 0.15 * (eTa ! ix))
+      planUpdW <- compile $ \(wE :: Matrix E 18 16 Double) (eE :: Matrix E 20 18 Double) (aE :: Matrix E 20 16 Double) ->
+        wE |-| (0.15 .*| (transpose eE |*| aE))
+      run planUpdW w0 e0 a0 >>= \g -> shouldMatchS 1e-10 g refUpdW
+
+      let refSumGemm :: Matrix S 18 14 Double
+          refSumGemm =
+            let m1 = refMatMul subA subB
+                m2 = refMatMul subA subB
+             in generate (\ix -> (m1 ! ix) + (m2 ! ix))
+      planSumGemm <- compile $ \(x1 :: Matrix E 18 16 Double) (y1 :: Matrix E 16 14 Double) (x2 :: Matrix E 18 16 Double) (y2 :: Matrix E 16 14 Double) ->
+        (x1 |*| y1) |+| (x2 |*| y2)
+      run planSumGemm subA subB subA subB >>= \g -> shouldMatchS 1e-10 g refSumGemm
+
+      let u6 :: Vector S 6 Double
+          u6 = fromList [1 .. 6]
+          v4 :: Vector S 4 Double
+          v4 = fromList [2, -1, 3, 0.5]
+          refOuter :: Matrix S 6 4 Double
+          refOuter = generate (\(i :. j :. Z) -> (u6 ! (i :. Z)) * (v4 ! (j :. Z)) + (b64 ! (i :. j :. Z)))
+      compute ((cv (constTensor u6) |*| rv (constTensor v4)) |+| constTensor b64) >>= \g ->
+        shouldMatchS 1e-12 g refOuter
+
+      -- Strided-batched MatMul (bmm) including per-batch transpose via permute @[1, 0, 2]
+      let ba :: BatchedMatrix S 16 12 4 Double
+          ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 3 + b * 7)) * 0.4)
+          bbT :: BatchedMatrix S 14 12 4 Double
+          bbT = generate (\(i :. j :. b :. Z) -> cos (fromIntegral (i * 2 + j + b * 5)) * 0.3)
+          refBmm :: BatchedMatrix S 16 14 4 Double
+          refBmm =
+            generate $ \(i :. j :. b :. Z) ->
+              sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
+      planBmm <- compile $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
+        bmm x (permute @'[1, 0, 2] y)
+      run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
+
+    it "supports multi-output tuple Plans (run & runInto) sharing forward intermediates with zero redundant work (CPU)" $ do
+      let x :: Matrix S 17 8 Float
+          x = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.4)
+          w :: Matrix S 12 8 Float
+          w = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 2 + 1)) * 0.3)
+          b :: Vector S 12 Float
+          b = generate (\(i :. Z) -> fromIntegral i * 0.05 - 0.2)
+          xw = refMatMul x (refTranspose w)
+          refZ :: Matrix S 17 12 Float
+          refZ = generate (\(i :. j :. Z) -> (xw ! (i :. j :. Z)) + (b ! (j :. Z)))
+          refA :: Matrix S 17 12 Float
+          refA = generate (\ix -> sigmoid (refZ ! ix))
+
+      -- Single compiled Plan returns BOTH pre-activation z and activation a = sigmoid(z), sharing 1 GEMM!
+      planZA <- compile $ \(xE :: Matrix E 17 8 Float) (wE :: Matrix E 12 8 Float) (bE :: Vector E 12 Float) ->
+        let z = (xE |*| transpose wE) |+| broadcastRow bE
+         in (z, mapTensor sigmoid z)
+      length [n | n <- gNodes (cpGraph planZA), case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 1
+      (gotZ, gotA) <- run planZA x w b
+      shouldMatchS 1e-5 gotZ refZ
+      shouldMatchS 1e-5 gotA refA
+
+      -- Multi-output runInto with pre-allocated MTensors + aliasing check between outputs
+      mZ <- newTensor :: IO (MMatrix 17 12 Float)
+      mA <- newTensor :: IO (MMatrix 17 12 Float)
+      runInto planZA x w b (mZ, mA)
+      freeze mZ >>= \z' -> shouldMatchS 1e-5 z' refZ
+      freeze mA >>= \a' -> shouldMatchS 1e-5 a' refA
+      runInto planZA x w b (mZ, mZ) `shouldThrow` anyErrorCall
+
+      -- Duplicate output (x, x) safely copies both outputs
+      planDup <- compile $ \(vE :: Vector E 4 Float) -> (vE, vE)
+      (d1, d2) <- run planDup (fromList [1, 2, 3, 4])
+      VS.toList (toStorableVector d1) `shouldBe` [1, 2, 3, 4]
+      VS.toList (toStorableVector d2) `shouldBe` [1, 2, 3, 4]
+
+    it "computes exact Symbolic Reverse-Mode AD (diffExp, vjp, valAndGrad, 2nd-order grad, and fused whole-step MLP training) on CPU" $ do
+      -- 1. diffExp on sigmoid, tanh, relu, and polynomial
+      let xs :: Vector S 5 Double
+          xs = fromList [-1.5, -0.25, 0.0, 0.5, 2.0]
+      pDiffSig <- compile $ \(v :: Vector E 5 Double) -> mapTensor (diffExp sigmoid) v
+      gotDSig <- run pDiffSig xs
+      let refDSig :: Vector S 5 Double
+          refDSig = generate (\ix -> sigmoid' (xs ! ix))
+      shouldMatchS 1e-12 gotDSig refDSig
+
+      pDiffRelu <- compile $ \(v :: Vector E 5 Double) -> mapTensor (diffExp relu) v
+      gotDRelu <- run pDiffRelu xs
+      VS.toList (toStorableVector gotDRelu) `shouldBe` [0.0, 0.0, 0.0, 1.0, 1.0]
+
+      -- 2. Finite-difference gradient check helper for any Double tensor input
+      let eps = 1e-6 :: Double
+          checkGradFD ::
+            forall sh.
+            (Shape sh) =>
+            Double ->
+            (Tensor S sh Double -> IO Double) ->
+            Tensor S sh Double ->
+            Tensor S sh Double ->
+            Expectation
+          checkGradFD tol evalLoss x0 gotGrad = do
+            let n = size (Proxy @sh)
+                v0 = toStorableVector x0
+                vg = toStorableVector gotGrad
+            forM_ [0 .. n - 1] $ \idx -> do
+              let vPlus = fromStorableVector @sh (v0 VS.// [(idx, (v0 VS.! idx) + eps)])
+                  vMinus = fromStorableVector @sh (v0 VS.// [(idx, (v0 VS.! idx) - eps)])
+              lPlus <- evalLoss vPlus
+              lMinus <- evalLoss vMinus
+              let fd = (lPlus - lMinus) / (2 * eps)
+                  g = vg VS.! idx
+              abs (g - fd) `shouldSatisfy` (<= tol)
+
+      -- 3. Comprehensive AD over MatMul, transpose, broadcastRow, expandAxis, sumAxis, maxAxis, permute, tanh, sigmoid, letTensor
+      let xIn :: Matrix S 5 4 Double
+          xIn = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 4 + j + 1)) * 0.4)
+          wIn :: Matrix S 3 4 Double
+          wIn = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 3 + j + 2)) * 0.35)
+          bIn :: Vector S 3 Double
+          bIn = generate (\(i :. Z) -> fromIntegral i * 0.1 - 0.15)
+          yIn :: Matrix S 5 3 Double
+          yIn = generate (\(i :. j :. Z) -> fromIntegral ((i + j) `mod` 3) * 0.25)
+          lossExpr ::
+            Matrix E 5 4 Double ->
+            Matrix E 3 4 Double ->
+            Vector E 3 Double ->
+            Matrix E 5 3 Double ->
+            Scalar E Double
+          lossExpr xE wE bE yE =
+            letTensor ((xE |*| transpose wE) |+| broadcastRow bE) $ \z ->
+              let p = mapTensor sigmoid z |+| mapTensor tanh (0.5 .*| z)
+                  diff = p |-| yE
+                  mse = 0.5 .*| sumAll (diff |⊙| diff)
+                  reg = 0.1 .*| sumAll (sumAxis @0 (wE |⊙| wE))
+                  mx = 0.05 .*| sumAll (maxAxis @1 p)
+               in mse |+| reg |+| mx
+
+      pLoss <- compile lossExpr
+      pVG3 <- compile $ \xE wE bE yE ->
+        valAndGrad3 (\x' w' b' -> lossExpr x' w' b' yE) xE wE bE
+      (gotLoss, (gotDX, gotDW, gotDB)) <- run pVG3 xIn wIn bIn yIn
+      refLoss <- run pLoss xIn wIn bIn yIn
+      abs ((gotLoss ! Z) - (refLoss ! Z)) `shouldSatisfy` (<= 1e-12)
+      checkGradFD 1e-6 (\x' -> (! Z) <$> run pLoss x' wIn bIn yIn) xIn gotDX
+      checkGradFD 1e-6 (\w' -> (! Z) <$> run pLoss xIn w' bIn yIn) wIn gotDW
+      checkGradFD 1e-6 (\b' -> (! Z) <$> run pLoss xIn wIn b' yIn) bIn gotDB
+
+      -- Verify (A*B)^T = B^T*A^T pushdown eliminates transpose kernel in backward dw = (x^T * e)^T -> e^T * x!
+      pSimpleGrad <- compile $ \(xE :: Matrix E 8 6 Double) (wE :: Matrix E 4 6 Double) (yE :: Matrix E 8 4 Double) ->
+        let (l, (dw, _)) = valAndGrad2 (\w' x' -> 0.5 .*| sumAll ((x' |*| transpose w' |-| yE) |⊙| (x' |*| transpose w' |-| yE))) wE xE
+         in (l, wE |-| (0.1 .*| dw))
+      any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes (cpGraph pSimpleGrad)) `shouldBe` False
+
+      -- 4. VJP + Batched MatMul (bmm) + permute + expandAxis AD
+      let ba :: BatchedMatrix S 4 3 2 Double
+          ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 2 + b * 5 + 1)) * 0.5)
+          bb :: BatchedMatrix S 5 3 2 Double
+          bb = generate (\(i :. j :. b :. Z) -> cos (fromIntegral (i * 3 + j + b * 4 + 2)) * 0.4)
+          cot :: BatchedMatrix S 4 5 2 Double
+          cot = generate (\(i :. j :. b :. Z) -> fromIntegral (i - j + b + 1) * 0.1)
+          bmmFn :: BatchedMatrix E 4 3 2 Double -> BatchedMatrix E 5 3 2 Double -> BatchedMatrix E 4 5 2 Double
+          bmmFn aE bE = bmm aE (permute @'[1, 0, 2] bE)
+      pVjp <- compile $ \aE bE dE -> vjp (\a' -> bmmFn a' bE) aE dE
+      pBmmScalar <- compile $ \aE bE dE -> sumAll (bmmFn aE bE |⊙| dE)
+      (bmmOut, bmmDA) <- run pVjp ba bb cot
+      bmmOutRef <- compute (bmmFn (constTensor ba) (constTensor bb))
+      shouldMatchS 1e-12 bmmOut bmmOutRef
+      checkGradFD 1e-6 (\a' -> (! Z) <$> run pBmmScalar a' bb cot) ba bmmDA
+
+      -- 5. Higher-order AD: 2nd derivative of f(x) = sum(x^3 + sin(x)) -> f''(x) = 6*x - sin(x)
+      let vHO :: Vector S 6 Double
+          vHO = fromList [-1.2, -0.5, 0.1, 0.7, 1.3, 2.0]
+          fHO :: Vector E 6 Double -> Scalar E Double
+          fHO u = sumAll (mapTensor (\t -> (t ** 3) + sin t) u)
+          -- d/dx (sum(grad fHO x)) == f''(x) since f is separable!
+      pSecondDeriv <- compile $ \(u :: Vector E 6 Double) -> grad (\u' -> sumAll (grad fHO u')) u
+      gotD2 <- run pSecondDeriv vHO
+      let refD2 :: Vector S 6 Double
+          refD2 = generate (\ix -> let t = vHO ! ix in 6 * t - sin t)
+      shouldMatchS 1e-11 gotD2 refD2
+
+      -- 6. End-to-end single-Plan 2-layer MLP training step via valAndGrad4 (Forward + Loss + Backward + SGD Update!)
+      let mlpX :: Matrix S 8 2 Double
+          mlpX = fromLists [[0, 0], [0, 1], [1, 0], [1, 1], [0.1, 0.2], [0.1, 0.9], [0.9, 0.1], [0.9, 0.8]]
+          mlpY :: Matrix S 8 1 Double
+          mlpY = fromLists [[0], [1], [1], [0], [0], [1], [1], [0]]
+          w1Init :: Matrix S 6 2 Double
+          w1Init = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.6)
+          b1Init :: Vector S 6 Double
+          b1Init = repeatTensor 0.0
+          w2Init :: Matrix S 1 6 Double
+          w2Init = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 2 + 1)) * 0.6)
+          b2Init :: Vector S 1 Double
+          b2Init = repeatTensor 0.0
+          mlpStepPlanExpr xE yE w1E b1E w2E b2E =
+            let lr = 1.0 :: Double
+                mlpLoss w1' b1' w2' b2' =
+                  let h = mapTensor sigmoid ((xE |*| transpose w1') |+| broadcastRow b1')
+                      out = mapTensor sigmoid ((h |*| transpose w2') |+| broadcastRow b2')
+                      diff = out |-| yE
+                   in 0.5 .*| sumAll (diff |⊙| diff)
+                (lVal, (dw1, db1, dw2, db2)) = valAndGrad4 mlpLoss w1E b1E w2E b2E
+             in ( lVal,
+                  w1E |-| (lr .*| dw1),
+                  b1E |-| (lr .*| db1),
+                  w2E |-| (lr .*| dw2),
+                  b2E |-| (lr .*| db2)
+                )
+      stepPlan <- compile mlpStepPlanExpr
+      (l0, w1a, b1a, w2a, b2a) <- run stepPlan mlpX mlpY w1Init b1Init w2Init b2Init
+      let loopStep 0 (!lCur, !w1, !b1, !w2, !b2) = return (lCur, w1, b1, w2, b2)
+          loopStep k (_, !w1, !b1, !w2, !b2) = do
+            st' <- run stepPlan mlpX mlpY w1 b1 w2 b2
+            loopStep (k - 1) st'
+      (lEnd, _, _, _, _) <- loopStep (1500 :: Int) (l0, w1a, b1a, w2a, b2a)
+      (lEnd ! Z) `shouldSatisfy` (< 0.05)
+
+    it "matches oracle on E-Graph reassociated matrix chains, factored GEMMs, and scale-hoisted contractions (CPU)" $ do
+      let a :: Matrix S 24 24 Double
+          a = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.25)
+          b :: Matrix S 24 24 Double
+          b = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 5 + 2)) * 0.2)
+          c :: Matrix S 24 4 Double
+          c = generate (\(i :. j :. Z) -> fromIntegral (i - j * 2 + 1) * 0.05)
+          refChain = refMatMul (refMatMul a b) c
+      pChain <- compile $ \(x :: Matrix E 24 24 Double) (y :: Matrix E 24 24 Double) (z :: Matrix E 24 4 Double) ->
+        (x |*| y) |*| z
+      run pChain a b c >>= \g -> shouldMatchS 1e-10 g refChain
+
+      let cSq :: Matrix S 24 24 Double
+          cSq = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 2 - j + 3)) * 0.15)
+          refDist =
+            let ab = refMatMul a b
+                ac = refMatMul a cSq
+             in generate (\ix -> (ab ! ix) + (ac ! ix))
+      pDist <- compile $ \(x :: Matrix E 24 24 Double) (y :: Matrix E 24 24 Double) (z :: Matrix E 24 24 Double) ->
+        (x |*| y) |+| (x |*| z)
+      run pDist a b cSq >>= \g -> shouldMatchS 1e-10 g refDist
+
+      let refAttn =
+            let abT = refMatMul a (refTranspose b)
+             in generate (\ix -> 0.125 * (abT ! ix))
+      pAttn <- compile $ \(q :: Matrix E 24 24 Double) (k :: Matrix E 24 24 Double) ->
+        (0.125 .*| q) |*| transpose k
+      run pAttn a b >>= \g -> shouldMatchS 1e-10 g refAttn
+
     it "is thread-safe across concurrent threads and supports clonePlan" $ do
       plan <- compile $ \(a :: Matrix E 16 16 Float) (b :: Matrix E 16 16 Float) ->
         mapTensor sigmoid ((a |*| transpose b) |+| oneTensor)
@@ -1201,3 +1663,196 @@ testCompiler = do
         let (a0, b0) = head inputs
         rClone <- run plan2 a0 b0
         shouldMatchS 1e-5 rClone (head expected)
+
+    it "matches oracle on unified Layout views, Map-View-Reduce, axis reductions, epilogue GEMM, slice2D GEMM, and bmm on CUDA" $
+      requireCUDA $ do
+        -- Zero-copy slice2D directly into cuBLAS GEMM
+        let bigA :: Matrix S 28 24 Double
+            bigA = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 5 + j + 1)) * 0.4)
+            bigB :: Matrix S 26 22 Double
+            bigB = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 3 + 2)) * 0.3)
+            subA :: Matrix S 18 16 Double
+            subA = generate (\(i :. j :. Z) -> bigA ! ((i + 3) :. (j + 2) :. Z))
+            subB :: Matrix S 16 14 Double
+            subB = generate (\(i :. j :. Z) -> bigB ! ((i + 4) :. (j + 5) :. Z))
+            refSubGemm = refMatMul subA subB
+        planSubGemm <- compileOn @CUDA $ \(x :: Matrix E 28 24 Double) (y :: Matrix E 26 22 Double) ->
+          slice2D @3 @18 @2 @16 x |*| slice2D @4 @16 @5 @14 y
+        run planSubGemm bigA bigB >>= \g -> shouldMatchS 1e-10 g refSubGemm
+
+        -- Fused trace, normSq, dot, sumAxis (small & large block-reduce), maxAxis, minAxis
+        let mBig :: Matrix S 64 40 Float
+            mBig = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 7 + j + 1)) * 0.5)
+            refSum0 :: Vector S 40 Float
+            refSum0 = generate (\(j :. Z) -> sum [mBig ! (i :. j :. Z) | i <- [0 .. 63]])
+            refMax1 :: Vector S 64 Float
+            refMax1 = generate (\(i :. Z) -> maximum [mBig ! (i :. j :. Z) | j <- [0 .. 39]])
+            refMin0 :: Vector S 40 Float
+            refMin0 = generate (\(j :. Z) -> minimum [mBig ! (i :. j :. Z) | i <- [0 .. 63]])
+        computeOn @CUDA (sumAxis @0 (constTensor mBig)) >>= \g -> shouldMatchS 1e-4 g refSum0
+        computeOn @CUDA (maxAxis @1 (constTensor mBig)) >>= \g -> shouldMatchS 1e-5 g refMax1
+        computeOn @CUDA (minAxis @0 (constTensor mBig)) >>= \g -> shouldMatchS 1e-5 g refMin0
+
+        let v64 :: Vector S 64 Double
+            v64 = generate (\(i :. Z) -> fromIntegral i * 0.1 - 3.0)
+            refNs = sum [(v64 ! (i :. Z)) ** 2 | i <- [0 .. 63]]
+        gotNs <- computeOn @CUDA (normSq (constTensor v64))
+        abs (gotNs ! Z - refNs) `shouldSatisfy` (<= 1e-10)
+
+        -- Contract epilogue (w - rate * (e^T * a)) and in-place (A*B + C*D) on CUDA
+        let w0 :: Matrix S 18 16 Double
+            w0 = generate (\(i :. j :. Z) -> fromIntegral (i - j) * 0.1)
+            e0 :: Matrix S 20 18 Double
+            e0 = generate (\(i :. j :. Z) -> sin (fromIntegral (i + j)) * 0.2)
+            a0 :: Matrix S 20 16 Double
+            a0 = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 2 + j)) * 0.3)
+            eTa = refMatMul (refTranspose e0) a0
+            refUpdW :: Matrix S 18 16 Double
+            refUpdW = generate (\ix -> (w0 ! ix) - 0.15 * (eTa ! ix))
+        planUpdW <- compileOn @CUDA $ \(wE :: Matrix E 18 16 Double) (eE :: Matrix E 20 18 Double) (aE :: Matrix E 20 16 Double) ->
+          wE |-| (0.15 .*| (transpose eE |*| aE))
+        run planUpdW w0 e0 a0 >>= \g -> shouldMatchS 1e-10 g refUpdW
+
+        let refSumGemm :: Matrix S 18 14 Double
+            refSumGemm =
+              let m1 = refMatMul subA subB
+               in generate (\ix -> 2 * (m1 ! ix))
+        planSumGemm <- compileOn @CUDA $ \(x1 :: Matrix E 18 16 Double) (y1 :: Matrix E 16 14 Double) (x2 :: Matrix E 18 16 Double) (y2 :: Matrix E 16 14 Double) ->
+          (x1 |*| y1) |+| (x2 |*| y2)
+        run planSumGemm subA subB subA subB >>= \g -> shouldMatchS 1e-10 g refSumGemm
+
+        -- Strided-batched cuBLAS bmm (Double & Int64) with per-batch transpose via permute @[1, 0, 2]
+        let ba :: BatchedMatrix S 16 12 4 Double
+            ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 3 + b * 7)) * 0.4)
+            bbT :: BatchedMatrix S 14 12 4 Double
+            bbT = generate (\(i :. j :. b :. Z) -> cos (fromIntegral (i * 2 + j + b * 5)) * 0.3)
+            refBmm :: BatchedMatrix S 16 14 4 Double
+            refBmm =
+              generate $ \(i :. j :. b :. Z) ->
+                sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
+        planBmm <- compileOn @CUDA $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
+          bmm x (permute @'[1, 0, 2] y)
+        run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
+
+        let baI :: BatchedMatrix S 12 10 3 Int
+            baI = generate (\(i :. j :. b :. Z) -> i * 3 - j * 2 + b * 5)
+            bbI :: BatchedMatrix S 10 8 3 Int
+            bbI = generate (\(i :. j :. b :. Z) -> i + j * 4 - b * 3)
+            refBmmI :: BatchedMatrix S 12 8 3 Int
+            refBmmI =
+              generate $ \(i :. j :. b :. Z) ->
+                sum [(baI ! (i :. k :. b :. Z)) * (bbI ! (k :. j :. b :. Z)) | k <- [0 .. 9]]
+        planBmmI <- compileOn @CUDA $ \(x :: BatchedMatrix E 12 10 3 Int) (y :: BatchedMatrix E 10 8 3 Int) ->
+          bmm x y
+        run planBmmI baI bbI >>= \g -> shouldMatchS 0 g refBmmI
+
+    it "supports multi-output Plans (host & GPU-resident Tensor D) and fused whole-step Symbolic AD on CUDA" $
+      requireCUDA $ do
+        let x :: Matrix S 17 8 Float
+            x = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.4)
+            w :: Matrix S 12 8 Float
+            w = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 2 + 1)) * 0.3)
+            b :: Vector S 12 Float
+            b = generate (\(i :. Z) -> fromIntegral i * 0.05 - 0.2)
+            xw = refMatMul x (refTranspose w)
+            refZ :: Matrix S 17 12 Float
+            refZ = generate (\(i :. j :. Z) -> (xw ! (i :. j :. Z)) + (b ! (j :. Z)))
+            refA :: Matrix S 17 12 Float
+            refA = generate (\ix -> sigmoid (refZ ! ix))
+
+        gpuZA <- compileOn @CUDA $ \(xE :: Matrix E 17 8 Float) (wE :: Matrix E 12 8 Float) (bE :: Vector E 12 Float) ->
+          let z = (xE |*| transpose wE) |+| broadcastRow bE
+           in (z, mapTensor sigmoid z)
+        -- Host multi-output run
+        (gotZ, gotA) <- run gpuZA x w b
+        shouldMatchS 1e-4 gotZ refZ
+        shouldMatchS 1e-4 gotA refA
+
+        -- Zero-copy GPU-resident multi-output runDevice
+        dx <- toDevice x
+        dw <- toDevice w
+        db <- toDevice b
+        (dz, da) <- runDevice gpuZA dx dw db
+        fromDevice dz >>= \z' -> shouldMatchS 1e-4 z' refZ
+        fromDevice da >>= \a' -> shouldMatchS 1e-4 a' refA
+        freeDevice dx
+        freeDevice dw
+        freeDevice db
+        freeDevice dz
+        freeDevice da
+
+        -- Single-Plan Symbolic AD training step on CUDA matching CPU oracle bit-accurately
+        let mlpX :: Matrix S 8 2 Double
+            mlpX = fromLists [[0, 0], [0, 1], [1, 0], [1, 1], [0.1, 0.2], [0.1, 0.9], [0.9, 0.1], [0.9, 0.8]]
+            mlpY :: Matrix S 8 1 Double
+            mlpY = fromLists [[0], [1], [1], [0], [0], [1], [1], [0]]
+            w1Init :: Matrix S 6 2 Double
+            w1Init = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.6)
+            b1Init :: Vector S 6 Double
+            b1Init = repeatTensor 0.0
+            w2Init :: Matrix S 1 6 Double
+            w2Init = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 2 + 1)) * 0.6)
+            b2Init :: Vector S 1 Double
+            b2Init = repeatTensor 0.0
+            stepExpr xE yE w1E b1E w2E b2E =
+              let lr = 0.5 :: Double
+                  mlpLoss w1' b1' w2' b2' =
+                    let h = mapTensor sigmoid ((xE |*| transpose w1') |+| broadcastRow b1')
+                        out = mapTensor sigmoid ((h |*| transpose w2') |+| broadcastRow b2')
+                        diff = out |-| yE
+                     in 0.5 .*| sumAll (diff |⊙| diff)
+                  (lVal, (dw1, db1, dw2, db2)) = valAndGrad4 mlpLoss w1E b1E w2E b2E
+               in ( lVal,
+                    w1E |-| (lr .*| dw1),
+                    b1E |-| (lr .*| db1),
+                    w2E |-| (lr .*| dw2),
+                    b2E |-| (lr .*| db2)
+                  )
+        cpuStep <- compileOn @CPU stepExpr
+        gpuStep <- compileOn @CUDA stepExpr
+        (cl, cw1, cb1, cw2, cb2) <- run cpuStep mlpX mlpY w1Init b1Init w2Init b2Init
+        (gl, gw1, gb1, gw2, gb2) <- run gpuStep mlpX mlpY w1Init b1Init w2Init b2Init
+        shouldMatchS 1e-10 gl cl
+        shouldMatchS 1e-10 gw1 cw1
+        shouldMatchS 1e-10 gb1 cb1
+        shouldMatchS 1e-10 gw2 cw2
+        shouldMatchS 1e-10 gb2 cb2
+
+        -- E-Graph optimized chain, factored GEMM, scale-hoisted contraction, and CUDA CostModel Softmax
+        let egA :: Matrix S 24 24 Double
+            egA = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.25)
+            egB :: Matrix S 24 24 Double
+            egB = generate (\(i :. j :. Z) -> cos (fromIntegral (i + j * 5 + 2)) * 0.2)
+            egC :: Matrix S 24 4 Double
+            egC = generate (\(i :. j :. Z) -> fromIntegral (i - j * 2 + 1) * 0.05)
+            egCSq :: Matrix S 24 24 Double
+            egCSq = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 2 - j + 3)) * 0.15)
+            refChain = refMatMul (refMatMul egA egB) egC
+            refDist =
+              let ab = refMatMul egA egB
+                  ac = refMatMul egA egCSq
+               in generate (\ix -> (ab ! ix) + (ac ! ix))
+            refAttn =
+              let abT = refMatMul egA (refTranspose egB)
+               in generate (\ix -> 0.125 * (abT ! ix))
+        gpChain <- compileOn @CUDA $ \(mA :: Matrix E 24 24 Double) (mB :: Matrix E 24 24 Double) (mC :: Matrix E 24 4 Double) ->
+          (mA |*| mB) |*| mC
+        gpDist <- compileOn @CUDA $ \(mA :: Matrix E 24 24 Double) (mB :: Matrix E 24 24 Double) (mC :: Matrix E 24 24 Double) ->
+          (mA |*| mB) |+| (mA |*| mC)
+        gpAttn <- compileOn @CUDA $ \(q :: Matrix E 24 24 Double) (k :: Matrix E 24 24 Double) ->
+          (0.125 .*| q) |*| transpose k
+        run gpChain egA egB egC >>= \g -> shouldMatchS 1e-10 g refChain
+        run gpDist egA egB egCSq >>= \g -> shouldMatchS 1e-10 g refDist
+        run gpAttn egA egB >>= \g -> shouldMatchS 1e-10 g refAttn
+
+        let smIn :: Vector S 64 Double
+            smIn = generate (\(i :. Z) -> fromIntegral i * 0.05 - 1.5)
+            smRef :: Vector S 64 Double
+            smRef =
+              let exps = [exp (smIn ! (i :. Z)) | i <- [0 .. 63]]
+                  s = sum exps
+               in fromList (map (/ s) exps)
+        gpSm <- compileOn @CUDA $ \(v :: Vector E 64 Double) ->
+          letTensor (mapTensor exp v) $ \ex -> ex |/| broadcastScalar (sumAll ex)
+        maximum (0 : mpSlotSizes (planMemoryPlan gpSm)) `shouldBe` 1
+        run gpSm smIn >>= \g -> shouldMatchS 1e-12 g smRef

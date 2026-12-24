@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
@@ -19,6 +20,8 @@ module Data.Tensor.Symbolic
     lit,
     maxScalar,
     minScalar,
+    selectPos,
+    relu,
     input,
     input0,
     input1,
@@ -31,9 +34,13 @@ module Data.Tensor.Symbolic
     mapTensor,
     zipWithTensor,
     transpose,
+    permute,
+    sliceAxis,
+    slice2D,
     broadcastRow,
     broadcastCol,
     broadcastScalar,
+    expandAxis,
     scaleTensor,
     row,
     column,
@@ -41,6 +48,11 @@ module Data.Tensor.Symbolic
     columnAt,
     diagonal,
     sumAll,
+    maxAll,
+    minAll,
+    sumAxis,
+    maxAxis,
+    minAxis,
     (|+|),
     (|-|),
     (|⊙|),
@@ -56,6 +68,7 @@ module Data.Tensor.Symbolic
     hadamard,
     matdiv,
     matmul,
+    bmm,
     dot,
     trace,
     normSq,
@@ -70,7 +83,7 @@ import Data.Tensor.Source
 import Data.Tensor.Source.Storable (S)
 import Data.Tensor.Symbolic.Internal
 import Foreign.Storable (Storable)
-import GHC.TypeLits (CmpNat, KnownNat, natVal)
+import GHC.TypeLits (CmpNat, KnownNat, natVal, type (+), type (<=))
 
 {-# INLINE lit #-}
 lit :: e -> Exp e
@@ -83,6 +96,16 @@ maxScalar = EMax
 {-# INLINE minScalar #-}
 minScalar :: Exp e -> Exp e -> Exp e
 minScalar = EMin
+
+-- | Branchless positive selector: @selectPos c a b@ evaluates to @a@ when @c > 0@, else @b@.
+{-# INLINE selectPos #-}
+selectPos :: Exp e -> Exp e -> Exp e -> Exp e
+selectPos = ESelectPos
+
+-- | Rectified linear unit: @relu x = maxScalar x 0@.
+{-# INLINE relu #-}
+relu :: (Num e) => Exp e -> Exp e
+relu x = EMax x (ELit 0)
 
 {-# INLINE input #-}
 input :: (Shape sh) => Int -> Tensor E sh e
@@ -132,6 +155,53 @@ zipWithTensor = EZipWith
 transpose :: (KnownNat m, KnownNat n) => Matrix E m n e -> Matrix E n m e
 transpose = ETranspose
 
+-- | Zero-copy N-dimensional axis permutation checked at compile time via 'ValidPerm'.
+{-# INLINE permute #-}
+permute ::
+  forall perm sh e.
+  (Shape sh, Shape (PermuteShape perm sh), ValidPerm perm sh) =>
+  Tensor E sh e ->
+  Tensor E (PermuteShape perm sh) e
+permute = EPermute (natVals (Proxy @perm))
+
+-- | Zero-copy N-dimensional slice along axis @ax@ of @[start .. start + len - 1]@.
+{-# INLINE sliceAxis #-}
+sliceAxis ::
+  forall ax start len sh e.
+  ( Shape sh,
+    Shape (ReplaceAxis ax len sh),
+    KnownNat ax,
+    KnownNat start,
+    KnownNat len,
+    CmpNat ax (Rank sh) ~ 'LT,
+    (start + len) <= AxisDim ax sh
+  ) =>
+  Tensor E sh e ->
+  Tensor E (ReplaceAxis ax len sh) e
+sliceAxis =
+  ESliceAxis
+    (fromIntegral (natVal (Proxy @ax)))
+    (fromIntegral (natVal (Proxy @start)))
+    (fromIntegral (natVal (Proxy @len)))
+
+-- | Zero-copy 2D submatrix slice @[r0 .. r0 + rLen - 1, c0 .. c0 + cLen - 1]@.
+-- Composes directly into BLAS/cuBLAS @offset + lda@ with zero copy.
+{-# INLINE slice2D #-}
+slice2D ::
+  forall r0 rLen c0 cLen m n e.
+  ( KnownNat r0,
+    KnownNat rLen,
+    KnownNat c0,
+    KnownNat cLen,
+    KnownNat m,
+    KnownNat n,
+    (r0 + rLen) <= m,
+    (c0 + cLen) <= n
+  ) =>
+  Matrix E m n e ->
+  Matrix E rLen cLen e
+slice2D = sliceAxis @1 @c0 @cLen . sliceAxis @0 @r0 @rLen
+
 {-# INLINE broadcastRow #-}
 broadcastRow :: (KnownNat m, KnownNat n) => Vector E n e -> Matrix E m n e
 broadcastRow = EBroadcastRow
@@ -143,6 +213,24 @@ broadcastCol = EBroadcastCol
 {-# INLINE broadcastScalar #-}
 broadcastScalar :: (Shape sh) => Scalar E e -> Tensor E sh e
 broadcastScalar = EBroadcastScalar
+
+-- | Zero-copy N-dimensional broadcast inserting an axis of extent @newD@ at position @ax@
+-- (exact algebraic adjoint of 'sumAxis').
+{-# INLINE expandAxis #-}
+expandAxis ::
+  forall ax newD sh e.
+  ( Shape sh,
+    Shape (InsertAxis ax newD sh),
+    KnownNat ax,
+    KnownNat newD,
+    ax <= Rank sh
+  ) =>
+  Tensor E sh e ->
+  Tensor E (InsertAxis ax newD sh) e
+expandAxis =
+  EExpandAxis
+    (fromIntegral (natVal (Proxy @ax)))
+    (fromIntegral (natVal (Proxy @newD)))
 
 {-# INLINE scaleTensor #-}
 scaleTensor :: (Shape sh, Num e) => Scalar E e -> Tensor E sh e -> Tensor E sh e
@@ -179,6 +267,53 @@ diagonal = EDiag
 {-# INLINE sumAll #-}
 sumAll :: (Shape sh) => Tensor E sh e -> Scalar E e
 sumAll = ESumAll
+
+-- | Full maximum reduction (compile-time proof that tensor is non-empty).
+{-# INLINE maxAll #-}
+maxAll :: (Shape sh, CmpNat 0 (Size sh) ~ 'LT) => Tensor E sh e -> Scalar E e
+maxAll = EReduceAll SymMax
+
+-- | Full minimum reduction (compile-time proof that tensor is non-empty).
+{-# INLINE minAll #-}
+minAll :: (Shape sh, CmpNat 0 (Size sh) ~ 'LT) => Tensor E sh e -> Scalar E e
+minAll = EReduceAll SymMin
+
+-- | Sum reduction along compile-time verified axis @ax@.
+{-# INLINE sumAxis #-}
+sumAxis ::
+  forall ax sh e.
+  (Shape sh, Shape (RemoveAxis ax sh), KnownNat ax, CmpNat ax (Rank sh) ~ 'LT) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) e
+sumAxis = EReduceAxis SymSum (fromIntegral (natVal (Proxy @ax)))
+
+-- | Maximum reduction along compile-time verified non-empty axis @ax@.
+{-# INLINE maxAxis #-}
+maxAxis ::
+  forall ax sh e.
+  ( Shape sh,
+    Shape (RemoveAxis ax sh),
+    KnownNat ax,
+    CmpNat ax (Rank sh) ~ 'LT,
+    CmpNat 0 (AxisDim ax sh) ~ 'LT
+  ) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) e
+maxAxis = EReduceAxis SymMax (fromIntegral (natVal (Proxy @ax)))
+
+-- | Minimum reduction along compile-time verified non-empty axis @ax@.
+{-# INLINE minAxis #-}
+minAxis ::
+  forall ax sh e.
+  ( Shape sh,
+    Shape (RemoveAxis ax sh),
+    KnownNat ax,
+    CmpNat ax (Rank sh) ~ 'LT,
+    CmpNat 0 (AxisDim ax sh) ~ 'LT
+  ) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) e
+minAxis = EReduceAxis SymMin (fromIntegral (natVal (Proxy @ax)))
 
 infixl 6 |+|, |-|
 
@@ -240,13 +375,18 @@ mulScalar arr c = EMap (* ELit c) arr
 matmul :: (KnownNat m, KnownNat p, KnownNat n) => Matrix E m p e -> Matrix E p n e -> Matrix E m n e
 matmul = EMatMul
 
+-- | Column-major strided-batched matrix multiplication: @(m x p x b) * (p x n x b) -> (m x n x b)@.
+{-# INLINE bmm #-}
+bmm :: (KnownNat m, KnownNat p, KnownNat n, KnownNat b) => BatchedMatrix E m p b e -> BatchedMatrix E p n b e -> BatchedMatrix E m n b e
+bmm = EBatchedMatMul
+
 {-# INLINE (|⋅|) #-}
 (|⋅|) :: (KnownNat m, Num e) => RVector E m e -> CVector E m e -> Scalar E e
 (|⋅|) = dot
 
 {-# INLINE dot #-}
 dot :: (KnownNat m, Num e) => RVector E m e -> CVector E m e -> Scalar E e
-dot r c = unsafeReshape (r |*| c)
+dot r c = sumAll (rv2v r |⊙| cv2v c)
 
 {-# INLINE trace #-}
 trace :: (KnownNat n) => Matrix E n n e -> Scalar E e

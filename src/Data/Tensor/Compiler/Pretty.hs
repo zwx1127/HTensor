@@ -1,5 +1,7 @@
 module Data.Tensor.Compiler.Pretty
   ( prettyGraph,
+    prettyLayout,
+    prettyViewRef,
     prettyScalar,
     prettyScalarBlock,
     prettyMemoryPlan,
@@ -11,16 +13,20 @@ where
 import qualified Data.IntMap.Strict as IM
 import Data.List (intercalate)
 import Data.Tensor.Compiler.IR
+import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Shape (Shape)
 import Data.Tensor.Source (Tensor)
 import Data.Tensor.Symbolic (E)
 
+prettyScalarLit :: ScalarLit -> String
+prettyScalarLit (LitF32 x) = show x ++ "f"
+prettyScalarLit (LitF64 x) = show x
+prettyScalarLit (LitI64 n) = show n
+
 prettyScalar :: ScalarOp -> String
 prettyScalar s = case s of
-  SLit (LitF32 x) -> show x ++ "f"
-  SLit (LitF64 x) -> show x
-  SLit (LitI64 n) -> show n
+  SLit lit -> prettyScalarLit lit
   SArg i -> "a" ++ show i
   SLocal i -> "t" ++ show i
   SNeg a -> "(-" ++ prettyScalar a ++ ")"
@@ -39,6 +45,7 @@ prettyScalar s = case s of
   SPow a b -> "pow(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
   SMax a b -> "max(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
   SMin a b -> "min(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
+  SSelectPos c a b -> "(" ++ prettyScalar c ++ " > 0 ? " ++ prettyScalar a ++ " : " ++ prettyScalar b ++ ")"
 
 prettyScalarBlock :: ScalarBlock -> String
 prettyScalarBlock (ScalarBlock [] res) = prettyScalar res
@@ -48,61 +55,84 @@ prettyScalarBlock (ScalarBlock bs res) =
     ++ " in "
     ++ prettyScalar res
 
-prettyAccess :: (NodeId, AccessMode) -> String
-prettyAccess (nid, mode) = case mode of
-  AccessLinear -> "%" ++ show nid
-  AccessScalar -> "%" ++ show nid ++ "[0]"
-  AccessBroadcastRow m -> "%" ++ show nid ++ "[bcast_row/" ++ show m ++ "]"
-  AccessBroadcastCol m -> "%" ++ show nid ++ "[bcast_col%" ++ show m ++ "]"
+prettyLayout :: Layout -> String
+prettyLayout lay =
+  let Layout off ms = normalizeLayout lay
+      offStr = if off == 0 then "" else "+" ++ show off
+      modesStr = "(" ++ intercalate ", " [show d ++ ":" ++ show s | Mode d s <- ms] ++ ")"
+   in offStr ++ modesStr
+
+prettyViewRef :: ViewRef -> String
+prettyViewRef (ViewRef nid lay) =
+  let Layout off ms = normalizeLayout lay
+   in case (off, ms) of
+        (0, []) -> "%" ++ show nid
+        (0, [Mode _ 1]) -> "%" ++ show nid
+        _ -> "%" ++ show nid ++ "@" ++ prettyLayout lay
+
+prettyReduceOp :: ReduceOp -> String
+prettyReduceOp RedSum = "sum"
+prettyReduceOp RedMax = "max"
+prettyReduceOp RedMin = "min"
 
 prettyNodeOp :: NodeOp -> String
 prettyNodeOp op = case op of
   OpInput k -> "input[" ++ show k ++ "]"
   OpConst k -> "const[" ++ show k ++ "]"
-  OpElementwise xs blk ->
+  OpView vr -> "view(" ++ prettyViewRef vr ++ ")"
+  OpMapReduce xs blk Nothing ->
     "fused_ew(["
-      ++ intercalate ", " (map prettyAccess xs)
+      ++ intercalate ", " (map prettyViewRef xs)
       ++ "], "
       ++ prettyScalarBlock blk
       ++ ")"
-  OpTranspose x m n -> "transpose(%" ++ show x ++ ", " ++ show m ++ "x" ++ show n ++ ")"
-  OpBroadcastRow x m n -> "broadcast_row(%" ++ show x ++ " -> " ++ show m ++ "x" ++ show n ++ ")"
-  OpBroadcastCol x m n -> "broadcast_col(%" ++ show x ++ " -> " ++ show m ++ "x" ++ show n ++ ")"
-  OpBroadcastScalar x sz -> "broadcast_scalar(%" ++ show x ++ ", len=" ++ show sz ++ ")"
-  OpReshape x -> "reshape(%" ++ show x ++ ")"
-  OpMatMul a ta b tb m p n ->
-    "matmul(%"
-      ++ show a
-      ++ (if ta then "^T" else "")
-      ++ ", %"
-      ++ show b
-      ++ (if tb then "^T" else "")
-      ++ " ["
-      ++ show m
-      ++ "x"
-      ++ show p
-      ++ "x"
-      ++ show n
-      ++ "])"
-  OpRow x i m n -> "row(%" ++ show x ++ ", " ++ show i ++ " of " ++ show m ++ "x" ++ show n ++ ")"
-  OpCol x j m n -> "col(%" ++ show x ++ ", " ++ show j ++ " of " ++ show m ++ "x" ++ show n ++ ")"
-  OpDiag x n -> "diag(%" ++ show x ++ ", " ++ show n ++ ")"
-  OpSumAll x n -> "sum_all(%" ++ show x ++ ", len=" ++ show n ++ ")"
+  OpMapReduce xs blk (Just (ReduceSpec rop rlen)) ->
+    "reduce_"
+      ++ prettyReduceOp rop
+      ++ "(len="
+      ++ show rlen
+      ++ ", ["
+      ++ intercalate ", " (map prettyViewRef xs)
+      ++ "], "
+      ++ prettyScalarBlock blk
+      ++ ")"
+  OpContract cs ->
+    let batchPrefix = if ctBatch cs > 1 then show (ctBatch cs) ++ "x" else ""
+        dimsStr = "[" ++ batchPrefix ++ show (ctM cs) ++ "x" ++ show (ctK cs) ++ "x" ++ show (ctN cs) ++ "]"
+        alphaStr = if isOneLit (ctAlpha cs) then "" else prettyScalarLit (ctAlpha cs) ++ "*"
+        cStr = case ctC cs of
+          Nothing -> ""
+          Just cRef ->
+            " + "
+              ++ (if isOneLit (ctBeta cs) then "" else prettyScalarLit (ctBeta cs) ++ "*")
+              ++ prettyViewRef cRef
+     in "contract("
+          ++ alphaStr
+          ++ prettyViewRef (ctA cs)
+          ++ " * "
+          ++ prettyViewRef (ctB cs)
+          ++ cStr
+          ++ " "
+          ++ dimsStr
+          ++ ")"
 
 prettyGraph :: Graph -> String
 prettyGraph g =
-  unlines $
-    [ "Graph (dtype="
-        ++ show (gDType g)
-        ++ ", inputs="
-        ++ show (gNumInputs g)
-        ++ ", consts="
-        ++ show (length (gConsts g))
-        ++ ", output=%"
-        ++ show (gOutput g)
-        ++ "):"
-    ]
-      ++ map fmtNode (gNodes g)
+  let outStr = case gOutputs g of
+        [o] -> "output=%" ++ show o
+        os -> "outputs=[" ++ intercalate ", " (map (\o -> "%" ++ show o) os) ++ "]"
+   in unlines $
+        [ "Graph (dtype="
+            ++ show (gDType g)
+            ++ ", inputs="
+            ++ show (gNumInputs g)
+            ++ ", consts="
+            ++ show (length (gConsts g))
+            ++ ", "
+            ++ outStr
+            ++ "):"
+        ]
+          ++ map fmtNode (gNodes g)
   where
     fmtNode n =
       "  %"
@@ -140,6 +170,7 @@ prettyOptReportWith cfg arr =
           "=== Optimization Stats (" ++ mathFlagsLabel (mathFlags cfg) ++ ") ===",
           "  nodes: " ++ show (statsRawNodes stats) ++ " -> " ++ show (statsOptNodes stats),
           "  algebraic rewrites:     " ++ show (statsAlgebraicRewrites stats),
+          "  e-graph rewrites:       " ++ show (statsEGraphRewrites stats),
           "  transpose->GEMM fused:  " ++ show (statsTransposeGemmFusions stats),
           "  elementwise fusions:    " ++ show (statsElementwiseFusions stats),
           "  scratch buffer slots:   "

@@ -13,7 +13,6 @@ module Neural where
 
 import Data.Tensor.Linear
 import Data.Tensor.Shape
-import Data.Tensor.Source
 import Data.Tensor.Source.Storable
 import GHC.TypeLits (KnownNat)
 
@@ -78,7 +77,7 @@ compileLayer rate l@Layer {f = act, f' = act'} = do
   pUpdateW <- compile $ \wE e aIn ->
     wE |-| (rate .*| (transpose e |*| aIn))
   pUpdateB <- compile $ \bE e ->
-    bE |-| cv2v (rate .*| (transpose e |*| (oneTensor :: Matrix E p 1 a)))
+    bE |-| (rate .*| sumAxis @0 e)
   return
     CompiledLayer
       { clLayer = l,

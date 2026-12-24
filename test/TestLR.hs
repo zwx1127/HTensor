@@ -56,8 +56,8 @@ train ::
   IO (Vector S m e)
 train iters rate wb0 x' y = do
   gdPlan <- compile $ \wbE xE yE ->
-    let grad = cv2v $ transpose xE |*| (cv yE |-| mapTensor sigmoid (xE |*| cv wbE))
-     in wbE |+| (rate .*| grad)
+    let g = cv2v $ transpose xE |*| (cv yE |-| mapTensor sigmoid (xE |*| cv wbE))
+     in wbE |+| (rate .*| g)
   go iters wb0 gdPlan
   where
     go 0 !wb _ = return wb

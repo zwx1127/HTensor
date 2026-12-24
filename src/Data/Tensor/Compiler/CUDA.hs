@@ -41,6 +41,7 @@ module Data.Tensor.Compiler.CUDA
     freeMDevice,
 
     -- * Zero-Copy GPU-Resident Execution
+    DeviceOutputs (..),
     DeviceRunnable (..),
     DeviceRunFn,
     DeviceRunIntoFn,
@@ -50,6 +51,9 @@ module Data.Tensor.Compiler.CUDA
     runDeviceN,
     runDeviceNInto,
     runDeviceNIntoAsync,
+    runDeviceNMulti,
+    runDeviceNMultiInto,
+    runDeviceNMultiIntoAsync,
     syncPlan,
   )
 where
@@ -63,6 +67,7 @@ import Data.Tensor.Compiler.Backend
 import Data.Tensor.Compiler.CUDA.Codegen (emitCUDAGraphWith)
 import Data.Tensor.Compiler.CUDA.Runtime
 import Data.Tensor.Compiler.Common
+import Data.Tensor.Compiler.EGraph (cudaCostModel)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Shape
@@ -75,6 +80,7 @@ import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable, peek, sizeOf)
+import GHC.TypeLits (KnownNat)
 
 -- | Backend tag for CUDA JIT + cuBLAS execution (use with @compileOn \@CUDA@ / @computeOn \@CUDA@).
 data CUDA
@@ -223,11 +229,11 @@ data CUDAExecState = CUDAExecState
   { cesCtx :: !(ForeignPtr ()),
     cesInputBufs :: !(IM.IntMap DeviceBuf),
     cesScratchBufs :: ![DeviceBuf],
-    cesOutputBuf :: !DeviceBuf
+    cesOutputBufs :: ![DeviceBuf]
   }
 
-allocExecState :: CUDARuntime -> Graph -> MemoryPlan -> Int -> Int -> IO CUDAExecState
-allocExecState rt g mp outSz elemBytes = do
+allocExecState :: CUDARuntime -> Graph -> MemoryPlan -> [Int] -> Int -> IO CUDAExecState
+allocExecState rt g mp outSzs elemBytes = do
   ctxFp <- alloca $ \pCtx -> do
     rc <- rtCtxCreate rt pCtx
     checkCUDA rt "allocExecState.ctxCreate" rc
@@ -237,13 +243,13 @@ allocExecState rt g mp outSz elemBytes = do
     buf <- allocDeviceBuf rt (product dims) elemBytes
     return (slot, buf)
   scratches <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) (mpSlotSizes mp)
-  outBuf <- allocDeviceBuf rt outSz elemBytes
+  outBufs <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) outSzs
   return
     CUDAExecState
       { cesCtx = ctxFp,
         cesInputBufs = IM.fromList inPairs,
         cesScratchBufs = scratches,
-        cesOutputBuf = outBuf
+        cesOutputBufs = outBufs
       }
 
 uploadConstVec :: CUDARuntime -> ConstVec -> IO DeviceBuf
@@ -273,6 +279,8 @@ instance Backend CUDA where
       cbsElemBytes :: !Int
     }
 
+  backendCostModel _ = cudaCostModel
+
   backendEmitGraphWith _ = emitCUDAGraphWith
 
   backendResolveConfig _ = resolveCUDAConfig
@@ -284,16 +292,16 @@ instance Backend CUDA where
     CompileConfig ->
     Graph ->
     MemoryPlan ->
-    Int ->
+    [Int] ->
     IO (String, BackendState CUDA e)
-  backendBuildState _ compileCfg optG mp outSz = do
+  backendBuildState _ compileCfg optG mp outSzs = do
     jitCfg <- loadCUDAJitConfig compileCfg
     let srcCu = emitCUDAGraphWith compileCfg optG mp
         elemBytes = sizeOf (undefined :: e)
     rt <- loadCUDARuntime
     entryFn <- compileAndLoadCUDA jitCfg srcCu
     constBufs <- mapM (uploadConstVec rt) (gConsts optG)
-    execSt <- allocExecState rt optG mp outSz elemBytes
+    execSt <- allocExecState rt optG mp outSzs elemBytes
     stVar <- newMVar execSt
     return
       ( srcCu,
@@ -306,26 +314,44 @@ instance Backend CUDA where
           }
       )
 
-  backendCloneState _ g mp outSz st = do
-    execSt <- allocExecState (cbsRuntime st) g mp outSz (cbsElemBytes st)
+  backendCloneState _ g mp outSzs st = do
+    execSt <- allocExecState (cbsRuntime st) g mp outSzs (cbsElemBytes st)
     stVar <- newMVar execSt
     return st {cbsState = stVar}
 
-  backendRunNIntoPtr _ g outSz cbs inputs outPtr = do
+  backendRunNIntoPtrs _ g outSzs cbs inputs outPtrs = do
     let rt = cbsRuntime cbs
         elemBytes = cbsElemBytes cbs
-        outBytes = outSz * elemBytes
-        outRaw = castPtr outPtr
-    validateHostInputs "Data.Tensor.Compiler.CUDA.runNIntoPtr" g inputs
+        outBytesList = map (* elemBytes) outSzs
+        outRaws = map castPtr outPtrs
+    validateHostInputs "Data.Tensor.Compiler.CUDA.runNIntoPtrs" g inputs
+    unless (length outPtrs == length outSzs) $
+      error $
+        "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output pointer count mismatch (expected "
+          ++ show (length outSzs)
+          ++ ", got "
+          ++ show (length outPtrs)
+          ++ ")"
     withMVar (cbsState cbs) $ \execSt ->
       withInputPtrs inputs $ \hostInPtrs -> do
-        forM_ (zip [0 :: Int ..] (zip hostInPtrs inputs)) $ \(slot, (inPtr, inp)) ->
-          let inBytes = someTensorActualSize inp * elemBytes
-           in when (rangesOverlap outRaw outBytes inPtr inBytes) $
-                error $
-                  "Data.Tensor.Compiler.CUDA.runNIntoPtr: output buffer overlaps input slot "
-                    ++ show slot
-                    ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+        forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(outIdx, outRaw, outBytes) -> do
+          forM_ (zip [0 :: Int ..] (zip hostInPtrs inputs)) $ \(slot, (inPtr, inp)) ->
+            let inBytes = someTensorActualSize inp * elemBytes
+             in when (rangesOverlap outRaw outBytes inPtr inBytes) $
+                  error $
+                    "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output buffer "
+                      ++ show outIdx
+                      ++ " overlaps input slot "
+                      ++ show slot
+                      ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+          forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(otherIdx, otherRaw, otherBytes) ->
+            when (outIdx < otherIdx && rangesOverlap outRaw outBytes otherRaw otherBytes) $
+              error $
+                "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output buffer "
+                  ++ show outIdx
+                  ++ " overlaps output buffer "
+                  ++ show otherIdx
+                  ++ " (aliasing between distinct outputs is disallowed)"
         withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
           streamPtr <- rtCtxStream rt ctxPtr
           withSlotDevicePtrs "CUDAPlan.inputs" (gNumInputs g) (cesInputBufs execSt) $ \inDevPtrs -> do
@@ -333,14 +359,15 @@ instance Backend CUDA where
               let nBytes = product dims * elemBytes
               when (nBytes > 0) $ do
                 rc <- rtMemcpyH2DAsync rt (inDevPtrs !! slot) (hostInPtrs !! slot) (fromIntegral nBytes) streamPtr
-                checkCUDA rt "runNIntoPtr.H2D" rc
-            withDeviceBuf "CUDAPlan.output" (cesOutputBuf execSt) $ \outDevPtr -> do
-              launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr False
-              when (outBytes > 0) $ do
-                rcD2H <- rtMemcpyD2HAsync rt outRaw outDevPtr (fromIntegral outBytes) streamPtr
-                checkCUDA rt "runNIntoPtr.D2H" rcD2H
+                checkCUDA rt "runNIntoPtrs.H2D" rc
+            withDeviceBufList "CUDAPlan.outputs" (cesOutputBufs execSt) $ \outDevPtrs -> do
+              launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs False
+              forM_ (zip3 outRaws outDevPtrs outBytesList) $ \(outRaw, outDevPtr, outBytes) ->
+                when (outBytes > 0) $ do
+                  rcD2H <- rtMemcpyD2HAsync rt outRaw outDevPtr (fromIntegral outBytes) streamPtr
+                  checkCUDA rt "runNIntoPtrs.D2H" rcD2H
               rcSync <- rtCtxSync rt ctxPtr
-              checkCUDA rt "runNIntoPtr.sync" rcSync
+              checkCUDA rt "runNIntoPtrs.sync" rcSync
 
 -- ============================================================================
 -- Zero-Copy GPU-Resident Execution
@@ -391,10 +418,10 @@ launchWithDevicePtrs ::
   BackendState CUDA e ->
   CUDAExecState ->
   [Ptr ()] ->
-  Ptr () ->
+  [Ptr ()] ->
   Bool ->
   IO ()
-launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr doSync = do
+launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync = do
   let rt = cbsRuntime cbs
   withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
     handlePtr <- rtCtxHandle rt ctxPtr
@@ -404,49 +431,70 @@ launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr doSync = do
       withDeviceBufList "CUDAPlan.scratch" (cesScratchBufs execSt) $ \scratchPtrs ->
         withPtrArrayOrNull inDevPtrs $ \inArr ->
           withPtrArrayOrNull constPtrs $ \cArr ->
-            withPtrArrayOrNull scratchPtrs $ \sArr -> do
-              rc <- cbsEntry cbs handlePtr streamPtr inArr cArr sArr outDevPtr reduceWsPtr
-              checkCUDA rt "launch" rc
-              when doSync $ do
-                rcSync <- rtCtxSync rt ctxPtr
-                checkCUDA rt "streamSynchronize" rcSync
+            withPtrArrayOrNull scratchPtrs $ \sArr ->
+              withPtrArrayOrNull outDevPtrs $ \outArr -> do
+                rc <- cbsEntry cbs handlePtr streamPtr inArr cArr sArr outArr reduceWsPtr
+                checkCUDA rt "launch" rc
+                when doSync $ do
+                  rcSync <- rtCtxSync rt ctxPtr
+                  checkCUDA rt "streamSynchronize" rcSync
 
-runDeviceNIntoWithSync ::
+runDeviceNIntoBufsWithSync ::
   Bool ->
-  Plan CUDA ins sh e ->
+  Plan CUDA ins out e ->
   [SomeDeviceTensor e] ->
-  MDTensor sh e ->
+  [DeviceBuf] ->
   IO ()
-runDeviceNIntoWithSync doSync plan inputs (MDTensor _ outBuf) = do
+runDeviceNIntoBufsWithSync doSync plan inputs outBufs = do
   let g = planGraph plan
-      expected = planOutputSize plan
-      actual = dbElemCount outBuf
+      expectedSzs = planOutputSizes plan
       cbs = planBackendState plan
   validateDeviceInputs "Data.Tensor.Compiler.CUDA.runDeviceNInto" g inputs
-  unless (actual == expected) $
+  unless (length outBufs == length expectedSzs) $
     error $
-      "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor length mismatch (expected "
-        ++ show expected
+      "Data.Tensor.Compiler.CUDA.runDeviceNInto: output buffer count mismatch (expected "
+        ++ show (length expectedSzs)
         ++ ", got "
-        ++ show actual
+        ++ show (length outBufs)
         ++ ")"
+  forM_ (zip3 [0 :: Int ..] expectedSzs outBufs) $ \(outIdx, expected, outBuf) ->
+    unless (dbElemCount outBuf == expected) $
+      error $
+        "Data.Tensor.Compiler.CUDA.runDeviceNInto: output "
+          ++ show outIdx
+          ++ " MDTensor length mismatch (expected "
+          ++ show expected
+          ++ ", got "
+          ++ show (dbElemCount outBuf)
+          ++ ")"
   let inBufs = map someDeviceTensorBuf inputs
   withMVar (cbsState cbs) $ \execSt ->
     withDeviceBufList "Data.Tensor.Compiler.CUDA.runDeviceNInto.input" inBufs $ \inDevPtrs ->
-      withDeviceBuf "Data.Tensor.Compiler.CUDA.runDeviceNInto.output" outBuf $ \outDevPtr -> do
-        forM_ (zip [0 :: Int ..] (zip inDevPtrs inBufs)) $ \(slot, (inPtr, inBuf)) ->
-          when (rangesOverlap outDevPtr (dbBytes outBuf) inPtr (dbBytes inBuf)) $
-            error $
-              "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor aliases input slot "
-                ++ show slot
-                ++ " (in-place aliasing is disallowed; use a separate output MDTensor)"
-        launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr doSync
+      withDeviceBufList "Data.Tensor.Compiler.CUDA.runDeviceNInto.output" outBufs $ \outDevPtrs -> do
+        forM_ (zip3 [0 :: Int ..] outDevPtrs outBufs) $ \(outIdx, outDevPtr, outBuf) -> do
+          forM_ (zip [0 :: Int ..] (zip inDevPtrs inBufs)) $ \(slot, (inPtr, inBuf)) ->
+            when (rangesOverlap outDevPtr (dbBytes outBuf) inPtr (dbBytes inBuf)) $
+              error $
+                "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor "
+                  ++ show outIdx
+                  ++ " aliases input slot "
+                  ++ show slot
+                  ++ " (in-place aliasing is disallowed; use a separate output MDTensor)"
+          forM_ (zip3 [0 :: Int ..] outDevPtrs outBufs) $ \(otherIdx, otherPtr, otherBuf) ->
+            when (outIdx < otherIdx && rangesOverlap outDevPtr (dbBytes outBuf) otherPtr (dbBytes otherBuf)) $
+              error $
+                "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor "
+                  ++ show outIdx
+                  ++ " aliases output MDTensor "
+                  ++ show otherIdx
+                  ++ " (aliasing between distinct outputs is disallowed)"
+        launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
 
 runDeviceNInto :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
-runDeviceNInto = runDeviceNIntoWithSync True
+runDeviceNInto plan inputs (MDTensor _ outBuf) = runDeviceNIntoBufsWithSync True plan inputs [outBuf]
 
 runDeviceNIntoAsync :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
-runDeviceNIntoAsync = runDeviceNIntoWithSync False
+runDeviceNIntoAsync plan inputs (MDTensor _ outBuf) = runDeviceNIntoBufsWithSync False plan inputs [outBuf]
 
 runDeviceN ::
   forall ins sh e.
@@ -459,8 +507,128 @@ runDeviceN plan inputs = do
   runDeviceNInto plan inputs outMut
   unsafeFreezeDevice outMut
 
+-- | GPU-resident output tree marshalling for single shapes and nested tuples.
+class DeviceOutputs out where
+  type DeviceOut out e :: Type
+  type MDeviceOut out e :: Type
+  allocDeviceOutputs :: (TensorScalar e) => Proxy out -> Proxy e -> IO (MDeviceOut out e)
+  freezeDeviceOutputsUnsafe :: Proxy out -> Proxy e -> MDeviceOut out e -> IO (DeviceOut out e)
+  mDeviceOutputBufs :: Proxy out -> Proxy e -> MDeviceOut out e -> [DeviceBuf]
+
+instance DeviceOutputs Z where
+  type DeviceOut Z e = Tensor D Z e
+  type MDeviceOut Z e = MDTensor Z e
+  allocDeviceOutputs _ _ = newDeviceTensor @Z
+  freezeDeviceOutputsUnsafe _ _ = unsafeFreezeDevice
+  mDeviceOutputBufs _ _ (MDTensor _ buf) = [buf]
+
+instance (KnownNat d, Shape sh) => DeviceOutputs (d >< sh) where
+  type DeviceOut (d >< sh) e = Tensor D (d >< sh) e
+  type MDeviceOut (d >< sh) e = MDTensor (d >< sh) e
+  allocDeviceOutputs _ _ = newDeviceTensor @(d >< sh)
+  freezeDeviceOutputsUnsafe _ _ = unsafeFreezeDevice
+  mDeviceOutputBufs _ _ (MDTensor _ buf) = [buf]
+
+instance (DeviceOutputs a, DeviceOutputs b) => DeviceOutputs (a, b) where
+  type DeviceOut (a, b) e = (DeviceOut a e, DeviceOut b e)
+  type MDeviceOut (a, b) e = (MDeviceOut a e, MDeviceOut b e)
+  allocDeviceOutputs _ pe = (,) <$> allocDeviceOutputs (Proxy @a) pe <*> allocDeviceOutputs (Proxy @b) pe
+  freezeDeviceOutputsUnsafe _ pe (ma, mb) =
+    (,) <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
+  mDeviceOutputBufs _ pe (ma, mb) =
+    mDeviceOutputBufs (Proxy @a) pe ma ++ mDeviceOutputBufs (Proxy @b) pe mb
+
+instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c) => DeviceOutputs (a, b, c) where
+  type DeviceOut (a, b, c) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e)
+  type MDeviceOut (a, b, c) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e)
+  allocDeviceOutputs _ pe =
+    (,,) <$> allocDeviceOutputs (Proxy @a) pe <*> allocDeviceOutputs (Proxy @b) pe <*> allocDeviceOutputs (Proxy @c) pe
+  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc) =
+    (,,)
+      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
+      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
+      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
+  mDeviceOutputBufs _ pe (ma, mb, mc) =
+    mDeviceOutputBufs (Proxy @a) pe ma ++ mDeviceOutputBufs (Proxy @b) pe mb ++ mDeviceOutputBufs (Proxy @c) pe mc
+
+instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c, DeviceOutputs d) => DeviceOutputs (a, b, c, d) where
+  type DeviceOut (a, b, c, d) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e, DeviceOut d e)
+  type MDeviceOut (a, b, c, d) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e, MDeviceOut d e)
+  allocDeviceOutputs _ pe =
+    (,,,)
+      <$> allocDeviceOutputs (Proxy @a) pe
+      <*> allocDeviceOutputs (Proxy @b) pe
+      <*> allocDeviceOutputs (Proxy @c) pe
+      <*> allocDeviceOutputs (Proxy @d) pe
+  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc, md) =
+    (,,,)
+      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
+      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
+      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
+      <*> freezeDeviceOutputsUnsafe (Proxy @d) pe md
+  mDeviceOutputBufs _ pe (ma, mb, mc, md) =
+    mDeviceOutputBufs (Proxy @a) pe ma
+      ++ mDeviceOutputBufs (Proxy @b) pe mb
+      ++ mDeviceOutputBufs (Proxy @c) pe mc
+      ++ mDeviceOutputBufs (Proxy @d) pe md
+
+instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c, DeviceOutputs d, DeviceOutputs g) => DeviceOutputs (a, b, c, d, g) where
+  type DeviceOut (a, b, c, d, g) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e, DeviceOut d e, DeviceOut g e)
+  type MDeviceOut (a, b, c, d, g) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e, MDeviceOut d e, MDeviceOut g e)
+  allocDeviceOutputs _ pe =
+    (,,,,)
+      <$> allocDeviceOutputs (Proxy @a) pe
+      <*> allocDeviceOutputs (Proxy @b) pe
+      <*> allocDeviceOutputs (Proxy @c) pe
+      <*> allocDeviceOutputs (Proxy @d) pe
+      <*> allocDeviceOutputs (Proxy @g) pe
+  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc, md, mg) =
+    (,,,,)
+      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
+      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
+      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
+      <*> freezeDeviceOutputsUnsafe (Proxy @d) pe md
+      <*> freezeDeviceOutputsUnsafe (Proxy @g) pe mg
+  mDeviceOutputBufs _ pe (ma, mb, mc, md, mg) =
+    mDeviceOutputBufs (Proxy @a) pe ma
+      ++ mDeviceOutputBufs (Proxy @b) pe mb
+      ++ mDeviceOutputBufs (Proxy @c) pe mc
+      ++ mDeviceOutputBufs (Proxy @d) pe md
+      ++ mDeviceOutputBufs (Proxy @g) pe mg
+
+runDeviceNMulti ::
+  forall ins out e.
+  (DeviceOutputs out, TensorScalar e) =>
+  Plan CUDA ins out e ->
+  [SomeDeviceTensor e] ->
+  IO (DeviceOut out e)
+runDeviceNMulti plan inputs = do
+  outMut <- allocDeviceOutputs (Proxy @out) (Proxy @e)
+  runDeviceNIntoBufsWithSync True plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
+  freezeDeviceOutputsUnsafe (Proxy @out) (Proxy @e) outMut
+
+runDeviceNMultiInto ::
+  forall ins out e.
+  (DeviceOutputs out) =>
+  Plan CUDA ins out e ->
+  [SomeDeviceTensor e] ->
+  MDeviceOut out e ->
+  IO ()
+runDeviceNMultiInto plan inputs outMut =
+  runDeviceNIntoBufsWithSync True plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
+
+runDeviceNMultiIntoAsync ::
+  forall ins out e.
+  (DeviceOutputs out) =>
+  Plan CUDA ins out e ->
+  [SomeDeviceTensor e] ->
+  MDeviceOut out e ->
+  IO ()
+runDeviceNMultiIntoAsync plan inputs outMut =
+  runDeviceNIntoBufsWithSync False plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
+
 -- | Synchronize the CUDA stream owned by this 'Plan CUDA' (used after 'runDeviceIntoAsync').
-syncPlan :: Plan CUDA ins sh e -> IO ()
+syncPlan :: Plan CUDA ins out e -> IO ()
 syncPlan plan = do
   let cbs = planBackendState plan
   withMVar (cbsState cbs) $ \execSt ->
@@ -468,31 +636,32 @@ syncPlan plan = do
       rc <- rtCtxSync (cbsRuntime cbs) ctxPtr
       checkCUDA (cbsRuntime cbs) "syncPlan" rc
 
-type family DeviceRunFn (ins :: [Type]) sh e :: Type where
-  DeviceRunFn '[] sh e = IO (Tensor D sh e)
-  DeviceRunFn (s ': ss) sh e = Tensor D s e -> DeviceRunFn ss sh e
+type family DeviceRunFn (ins :: [Type]) out e :: Type where
+  DeviceRunFn '[] out e = IO (DeviceOut out e)
+  DeviceRunFn (s ': ss) out e = Tensor D s e -> DeviceRunFn ss out e
 
-type family DeviceRunIntoFn (ins :: [Type]) sh e :: Type where
-  DeviceRunIntoFn '[] sh e = MDTensor sh e -> IO ()
-  DeviceRunIntoFn (s ': ss) sh e = Tensor D s e -> DeviceRunIntoFn ss sh e
+type family DeviceRunIntoFn (ins :: [Type]) out e :: Type where
+  DeviceRunIntoFn '[] out e = MDeviceOut out e -> IO ()
+  DeviceRunIntoFn (s ': ss) out e = Tensor D s e -> DeviceRunIntoFn ss out e
 
 class DeviceRunnable (ins :: [Type]) where
-  runDeviceGo :: (Shape sh, TensorScalar e) => Proxy ins -> Plan CUDA anyIns sh e -> [SomeDeviceTensor e] -> DeviceRunFn ins sh e
-  runDeviceIntoGo :: Bool -> Proxy ins -> Plan CUDA anyIns sh e -> [SomeDeviceTensor e] -> DeviceRunIntoFn ins sh e
+  runDeviceGo :: (DeviceOutputs out, TensorScalar e) => Proxy ins -> Plan CUDA anyIns out e -> [SomeDeviceTensor e] -> DeviceRunFn ins out e
+  runDeviceIntoGo :: (DeviceOutputs out) => Bool -> Proxy ins -> Plan CUDA anyIns out e -> [SomeDeviceTensor e] -> DeviceRunIntoFn ins out e
 
 instance DeviceRunnable '[] where
-  runDeviceGo _ p acc = runDeviceN p (reverse acc)
-  runDeviceIntoGo doSync _ p acc = runDeviceNIntoWithSync doSync p (reverse acc)
+  runDeviceGo _ p acc = runDeviceNMulti p (reverse acc)
+  runDeviceIntoGo True _ p acc = runDeviceNMultiInto p (reverse acc)
+  runDeviceIntoGo False _ p acc = runDeviceNMultiIntoAsync p (reverse acc)
 
 instance (Shape s, DeviceRunnable ss) => DeviceRunnable (s ': ss) where
   runDeviceGo _ p acc x = runDeviceGo (Proxy @ss) p (SomeDeviceTensor x : acc)
   runDeviceIntoGo doSync _ p acc x = runDeviceIntoGo doSync (Proxy @ss) p (SomeDeviceTensor x : acc)
 
-runDevice :: forall ins sh e. (DeviceRunnable ins, Shape sh, TensorScalar e) => Plan CUDA ins sh e -> DeviceRunFn ins sh e
+runDevice :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out, TensorScalar e) => Plan CUDA ins out e -> DeviceRunFn ins out e
 runDevice p = runDeviceGo (Proxy @ins) p []
 
-runDeviceInto :: forall ins sh e. (DeviceRunnable ins) => Plan CUDA ins sh e -> DeviceRunIntoFn ins sh e
+runDeviceInto :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out) => Plan CUDA ins out e -> DeviceRunIntoFn ins out e
 runDeviceInto p = runDeviceIntoGo True (Proxy @ins) p []
 
-runDeviceIntoAsync :: forall ins sh e. (DeviceRunnable ins) => Plan CUDA ins sh e -> DeviceRunIntoFn ins sh e
+runDeviceIntoAsync :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out) => Plan CUDA ins out e -> DeviceRunIntoFn ins out e
 runDeviceIntoAsync p = runDeviceIntoGo False (Proxy @ins) p []

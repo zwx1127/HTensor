@@ -83,7 +83,7 @@ type RawCUDAEntryFn =
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
-  Ptr () ->
+  Ptr (Ptr ()) ->
   Ptr () ->
   IO CInt
 
