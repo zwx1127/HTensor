@@ -131,3 +131,77 @@ main = do
     printf "     run (fresh output)     : %8.4f ms/iter\n" (tAlloc * 1e3)
     printf "     runInto (MTensor)      : %8.4f ms/iter\n\n" (tReuse * 1e3)
     putStrLn (prettyOptReport expr)
+
+  hasCuda <- cudaAvailable
+  if not hasCuda
+    then putStrLn "CUDA GPU not detected; skipping CUDA benchmarks."
+    else do
+      putStrLn "======================================================================"
+      putStrLn "  HTensor Symbolic eDSL + CUDA (cuBLAS + Fused Kernels) Benchmark"
+      putStrLn "======================================================================"
+      putStrLn ""
+
+      do
+        let a :: Matrix S 512 512 Float
+            a = generate (\(i :. j :. Z) -> 0.01 * fromIntegral ((i + j) `mod` 17))
+            b :: Matrix S 512 512 Float
+            b = generate (\(i :. j :. Z) -> 0.02 * fromIntegral ((i + j) `mod` 13))
+        plan <- compileOn @CUDA (\x y -> x |*| transpose y)
+        out <- newTensor :: IO (MMatrix 512 512 Float)
+        da <- toDevice a
+        db <- toDevice b
+        dout <- newDeviceTensor :: IO (MDMatrix 512 512 Float)
+        tHost <- timeAction 100 (runInto plan a b out)
+        tDev <- timeAction 500 (runDeviceInto plan da db dout)
+        freeDevice da
+        freeDevice db
+        freeMDevice dout
+        let flops = 2.0 * 512 * 512 * 512
+        printf "[CUDA 1a] GEMM+Transpose 512x512 Float\n"
+        printf "     runInto (H2D+GPU+D2H)    : %8.4f ms/iter  (%6.1f GFLOPS)\n" (tHost * 1e3) (flops / (tHost * 1e9))
+        printf "     runDeviceInto (GPU)      : %8.4f ms/iter  (%6.1f GFLOPS)\n\n" (tDev * 1e3) (flops / (tDev * 1e9))
+
+      do
+        let a :: Matrix S 1024 1024 Float
+            a = generate (\(i :. j :. Z) -> 0.01 * fromIntegral ((i + j) `mod` 17))
+            b :: Matrix S 1024 1024 Float
+            b = generate (\(i :. j :. Z) -> 0.02 * fromIntegral ((i + j) `mod` 13))
+        plan <- compileOn @CUDA (\x y -> x |*| transpose y)
+        out <- newTensor :: IO (MMatrix 1024 1024 Float)
+        da <- toDevice a
+        db <- toDevice b
+        dout <- newDeviceTensor :: IO (MDMatrix 1024 1024 Float)
+        tHost <- timeAction 50 (runInto plan a b out)
+        tDev <- timeAction 200 (runDeviceInto plan da db dout)
+        freeDevice da
+        freeDevice db
+        freeMDevice dout
+        let flops = 2.0 * 1024 * 1024 * 1024
+        printf "[CUDA 1b] GEMM+Transpose 1024x1024 Float\n"
+        printf "     runInto (H2D+GPU+D2H)    : %8.4f ms/iter  (%6.1f GFLOPS)\n" (tHost * 1e3) (flops / (tHost * 1e9))
+        printf "     runDeviceInto (GPU)      : %8.4f ms/iter  (%6.1f GFLOPS)\n\n" (tDev * 1e3) (flops / (tDev * 1e9))
+
+      do
+        let a :: Matrix S 1024 1024 Double
+            a = generate (\(i :. j :. Z) -> fromIntegral ((i + j) `mod` 17) * 0.05)
+            b :: Matrix S 1024 1024 Double
+            b = generate (\(i :. j :. Z) -> fromIntegral ((i * 3 + j) `mod` 19) * 0.04)
+            c :: Matrix S 1024 1024 Double
+            c = generate (\(i :. j :. Z) -> fromIntegral ((i + j * 2) `mod` 13) * 0.03 + 0.1)
+        plan <- compileOn @CUDA $ \aE bE cE ->
+          mapTensor sigmoid (((aE |-| bE) |⊙| (2.5 .*| cE)) |+| oneTensor)
+        out <- newTensor :: IO (MMatrix 1024 1024 Double)
+        da <- toDevice a
+        db <- toDevice b
+        dc <- toDevice c
+        dout <- newDeviceTensor :: IO (MDMatrix 1024 1024 Double)
+        tHost <- timeAction 50 (runInto plan a b c out)
+        tDev <- timeAction 500 (runDeviceInto plan da db dc dout)
+        freeDevice da
+        freeDevice db
+        freeDevice dc
+        freeMDevice dout
+        let bytes = 4.0 * 1024 * 1024 * 8
+        printf "[CUDA 2] Fused 5-op Elementwise Chain 1024x1024 Double (32 MB working set)\n"
+        printf "     runInto (H2D+GPU+D2H)    : %8.4f ms/iter  (%5.1f GB/s)\n" (tHost * 1e3) (bytes / (tHost * 1e9))
+        printf "     runDeviceInto (GPU)      : %8.4f ms/iter  (%5.1f GB/s)\n\n" (tDev * 1e3) (bytes / (tDev * 1e9))

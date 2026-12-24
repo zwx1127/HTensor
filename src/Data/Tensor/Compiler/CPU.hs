@@ -13,7 +13,13 @@
 {-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.CPU
-  ( CompiledPlan (..),
+  ( CPU,
+    CompiledPlan,
+    cpGraph,
+    cpMemoryPlan,
+    cpOptStats,
+    cpSourceC,
+    cpOutputSize,
     SomeTensorS (..),
     Compilable (..),
     Runnable (..),
@@ -41,72 +47,62 @@ where
 
 import Control.Concurrent (myThreadId)
 import Control.Concurrent.MVar
-import Control.Exception (SomeException, catch, onException)
+import Control.Exception (onException)
 import Control.Monad (forM_, unless, when)
-import Data.Bits (shiftR, xor, (.&.))
-import Data.Char (isAlphaNum, ord, toLower)
 import qualified Data.IntMap.Strict as IM
-import Data.Kind (Type)
-import Data.List (foldl')
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
+import Data.Tensor.Compiler.Backend
+import Data.Tensor.Compiler.Common
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Shape
 import Data.Tensor.Source.Storable
 import Data.Tensor.Symbolic
-import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
-import Foreign.Marshal.Array (withArray)
-import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr, ptrToWordPtr)
+import Foreign.Ptr (FunPtr, Ptr, castPtr)
 import Foreign.Storable (Storable, sizeOf)
-import Numeric (showHex)
 import System.Directory
-  ( XdgDirectory (..),
-    createDirectoryIfMissing,
+  ( createDirectoryIfMissing,
     doesFileExist,
-    getXdgDirectory,
-    removeFile,
     renameFile,
   )
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.DynamicLinker (DL, RTLDFlags (..), dlopen, dlsym)
-import System.Posix.Process (getProcessID)
 import System.Process (readProcessWithExitCode)
+
+-- | Backend tag for CPU C99 + OpenMP/SIMD + OpenBLAS JIT execution.
+data CPU
+
+-- | Backwards-compatible alias for a CPU compiled execution plan.
+type CompiledPlan = Plan CPU
+
+cpGraph :: Plan b ins sh e -> Graph
+cpGraph = planGraph
+
+cpMemoryPlan :: Plan b ins sh e -> MemoryPlan
+cpMemoryPlan = planMemoryPlan
+
+cpOptStats :: Plan b ins sh e -> OptStats
+cpOptStats = planStats
+
+cpSourceC :: Plan b ins sh e -> String
+cpSourceC = planSource
+
+cpOutputSize :: Plan b ins sh e -> Int
+cpOutputSize = planOutputSize
 
 type RawKernelFn = Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr () -> IO ()
 
 foreign import ccall safe "dynamic"
   mkKernelFn :: FunPtr RawKernelFn -> RawKernelFn
 
-data SomeTensorS e where
-  SomeTensorS :: (Shape sh) => !(Tensor S sh e) -> SomeTensorS e
-
-someTensorDeclaredSize :: SomeTensorS e -> Int
-someTensorDeclaredSize (SomeTensorS (_ :: Tensor S sh e)) = size (Proxy @sh)
-
-someTensorActualSize :: (Storable e) => SomeTensorS e -> Int
-someTensorActualSize (SomeTensorS t) = VS.length (toStorableVector t)
-
-data CompiledPlan (ins :: [Type]) sh e = CompiledPlan
-  { cpGraph :: !Graph,
-    cpMemoryPlan :: !MemoryPlan,
-    cpOptStats :: !OptStats,
-    cpSourceC :: !String,
-    cpKernel :: !RawKernelFn,
-    cpScratch :: !(MVar [VSM.IOVector e]),
-    cpConsts :: ![ConstVec],
-    cpOutputSize :: !Int
-  }
-
 data CachedLib = CachedLib
-  { _clDL :: !DL,
+  { _clDL :: !DynLib,
     clFn :: !RawKernelFn
   }
 
@@ -127,15 +123,6 @@ jitCache = unsafePerformIO (newMVar Map.empty)
 archFingerprintCache :: MVar (Map (String, Bool) String)
 archFingerprintCache = unsafePerformIO (newMVar Map.empty)
 
-isFullFastMath :: MathFlags -> Bool
-isFullFastMath mf =
-  ignoreNaNs mf
-    && ignoreInfs mf
-    && ignoreSignedZeros mf
-    && allowReassoc mf
-    && allowFMA mf
-    && allowApproxMath mf
-
 mathFlagsToCFlags :: MathFlags -> [String]
 mathFlagsToCFlags mf
   | isFullFastMath mf = ["-ffast-math"]
@@ -155,33 +142,8 @@ defaultCFlags mf =
     ++ mathFlagsToCFlags mf
     ++ ["-fopenmp", "-shared", "-fPIC"]
 
-hasFastMathFlag :: [String] -> Bool
-hasFastMathFlag =
-  any (`elem` ["-ffast-math", "-Ofast", "-funsafe-math-optimizations", "-ffinite-math-only"])
-
 defaultLDFlags :: [String]
 defaultLDFlags = ["-lopenblas", "-lm"]
-
-isTruthy :: Maybe String -> Bool
-isTruthy (Just s) = map toLower s `elem` ["1", "true", "yes", "on"]
-isTruthy Nothing = False
-
--- | Resolve the default 'CompileConfig' from environment variables:
--- @HTENSOR_MATH_MODE@ (@strict@ | @balanced@ | @fast@), @HTENSOR_FAST_MATH@, and @HTENSOR_CFLAGS@.
-envConfig :: IO CompileConfig
-envConfig = do
-  mMathMode <- lookupEnv "HTENSOR_MATH_MODE"
-  mFastMath <- lookupEnv "HTENSOR_FAST_MATH"
-  mCFlags <- lookupEnv "HTENSOR_CFLAGS"
-  let mf = case fmap (map toLower) mMathMode of
-        Just "strict" -> strictMath
-        Just "balanced" -> balancedMath
-        Just "fast" -> fastMath
-        _
-          | isTruthy mFastMath -> fastMath
-          | Just s <- mCFlags, not (null s), hasFastMathFlag (words s) -> fastMath
-          | otherwise -> balancedMath
-  return defaultConfig {mathFlags = mf}
 
 getArchFingerprint :: String -> Bool -> IO String
 getArchFingerprint cc isNative =
@@ -189,38 +151,31 @@ getArchFingerprint cc isNative =
     case Map.lookup (cc, isNative) cache of
       Just fp -> return (cache, fp)
       Nothing -> do
-        ver <- probeCmd cc ["--version"]
-        tgt <- if isNative then probeCmd cc ["-march=native", "-Q", "--help=target"] else return ""
+        ver <- probeCommand cc ["--version"]
+        tgt <- if isNative then probeCommand cc ["-march=native", "-Q", "--help=target"] else return ""
         let fp = unlines [take 200 ver, tgt]
         return (Map.insert (cc, isNative) fp cache, fp)
-  where
-    probeCmd cmd args =
-      ( do
-          (ec, out, _) <- readProcessWithExitCode cmd args ""
-          return $ case ec of
-            ExitSuccess -> out
-            ExitFailure _ -> ""
-      )
-        `catch` (\(_ :: SomeException) -> return "")
 
-loadJitConfig :: Maybe CompileConfig -> IO JitConfig
-loadJitConfig mCfgOverride = do
+resolveCPUConfig :: Maybe CompileConfig -> IO CompileConfig
+resolveCPUConfig (Just cfg) = return cfg
+resolveCPUConfig Nothing = do
+  mCFlags <- lookupEnv "HTENSOR_CFLAGS"
+  envConfigWithExtraFlags (maybe [] words mCFlags)
+
+loadJitConfig :: CompileConfig -> IO JitConfig
+loadJitConfig compileCfg = do
   mHcc <- lookupEnv "HTENSOR_CC"
   mCc <- lookupEnv "CC"
-  let cc = fromMaybe "gcc" (nonEmpty mHcc `orElse` nonEmpty mCc)
-  compileCfg <- maybe envConfig return mCfgOverride
+  let cc = fromMaybe "gcc" (nonEmptyEnv mHcc `orElseMaybe` nonEmptyEnv mCc)
   mCFlags <- lookupEnv "HTENSOR_CFLAGS"
-  let cflags = case nonEmpty mCFlags of
+  let cflags = case nonEmptyEnv mCFlags of
         Just s -> words s
         Nothing -> defaultCFlags (mathFlags compileCfg)
   mLDFlags <- lookupEnv "HTENSOR_LDFLAGS"
-  let ldflags = case nonEmpty mLDFlags of
+  let ldflags = case nonEmptyEnv mLDFlags of
         Just s -> words s
         Nothing -> defaultLDFlags
-  mCacheDir <- lookupEnv "HTENSOR_CACHE_DIR"
-  cacheDir <- case nonEmpty mCacheDir of
-    Just d -> return d
-    Nothing -> getXdgDirectory XdgCache "htensor-jit"
+  cacheDir <- defaultCacheDir
   fp <- getArchFingerprint cc ("-march=native" `elem` cflags)
   return
     JitConfig
@@ -231,40 +186,6 @@ loadJitConfig mCfgOverride = do
         jcCacheDir = cacheDir,
         jcArchFingerprint = fp
       }
-  where
-    nonEmpty (Just s) | not (null s) = Just s
-    nonEmpty _ = Nothing
-    orElse (Just x) _ = Just x
-    orElse Nothing y = y
-
--- | 128-bit dual FNV-1a hash (byte-granularity, zero external dependencies).
-hash128 :: String -> (Word64, Word64)
-hash128 = foldl' stepChar (0xcbf29ce484222325, 0x84222325cbf29ce4)
-  where
-    stepChar (!h1, !h2) c =
-      let cp = fromIntegral (ord c) :: Word64
-          b0 = cp .&. 0xff
-          b1 = (cp `shiftR` 8) .&. 0xff
-          step1 (!a, !b) byte =
-            ( (a `xor` byte) * 0x100000001b3,
-              (b `xor` (byte `xor` 0x9e)) * 0x100000001f7
-            )
-       in if cp < 256
-            then step1 (h1, h2) b0
-            else step1 (step1 (h1, h2) b0) b1
-
-padHex16 :: Word64 -> String
-padHex16 w =
-  let s = showHex w ""
-   in replicate (16 - length s) '0' ++ s
-
-sanitizeTag :: String -> String
-sanitizeTag = filter isAlphaNum
-
-removeIfExists :: FilePath -> IO ()
-removeIfExists p = do
-  ex <- doesFileExist p
-  when ex (removeFile p)
 
 compileAndLoadC :: JitConfig -> String -> IO RawKernelFn
 compileAndLoadC cfg src = do
@@ -286,14 +207,14 @@ compileAndLoadC cfg src = do
       let cacheDir = jcCacheDir cfg
       createDirectoryIfMissing True cacheDir
       let tag = padHex16 h1 ++ padHex16 h2
-          soPath = cacheDir </> ("htensor_" ++ tag ++ ".so")
+          soPath = cacheDir </> ("htensor_" ++ tag ++ sharedLibExt)
       exists <- doesFileExist soPath
       unless exists $ do
-        pid <- getProcessID
+        pid <- currentProcessIdStr
         tid <- myThreadId
-        let uniq = show pid ++ "_" ++ sanitizeTag (show tid)
+        let uniq = pid ++ "_" ++ sanitizeTag (show tid)
             tmpC = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".c")
-            tmpSo = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ ".so.tmp")
+            tmpSo = cacheDir </> ("htensor_" ++ tag ++ "_" ++ uniq ++ sharedLibExt ++ ".tmp")
             args = jcCFlags cfg ++ [tmpC, "-o", tmpSo] ++ jcLDFlags cfg
         writeFile tmpC src
         let cleanup = removeIfExists tmpC >> removeIfExists tmpSo
@@ -317,8 +238,8 @@ compileAndLoadC cfg src = do
         case Map.lookup h cache of
           Just lib -> return (cache, clFn lib)
           Nothing -> do
-            dl <- dlopen soPath [RTLD_NOW, RTLD_LOCAL]
-            fp <- dlsym dl "htensor_kernel"
+            dl <- dynOpen soPath
+            fp <- dynSym dl "htensor_kernel"
             let fn = mkKernelFn fp
                 lib = CachedLib dl fn
             return (Map.insert h lib cache, fn)
@@ -436,17 +357,33 @@ emitCGraphWith cfg g mp =
         cMathHelpers "" mf dt (graphScalarFeatures g)
           ++ (if needsDetSum then detSumHelperC dt else [])
    in unlines $
-        [ "#include <cblas.h>",
+        [ "#if defined(__has_include)",
+          "#if __has_include(<cblas.h>)",
+          "#include <cblas.h>",
+          "#elif __has_include(<openblas/cblas.h>)",
+          "#include <openblas/cblas.h>",
+          "#else",
+          "#include <cblas.h>",
+          "#endif",
+          "#else",
+          "#include <cblas.h>",
+          "#endif",
           "#include <math.h>",
           "#include <stddef.h>",
           "#include <stdint.h>",
           "#include <stdlib.h>",
           "#include <string.h>",
           "#include <omp.h>",
+          "",
+          "#ifdef _WIN32",
+          "#define HTENSOR_CPU_EXPORT __declspec(dllexport)",
+          "#else",
+          "#define HTENSOR_CPU_EXPORT __attribute__((visibility(\"default\")))",
+          "#endif",
           ""
         ]
           ++ typeHelpers
-          ++ [ "void htensor_kernel(const void* const* raw_inputs,",
+          ++ [ "HTENSOR_CPU_EXPORT void htensor_kernel(const void* const* raw_inputs,",
                "                    const void* const* raw_consts,",
                "                    void* const* raw_scratch,",
                "                    void* raw_output) {",
@@ -794,230 +731,85 @@ emitNodeC mf dt ty nodePtr n =
                     "  }"
                   ]
 
--- Compilation API
+-- Backend CPU instance & CPU-defaulted convenience API
+withScratchPtrs :: (Storable e) => [VSM.IOVector e] -> ([Ptr ()] -> IO a) -> IO a
+withScratchPtrs [] cont = cont []
+withScratchPtrs (v : vs) cont =
+  VSM.unsafeWith v $ \p -> withScratchPtrs vs (\ps -> cont (castPtr p : ps))
+
+instance Backend CPU where
+  data BackendState CPU e = CPUBackendState
+    { cpuKernel :: !RawKernelFn,
+      cpuScratch :: !(MVar [VSM.IOVector e]),
+      cpuConsts :: ![ConstVec]
+    }
+
+  backendEmitGraphWith _ = emitCGraphWith
+
+  backendResolveConfig _ = resolveCPUConfig
+
+  backendBuildState _ compileCfg optG mp _outSz = do
+    jitCfg <- loadJitConfig compileCfg
+    let srcC = emitCGraphWith compileCfg optG mp
+    fn <- compileAndLoadC jitCfg srcC
+    scratches <- mapM VSM.new (mpSlotSizes mp)
+    scratchLock <- newMVar scratches
+    return
+      ( srcC,
+        CPUBackendState
+          { cpuKernel = fn,
+            cpuScratch = scratchLock,
+            cpuConsts = gConsts optG
+          }
+      )
+
+  backendCloneState _ _ mp _ st = do
+    scratches <- mapM VSM.new (mpSlotSizes mp)
+    scratchLock <- newMVar scratches
+    return st {cpuScratch = scratchLock}
+
+  backendRunNIntoPtr _ g outSz st inputs (outPtr :: Ptr e) = do
+    validateHostInputs "Data.Tensor.Compiler.CPU.runNIntoPtr" g inputs
+    let elemBytes = sizeOf (undefined :: e)
+        outBytes = outSz * elemBytes
+        outRaw = castPtr outPtr
+    withMVar (cpuScratch st) $ \scratches ->
+      withInputPtrs inputs $ \inPtrs -> do
+        forM_ (zip [0 :: Int ..] (zip inPtrs inputs)) $ \(slot, (inPtr, inp)) ->
+          let inBytes = someTensorActualSize inp * elemBytes
+           in when (rangesOverlap outRaw outBytes inPtr inBytes) $
+                error $
+                  "Data.Tensor.Compiler.CPU.runNIntoPtr: output buffer overlaps input slot "
+                    ++ show slot
+                    ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+        withConstPtrs (cpuConsts st) $ \cPtrs ->
+          withScratchPtrs scratches $ \sPtrs ->
+            withPtrArrayOrNull inPtrs $ \inArr ->
+              withPtrArrayOrNull cPtrs $ \cArr ->
+                withPtrArrayOrNull sPtrs $ \sArr ->
+                  cpuKernel st inArr cArr sArr outRaw
+
 compileRaw :: forall ins sh e. (TensorScalar e, Shape sh) => Tensor E sh e -> IO (CompiledPlan ins sh e)
-compileRaw arr = do
-  cfg <- loadJitConfig Nothing
-  compileRawWithConfig cfg arr
+compileRaw = compileRawOn @CPU
 
 compileRawWith :: forall ins sh e. (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (CompiledPlan ins sh e)
-compileRawWith compileCfg arr = do
-  cfg <- loadJitConfig (Just compileCfg)
-  compileRawWithConfig cfg arr
-
-compileRawWithConfig :: forall ins sh e. (TensorScalar e, Shape sh) => JitConfig -> Tensor E sh e -> IO (CompiledPlan ins sh e)
-compileRawWithConfig cfg arr = do
-  let rawG = lowerTensor arr
-      (optG, plan, stats) = optimizeGraphWith (jcCompile cfg) rawG
-      srcC = emitCGraphWith (jcCompile cfg) optG plan
-      outSz = nodeSize (findOutputNode optG)
-  fn <- compileAndLoadC cfg srcC
-  scratches <- mapM VSM.new (mpSlotSizes plan)
-  scratchLock <- newMVar scratches
-  return
-    CompiledPlan
-      { cpGraph = optG,
-        cpMemoryPlan = plan,
-        cpOptStats = stats,
-        cpSourceC = srcC,
-        cpKernel = fn,
-        cpScratch = scratchLock,
-        cpConsts = gConsts optG,
-        cpOutputSize = outSz
-      }
-
--- | Polymorphic HOAS compilation for 0..N symbolic tensor arguments.
-class Compilable f where
-  type CompiledInputs f :: [Type]
-  type CompiledShape f :: Type
-  type CompiledElem f :: Type
-  toSymbolic :: Int -> f -> Tensor E (CompiledShape f) (CompiledElem f)
-
-instance (TensorScalar e, Shape sh) => Compilable (Tensor E sh e) where
-  type CompiledInputs (Tensor E sh e) = '[]
-  type CompiledShape (Tensor E sh e) = sh
-  type CompiledElem (Tensor E sh e) = e
-  toSymbolic _ expr = expr
-
-instance
-  (Shape s, Compilable r, e ~ CompiledElem r) =>
-  Compilable (Tensor E s e -> r)
-  where
-  type CompiledInputs (Tensor E s e -> r) = s ': CompiledInputs r
-  type CompiledShape (Tensor E s e -> r) = CompiledShape r
-  type CompiledElem (Tensor E s e -> r) = CompiledElem r
-  toSymbolic k f = toSymbolic (k + 1) (f (input k))
+compileRawWith = compileRawOnWith @CPU
 
 compile ::
   (Compilable f, TensorScalar (CompiledElem f), Shape (CompiledShape f)) =>
   f ->
   IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
-compile f = compileRaw (toSymbolic 0 f)
+compile = compileOn @CPU
 
 compileWith ::
   (Compilable f, TensorScalar (CompiledElem f), Shape (CompiledShape f)) =>
   CompileConfig ->
   f ->
   IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
-compileWith cfg f = compileRawWith cfg (toSymbolic 0 f)
-
-clonePlan :: (Storable e) => CompiledPlan ins sh e -> IO (CompiledPlan ins sh e)
-clonePlan plan = do
-  scratches <- mapM VSM.new (mpSlotSizes (cpMemoryPlan plan))
-  scratchLock <- newMVar scratches
-  return plan {cpScratch = scratchLock}
-
--- Execution API
-withConstPtrs :: [ConstVec] -> ([Ptr ()] -> IO a) -> IO a
-withConstPtrs [] cont = cont []
-withConstPtrs (c : cs) cont = case c of
-  ConstF32 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
-  ConstF64 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
-  ConstI64 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
-
-withScratchPtrs :: (Storable e) => [VSM.IOVector e] -> ([Ptr ()] -> IO a) -> IO a
-withScratchPtrs [] cont = cont []
-withScratchPtrs (v : vs) cont =
-  VSM.unsafeWith v $ \p -> withScratchPtrs vs (\ps -> cont (castPtr p : ps))
-
-withInputPtrs :: (Storable e) => [SomeTensorS e] -> ([Ptr ()] -> IO a) -> IO a
-withInputPtrs [] cont = cont []
-withInputPtrs (SomeTensorS t : ts) cont =
-  unsafeWithTensor t $ \p -> withInputPtrs ts (\ps -> cont (castPtr p : ps))
-
-withPtrArrayOrNull :: [Ptr ()] -> (Ptr (Ptr ()) -> IO a) -> IO a
-withPtrArrayOrNull [] cont = cont nullPtr
-withPtrArrayOrNull ps cont = withArray ps cont
-
-rangesOverlap :: Ptr () -> Int -> Ptr () -> Int -> Bool
-rangesOverlap p1 len1 p2 len2
-  | len1 <= 0 || len2 <= 0 = False
-  | otherwise =
-      let a1 = ptrToWordPtr p1
-          b1 = a1 + fromIntegral len1
-          a2 = ptrToWordPtr p2
-          b2 = a2 + fromIntegral len2
-       in a1 < b2 && a2 < b1
-
-validateInputs :: (Storable e) => Graph -> [SomeTensorS e] -> IO ()
-validateInputs g inputs = do
-  let expected = gNumInputs g
-  unless (length inputs >= expected) $
-    error $
-      "Data.Tensor.Compiler.CPU.runNIntoPtr: expected at least "
-        ++ show expected
-        ++ " inputs, got "
-        ++ show (length inputs)
-  forM_ (IM.toList (gInputShapes g)) $ \(slot, reqDims) ->
-    let reqSz = product reqDims
-        inp = inputs !! slot
-        declaredSz = someTensorDeclaredSize inp
-        actualSz = someTensorActualSize inp
-     in unless (declaredSz == reqSz && actualSz == reqSz) $
-          error $
-            "Data.Tensor.Compiler.CPU.runNIntoPtr: input slot "
-              ++ show slot
-              ++ " size mismatch (expected "
-              ++ show reqSz
-              ++ " for shape "
-              ++ show reqDims
-              ++ ", got declared="
-              ++ show declaredSz
-              ++ ", actual="
-              ++ show actualSz
-              ++ ")"
-
-runNIntoPtr :: forall ins sh e. (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> Ptr e -> IO ()
-runNIntoPtr plan inputs outPtr = do
-  validateInputs (cpGraph plan) inputs
-  let elemBytes = sizeOf (undefined :: e)
-      outBytes = cpOutputSize plan * elemBytes
-      outRaw = castPtr outPtr
-  withMVar (cpScratch plan) $ \scratches ->
-    withInputPtrs inputs $ \inPtrs -> do
-      forM_ (zip [0 :: Int ..] (zip inPtrs inputs)) $ \(slot, (inPtr, inp)) ->
-        let inBytes = someTensorActualSize inp * elemBytes
-         in when (rangesOverlap outRaw outBytes inPtr inBytes) $
-              error $
-                "Data.Tensor.Compiler.CPU.runNIntoPtr: output buffer overlaps input slot "
-                  ++ show slot
-                  ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
-      withConstPtrs (cpConsts plan) $ \cPtrs ->
-        withScratchPtrs scratches $ \sPtrs ->
-          withPtrArrayOrNull inPtrs $ \inArr ->
-            withPtrArrayOrNull cPtrs $ \cArr ->
-              withPtrArrayOrNull sPtrs $ \sArr ->
-                cpKernel plan inArr cArr sArr outRaw
-
-runN :: forall ins sh e. (Shape sh, Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> IO (Tensor S sh e)
-runN plan inputs = do
-  let outLen = size (Proxy @sh)
-  outMVec <- VSM.new outLen
-  VSM.unsafeWith outMVec $ \outPtr ->
-    runNIntoPtr plan inputs outPtr
-  outVec <- VS.unsafeFreeze outMVec
-  return (TStorable @sh outVec)
-
-runNInto :: (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> MTensor sh e -> IO ()
-runNInto plan inputs (MTensor mv) = do
-  let expected = cpOutputSize plan
-      actual = VSM.length mv
-  unless (actual == expected) $
-    error $
-      "Data.Tensor.Compiler.CPU.runNInto: output MTensor length mismatch (expected "
-        ++ show expected
-        ++ ", got "
-        ++ show actual
-        ++ ")"
-  VSM.unsafeWith mv $ \outPtr ->
-    runNIntoPtr plan inputs outPtr
-
-type family RunFn (ins :: [Type]) sh e :: Type where
-  RunFn '[] sh e = IO (Tensor S sh e)
-  RunFn (s ': ss) sh e = Tensor S s e -> RunFn ss sh e
-
-type family RunIntoFn (ins :: [Type]) sh e :: Type where
-  RunIntoFn '[] sh e = MTensor sh e -> IO ()
-  RunIntoFn (s ': ss) sh e = Tensor S s e -> RunIntoFn ss sh e
-
-popInputPlan :: CompiledPlan (s ': ss) sh e -> CompiledPlan ss sh e
-popInputPlan p =
-  CompiledPlan
-    { cpGraph = cpGraph p,
-      cpMemoryPlan = cpMemoryPlan p,
-      cpOptStats = cpOptStats p,
-      cpSourceC = cpSourceC p,
-      cpKernel = cpKernel p,
-      cpScratch = cpScratch p,
-      cpConsts = cpConsts p,
-      cpOutputSize = cpOutputSize p
-    }
-
--- | Polymorphic type-safe plan execution for 0..N tensor inputs.
-class Runnable (ins :: [Type]) where
-  runGo :: (Shape sh, Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> RunFn ins sh e
-  runIntoGo :: (Storable e) => CompiledPlan ins sh e -> [SomeTensorS e] -> RunIntoFn ins sh e
-
-instance Runnable '[] where
-  runGo plan acc = runN plan (reverse acc)
-  runIntoGo plan acc = runNInto plan (reverse acc)
-
-instance (Shape s, Runnable ss) => Runnable (s ': ss) where
-  runGo plan acc x = runGo (popInputPlan plan) (SomeTensorS x : acc)
-  runIntoGo plan acc x = runIntoGo (popInputPlan plan) (SomeTensorS x : acc)
-
-run :: (Runnable ins, Shape sh, Storable e) => CompiledPlan ins sh e -> RunFn ins sh e
-run plan = runGo plan []
-
-runInto :: (Runnable ins, Storable e) => CompiledPlan ins sh e -> RunIntoFn ins sh e
-runInto plan = runIntoGo plan []
+compileWith = compileOnWith @CPU
 
 compute :: (TensorScalar e, Shape sh) => Tensor E sh e -> IO (Tensor S sh e)
-compute arr = do
-  plan <- compile arr
-  run plan
+compute = computeOn @CPU
 
 computeWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (Tensor S sh e)
-computeWith cfg arr = do
-  plan <- compileWith cfg arr
-  run plan
+computeWith = computeOnWith @CPU

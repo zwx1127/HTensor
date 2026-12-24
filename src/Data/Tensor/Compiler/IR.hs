@@ -55,6 +55,7 @@ module Data.Tensor.Compiler.IR
   )
 where
 
+import Control.Monad (foldM, when)
 import Control.Monad.State.Strict
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)

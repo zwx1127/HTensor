@@ -1,451 +1,498 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE InstanceSigs #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE PolyKinds #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+
 module Data.Tensor.Compiler.CUDA
-  ( emitCUDA,
+  ( -- * CUDA Backend Tag & Queries
+    CUDA,
+    cudaAvailable,
+    cudaDeviceCount,
+
+    -- * CUDA Code Generation
+    emitCUDA,
     emitCUDAWith,
     emitCUDAGraph,
     emitCUDAGraphWith,
+
+    -- * GPU-Resident Tensors (Symmetric with Tensor S / MTensor)
+    D,
+    Tensor (..),
+    MDTensor,
+    MDMatrix,
+    MDVector,
+    SomeDeviceTensor (..),
+    newDeviceTensor,
+    freezeDevice,
+    unsafeFreezeDevice,
+    toDevice,
+    fromDevice,
+    copyToDevice,
+    copyFromDevice,
+    freeDevice,
+    freeMDevice,
+
+    -- * Zero-Copy GPU-Resident Execution
+    DeviceRunnable (..),
+    DeviceRunFn,
+    DeviceRunIntoFn,
+    runDevice,
+    runDeviceInto,
+    runDeviceIntoAsync,
+    runDeviceN,
+    runDeviceNInto,
+    runDeviceNIntoAsync,
+    syncPlan,
   )
 where
 
+import Control.Concurrent.MVar
+import Control.Monad (forM, forM_, unless, when)
 import qualified Data.IntMap.Strict as IM
-import Data.List (intercalate)
+import Data.Kind (Type)
+import Data.Proxy (Proxy (..))
+import Data.Tensor.Compiler.Backend
+import Data.Tensor.Compiler.CUDA.Codegen (emitCUDAGraphWith)
+import Data.Tensor.Compiler.CUDA.Runtime
+import Data.Tensor.Compiler.Common
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Optimize
-import Data.Tensor.Shape (Shape)
-import Data.Tensor.Source (Tensor)
+import Data.Tensor.Shape
+import Data.Tensor.Source
+import Data.Tensor.Source.Storable
 import Data.Tensor.Symbolic (E)
+import qualified Data.Vector.Storable as VS
+import qualified Data.Vector.Storable.Mutable as VSM
+import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import Foreign.Storable (Storable, peek, sizeOf)
+
+-- | Backend tag for CUDA JIT + cuBLAS execution (use with @compileOn \@CUDA@ / @computeOn \@CUDA@).
+data CUDA
+
+-- ============================================================================
+-- GPU-Resident Tensor Representation: Tensor D (Immutable) & MDTensor (Mutable)
+-- ============================================================================
+
+-- | Immutable GPU-resident tensor representation tag.
+-- Implements 'TensorRepr' (giving 'Matrix D', 'Vector D', 'Scalar D', 'extent', and zero-copy 'reshape')
+-- while intentionally omitting 'Source' so accidental CPU per-element indexing is rejected at compile time.
+data D
+
+instance TensorRepr D where
+  data Tensor D sh e where
+    TDevice :: (Shape sh) => !CUDARuntime -> !DeviceBuf -> Tensor D sh e
+
+  {-# INLINE reshape #-}
+  reshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => Tensor D sh1 e -> Tensor D sh2 e
+  reshape (TDevice rt buf) = TDevice rt buf
+
+  {-# INLINE unsafeReshape #-}
+  unsafeReshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2) => Tensor D sh1 e -> Tensor D sh2 e
+  unsafeReshape (TDevice rt buf) = TDevice rt buf
+
+-- | Mutable GPU-resident output buffer (GPU counterpart of 'MTensor').
+data MDTensor sh e where
+  MDTensor :: (Shape sh) => !CUDARuntime -> !DeviceBuf -> MDTensor sh e
+
+type MDMatrix m n e = MDTensor (m >< n >< Z) e
+
+type MDVector m e = MDTensor (m >< Z) e
+
+data SomeDeviceTensor e where
+  SomeDeviceTensor :: (Shape sh) => !(Tensor D sh e) -> SomeDeviceTensor e
+
+someDeviceTensorDeclaredSize :: SomeDeviceTensor e -> Int
+someDeviceTensorDeclaredSize (SomeDeviceTensor (_ :: Tensor D sh e)) = size (Proxy @sh)
+
+someDeviceTensorBuf :: SomeDeviceTensor e -> DeviceBuf
+someDeviceTensorBuf (SomeDeviceTensor (TDevice _ buf)) = buf
+
+-- | Allocate an uninitialized mutable GPU buffer of shape @sh@.
+newDeviceTensor :: forall sh e. (Shape sh, TensorScalar e) => IO (MDTensor sh e)
+newDeviceTensor = do
+  rt <- loadCUDARuntime
+  let n = size (Proxy @sh)
+      elemBytes = sizeOf (undefined :: e)
+  buf <- allocDeviceBuf rt n elemBytes
+  return (MDTensor rt buf)
+
+-- | Safely freeze a mutable 'MDTensor' into an independent immutable 'Tensor D' via GPU D2D copy.
+freezeDevice :: MDTensor sh e -> IO (Tensor D sh e)
+freezeDevice (MDTensor rt buf) = do
+  bufCopy <- cloneDeviceBuf "Data.Tensor.Compiler.CUDA.freezeDevice" rt buf
+  return (TDevice rt bufCopy)
+
+-- | Zero-copy freeze of a mutable 'MDTensor' into an immutable 'Tensor D' (caller must not mutate concurrently).
+unsafeFreezeDevice :: MDTensor sh e -> IO (Tensor D sh e)
+unsafeFreezeDevice (MDTensor rt buf) = do
+  assertDeviceBufAlive "Data.Tensor.Compiler.CUDA.unsafeFreezeDevice" buf
+  return (TDevice rt buf)
+
+-- | Copy a host 'Tensor S' into an existing mutable 'MDTensor' (in-place H2D transfer, zero GPU allocation).
+copyToDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> MDTensor sh e -> IO ()
+copyToDevice t (MDTensor rt buf) = do
+  let n = size (Proxy @sh)
+      vec = toStorableVector t
+  unless (VS.length vec == n) $
+    error $
+      "Data.Tensor.Compiler.CUDA.copyToDevice: host tensor length mismatch (expected "
+        ++ show n
+        ++ ", got "
+        ++ show (VS.length vec)
+        ++ ")"
+  when (dbBytes buf > 0) $
+    withDeviceBuf "Data.Tensor.Compiler.CUDA.copyToDevice" buf $ \dPtr ->
+      unsafeWithTensor t $ \hPtr -> do
+        rc <- rtMemcpyH2D rt dPtr (castPtr hPtr) (fromIntegral (dbBytes buf))
+        checkCUDA rt "copyToDevice" rc
+
+-- | Upload a host 'Tensor S' to a newly allocated immutable GPU 'Tensor D'.
+toDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> IO (Tensor D sh e)
+toDevice t = do
+  md <- newDeviceTensor @sh @e
+  copyToDevice t md
+  unsafeFreezeDevice md
+
+-- | Copy an immutable GPU 'Tensor D' into an existing host 'MTensor' (in-place D2H transfer, zero host allocation).
+copyFromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> MTensor sh e -> IO ()
+copyFromDevice (TDevice rt buf) (MTensor mv) = do
+  let n = size (Proxy @sh)
+  unless (VSM.length mv == n) $
+    error $
+      "Data.Tensor.Compiler.CUDA.copyFromDevice: output MTensor length mismatch (expected "
+        ++ show n
+        ++ ", got "
+        ++ show (VSM.length mv)
+        ++ ")"
+  unless (dbElemCount buf == n) $
+    error $
+      "Data.Tensor.Compiler.CUDA.copyFromDevice: device tensor length mismatch (expected "
+        ++ show n
+        ++ ", got "
+        ++ show (dbElemCount buf)
+        ++ ")"
+  when (dbBytes buf > 0) $
+    withDeviceBuf "Data.Tensor.Compiler.CUDA.copyFromDevice" buf $ \dPtr ->
+      VSM.unsafeWith mv $ \hPtr -> do
+        rc <- rtMemcpyD2H rt (castPtr hPtr) dPtr (fromIntegral (dbBytes buf))
+        checkCUDA rt "copyFromDevice" rc
+
+-- | Download an immutable GPU 'Tensor D' back to a host 'Tensor S'.
+fromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> IO (Tensor S sh e)
+fromDevice dt = do
+  mv <- newTensor @sh @e
+  copyFromDevice dt mv
+  unsafeFreeze mv
+
+-- | Deterministically release the GPU memory backing an immutable 'Tensor D'. Idempotent.
+freeDevice :: Tensor D sh e -> IO ()
+freeDevice (TDevice _ buf) = freeDeviceBuf buf
+
+-- | Deterministically release the GPU memory backing a mutable 'MDTensor'. Idempotent.
+freeMDevice :: MDTensor sh e -> IO ()
+freeMDevice (MDTensor _ buf) = freeDeviceBuf buf
+
+-- ============================================================================
+-- CUDA Code Generation Facade
+-- ============================================================================
 
 emitCUDA :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
-emitCUDA = emitCUDAWith defaultConfig
+emitCUDA = emitOn @CUDA
 
 emitCUDAWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
-emitCUDAWith cfg arr =
-  let (optG, plan, _stats) = optimizeGraphWith cfg (lowerTensor arr)
-   in emitCUDAGraphWith cfg optG plan
+emitCUDAWith = emitOnWith @CUDA
 
 emitCUDAGraph :: Graph -> MemoryPlan -> String
 emitCUDAGraph = emitCUDAGraphWith defaultConfig
 
-emitCUDAGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
-emitCUDAGraphWith cfg g mp =
-  let mf = mathFlags cfg
-      dt = gDType g
-      ty = cTypeName dt
-      locOf nid = mpNodeLoc mp IM.! nid
-      ptrExpr loc = case loc of
-        LocInput k -> "d_inputs[" ++ show k ++ "]"
-        LocConst k -> "d_consts[" ++ show k ++ "]"
-        LocScratch s -> "d_scratch[" ++ show s ++ "]"
-        LocOutput -> "d_output"
-      nodePtr nid = ptrExpr (locOf nid)
-      outNode = findOutputNode g
-      kernels = concatMap (emitDeviceKernel mf dt ty) (gNodes g)
-      needsTransposeHelper = any isNonEmptyTranspose (gNodes g)
-      needsReduceHelper = any isSumAll (gNodes g)
-      needsIntGemmHelper = dt == I64 && any isNonEmptyMatMul (gNodes g)
-      typeHelpers = cMathHelpers "__device__ " mf dt (graphScalarFeatures g)
-      helperKernels =
-        typeHelpers
-          ++ (if needsTransposeHelper then tiledTransposeKernel ty else [])
-          ++ (if needsReduceHelper then sumAllKernel dt ty else [])
-          ++ (if needsIntGemmHelper then intGemmKernel ty else [])
-      hostDispatches = concatMap (emitHostLaunch dt ty nodePtr) (gNodes g)
-      copyOut =
-        if mpOutputNeedsCopy mp && nodeSize outNode > 0
-          then
-            [ "  cudaMemcpyAsync(d_output, "
-                ++ nodePtr (gOutput g)
-                ++ ", (size_t)"
-                ++ show (nodeSize outNode)
-                ++ "ULL * sizeof("
-                ++ ty
-                ++ "), cudaMemcpyDeviceToDevice, stream);"
-            ]
-          else []
-      nvccHint =
-        "/* HTensor CUDA backend: "
-          ++ mathFlagsLabel mf
-          ++ ( if allowApproxMath mf
-                 then " (nvcc: --use_fast_math)"
-                 else
-                   if allowFMA mf
-                     then " (nvcc: --fmad=true)"
-                     else " (nvcc: --fmad=false)"
-             )
-          ++ " */"
-   in unlines $
-        [ nvccHint,
-          "#include <cuda_runtime.h>",
-          "#include <cublas_v2.h>",
-          "#include <math.h>",
-          "#include <stddef.h>",
-          "#include <stdint.h>",
-          ""
-        ]
-          ++ helperKernels
-          ++ kernels
-          ++ [ "extern \"C\" void htensor_cuda_run(",
-               "    cublasHandle_t handle,",
-               "    cudaStream_t stream,",
-               "    const " ++ ty ++ "* const* d_inputs,",
-               "    const " ++ ty ++ "* const* d_consts,",
-               "    " ++ ty ++ "* const* d_scratch,",
-               "    " ++ ty ++ "* d_output) {",
-               "  cublasSetStream(handle, stream);",
-               "  (void)d_inputs; (void)d_consts; (void)d_scratch; (void)d_output;"
-             ]
-          ++ hostDispatches
-          ++ copyOut
-          ++ ["}"]
+-- ============================================================================
+-- Backend CUDA Instance
+-- ============================================================================
 
-isNonEmptyTranspose :: IRNode -> Bool
-isNonEmptyTranspose n = case nodeOp n of
-  OpTranspose _ m n' -> m > 0 && n' > 0
-  _ -> False
+data CUDAExecState = CUDAExecState
+  { cesCtx :: !(ForeignPtr ()),
+    cesInputBufs :: !(IM.IntMap DeviceBuf),
+    cesScratchBufs :: ![DeviceBuf],
+    cesOutputBuf :: !DeviceBuf
+  }
 
-isSumAll :: IRNode -> Bool
-isSumAll n = case nodeOp n of
-  OpSumAll {} -> True
-  _ -> False
+allocExecState :: CUDARuntime -> Graph -> MemoryPlan -> Int -> Int -> IO CUDAExecState
+allocExecState rt g mp outSz elemBytes = do
+  ctxFp <- alloca $ \pCtx -> do
+    rc <- rtCtxCreate rt pCtx
+    checkCUDA rt "allocExecState.ctxCreate" rc
+    ctxPtr <- peek pCtx
+    newForeignPtr (rtCtxDestroyFinalizer rt) ctxPtr
+  inPairs <- forM (IM.toList (gInputShapes g)) $ \(slot, dims) -> do
+    buf <- allocDeviceBuf rt (product dims) elemBytes
+    return (slot, buf)
+  scratches <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) (mpSlotSizes mp)
+  outBuf <- allocDeviceBuf rt outSz elemBytes
+  return
+    CUDAExecState
+      { cesCtx = ctxFp,
+        cesInputBufs = IM.fromList inPairs,
+        cesScratchBufs = scratches,
+        cesOutputBuf = outBuf
+      }
 
-isNonEmptyMatMul :: IRNode -> Bool
-isNonEmptyMatMul n = case nodeOp n of
-  OpMatMul _ _ _ _ m p n' -> m > 0 && p > 0 && n' > 0
-  _ -> False
+uploadConstVec :: CUDARuntime -> ConstVec -> IO DeviceBuf
+uploadConstVec rt cv = case cv of
+  ConstF32 v -> uploadVec v
+  ConstF64 v -> uploadVec v
+  ConstI64 v -> uploadVec v
+  where
+    uploadVec :: forall a. (Storable a) => VS.Vector a -> IO DeviceBuf
+    uploadVec v = do
+      let n = VS.length v
+          eb = sizeOf (undefined :: a)
+      buf <- allocDeviceBuf rt n eb
+      when (dbBytes buf > 0) $
+        withDeviceBuf "Data.Tensor.Compiler.CUDA.uploadConstVec" buf $ \dPtr ->
+          VS.unsafeWith v $ \hPtr -> do
+            rc <- rtMemcpyH2D rt dPtr (castPtr hPtr) (fromIntegral (dbBytes buf))
+            checkCUDA rt "uploadConstVec" rc
+      return buf
 
-intGemmKernel :: String -> [String]
-intGemmKernel ty =
-  [ "__global__ void htensor_int_gemm(const " ++ ty ++ "* __restrict__ A, int transA, const " ++ ty ++ "* __restrict__ B, int transB, " ++ ty ++ "* __restrict__ C, size_t m, size_t p, size_t n) {",
-    "  size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-    "  size_t j = (size_t)blockIdx.y * (size_t)blockDim.y + (size_t)threadIdx.y;",
-    "  if (i < m && j < n) {",
-    "    " ++ ty ++ " acc = 0;",
-    "    for (size_t k = 0; k < p; ++k) {",
-    "      " ++ ty ++ " av = transA ? A[k + p * i] : A[i + m * k];",
-    "      " ++ ty ++ " bv = transB ? B[j + n * k] : B[k + p * j];",
-    "      acc += av * bv;",
-    "    }",
-    "    C[i + m * j] = acc;",
-    "  }",
-    "}",
-    ""
-  ]
+instance Backend CUDA where
+  data BackendState CUDA e = CUDABackendState
+    { cbsEntry :: !RawCUDAEntryFn,
+      cbsRuntime :: !CUDARuntime,
+      cbsState :: !(MVar CUDAExecState),
+      cbsConstBufs :: ![DeviceBuf],
+      cbsElemBytes :: !Int
+    }
 
-tiledTransposeKernel :: String -> [String]
-tiledTransposeKernel ty =
-  [ "__global__ void htensor_tiled_transpose(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t m, size_t n) {",
-    "  __shared__ " ++ ty ++ " tile[32][33];",
-    "  size_t x = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.x;",
-    "  size_t y = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.y;",
-    "  if (x < m && y < n) tile[threadIdx.y][threadIdx.x] = src[x + m * y];",
-    "  __syncthreads();",
-    "  size_t ox = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.x;",
-    "  size_t oy = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.y;",
-    "  if (ox < n && oy < m) dst[ox + n * oy] = tile[threadIdx.x][threadIdx.y];",
-    "}",
-    ""
-  ]
+  backendEmitGraphWith _ = emitCUDAGraphWith
 
-sumAllKernel :: DType -> String -> [String]
-sumAllKernel dt ty =
-  [ "__global__ void htensor_sum_all(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
-    "  __shared__ " ++ ty ++ " sdata[256];",
-    "  size_t tid = (size_t)threadIdx.x;",
-    "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-    "  for (size_t i = tid; i < n; i += (size_t)blockDim.x) acc += src[i];",
-    "  sdata[tid] = acc;",
-    "  __syncthreads();",
-    "  for (size_t stride = (size_t)blockDim.x / 2ULL; stride > 0ULL; stride >>= 1) {",
-    "    if (tid < stride) sdata[tid] += sdata[tid + stride];",
-    "    __syncthreads();",
-    "  }",
-    "  if (tid == 0ULL) dst[0] = sdata[0];",
-    "}",
-    ""
-  ]
+  backendResolveConfig _ = resolveCUDAConfig
 
-emitDeviceKernel :: MathFlags -> DType -> String -> IRNode -> [String]
-emitDeviceKernel mf dt ty n = case nodeOp n of
-  OpElementwise _ _ | nodeSize n == 0 -> []
-  OpElementwise xs (ScalarBlock bs res) ->
-    let params =
-          [ "const " ++ ty ++ "* __restrict__ a" ++ show i
-          | (i, _) <- zip [0 :: Int ..] xs
-          ]
-            ++ [ty ++ "* __restrict__ dst", "size_t n"]
-        kName = "htensor_fused_ew_" ++ show (nodeId n)
-        argExpr i = case snd (xs !! i) of
-          AccessLinear -> "a" ++ show i ++ "[i]"
-          AccessScalar -> "a" ++ show i ++ "[0]"
-          AccessBroadcastRow m -> "a" ++ show i ++ "[i / " ++ show m ++ "ULL]"
-          AccessBroadcastCol m -> "a" ++ show i ++ "[i % " ++ show m ++ "ULL]"
-        bindLines =
-          [ "    const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCExpr mf dt argExpr e ++ ";"
-          | (k, e) <- zip [0 :: Int ..] bs
-          ]
-        resLine = "    dst[i] = " ++ emitScalarCExpr mf dt argExpr res ++ ";"
-     in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
-          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-          "  for (size_t i = idx; i < n; i += stride) {"
-        ]
-          ++ bindLines
-          ++ [ resLine,
-               "  }",
-               "}",
-               ""
-             ]
-  OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
-  OpBroadcastRow _ m n' ->
-    let kName = "htensor_bcast_row_" ++ show (nodeId n)
-     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  if (idx < (size_t)" ++ show (m * n') ++ "ULL) dst[idx] = src[idx / (size_t)" ++ show m ++ "ULL];",
-          "}",
-          ""
-        ]
-  OpBroadcastCol _ m n' | m == 0 || n' == 0 -> []
-  OpBroadcastCol _ m n' ->
-    let kName = "htensor_bcast_col_" ++ show (nodeId n)
-     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  if (idx < (size_t)" ++ show (m * n') ++ "ULL) dst[idx] = src[idx % (size_t)" ++ show m ++ "ULL];",
-          "}",
-          ""
-        ]
-  OpBroadcastScalar _ len | len == 0 -> []
-  OpBroadcastScalar _ len ->
-    let kName = "htensor_bcast_scalar_" ++ show (nodeId n)
-     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  if (idx < (size_t)" ++ show len ++ "ULL) dst[idx] = src[0];",
-          "}",
-          ""
-        ]
-  OpRow _ _ _ n' | n' == 0 -> []
-  OpRow _ rowIdx m n' ->
-    let kName = "htensor_row_" ++ show (nodeId n)
-     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  size_t j = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  if (j < (size_t)" ++ show n' ++ "ULL) dst[j] = src[(size_t)" ++ show rowIdx ++ "ULL + (size_t)" ++ show m ++ "ULL * j];",
-          "}",
-          ""
-        ]
-  OpDiag _ n' | n' == 0 -> []
-  OpDiag _ n' ->
-    let kName = "htensor_diag_" ++ show (nodeId n)
-     in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-          "  size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-          "  if (i < (size_t)" ++ show n' ++ "ULL) dst[i] = src[i + (size_t)" ++ show n' ++ "ULL * i];",
-          "}",
-          ""
-        ]
-  _ -> []
+  backendBuildState ::
+    forall e.
+    (TensorScalar e) =>
+    Proxy CUDA ->
+    CompileConfig ->
+    Graph ->
+    MemoryPlan ->
+    Int ->
+    IO (String, BackendState CUDA e)
+  backendBuildState _ compileCfg optG mp outSz = do
+    jitCfg <- loadCUDAJitConfig compileCfg
+    let srcCu = emitCUDAGraphWith compileCfg optG mp
+        elemBytes = sizeOf (undefined :: e)
+    rt <- loadCUDARuntime
+    entryFn <- compileAndLoadCUDA jitCfg srcCu
+    constBufs <- mapM (uploadConstVec rt) (gConsts optG)
+    execSt <- allocExecState rt optG mp outSz elemBytes
+    stVar <- newMVar execSt
+    return
+      ( srcCu,
+        CUDABackendState
+          { cbsEntry = entryFn,
+            cbsRuntime = rt,
+            cbsState = stVar,
+            cbsConstBufs = constBufs,
+            cbsElemBytes = elemBytes
+          }
+      )
 
-emitHostLaunch :: DType -> String -> (NodeId -> String) -> IRNode -> [String]
-emitHostLaunch dt ty nodePtr n =
-  let dst = nodePtr (nodeId n)
-      sz = nodeSize n
-      nidStr = show (nodeId n)
-   in case nodeOp n of
-        OpInput _ -> []
-        OpConst _ -> []
-        OpReshape _ -> []
-        OpElementwise _ _ | sz == 0 -> []
-        OpElementwise xs _ ->
-          let args = map (nodePtr . fst) xs ++ [dst, "(size_t)" ++ show sz ++ "ULL"]
-              blocks = max 1 (min 65535 ((sz + 255) `div` 256))
-           in [ "  htensor_fused_ew_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ intercalate ", " args
-                  ++ ");"
-              ]
-        OpMatMul _ _ _ _ m p n'
-          | m == 0 || n' == 0 -> []
-          | p == 0 ->
-              [ "  cudaMemsetAsync("
-                  ++ dst
-                  ++ ", 0, (size_t)"
-                  ++ show m
-                  ++ "ULL * (size_t)"
-                  ++ show n'
-                  ++ "ULL * sizeof("
-                  ++ ty
-                  ++ "), stream);"
-              ]
-        OpMatMul a ta b tb m p n' ->
-          case dt of
-            I64 ->
-              let gx = (m + 15) `div` 16
-                  gy = (n' + 15) `div` 16
-                  taInt = if ta then "1" else "0"
-                  tbInt = if tb then "1" else "0"
-               in [ "  htensor_int_gemm<<<dim3("
-                      ++ show gx
-                      ++ ", "
-                      ++ show gy
-                      ++ "), dim3(16, 16), 0, stream>>>("
-                      ++ nodePtr a
-                      ++ ", "
-                      ++ taInt
-                      ++ ", "
-                      ++ nodePtr b
-                      ++ ", "
-                      ++ tbInt
-                      ++ ", "
-                      ++ dst
-                      ++ ", (size_t)"
-                      ++ show m
-                      ++ "ULL, (size_t)"
-                      ++ show p
-                      ++ "ULL, (size_t)"
-                      ++ show n'
-                      ++ "ULL);"
-                  ]
-            _ ->
-              let gemmFn = case dt of
-                    F32 -> "cublasSgemm"
-                    _ -> "cublasDgemm"
-                  cTa = if ta then "CUBLAS_OP_T" else "CUBLAS_OP_N"
-                  cTb = if tb then "CUBLAS_OP_T" else "CUBLAS_OP_N"
-                  lda = if ta then p else m
-                  ldb = if tb then n' else p
-                  ldc = m
-               in [ "  {",
-                    "    const " ++ ty ++ " alpha = " ++ cOneLit dt ++ ";",
-                    "    const " ++ ty ++ " beta = " ++ cZeroLit dt ++ ";",
-                    "    "
-                      ++ gemmFn
-                      ++ "(handle, "
-                      ++ cTa
-                      ++ ", "
-                      ++ cTb
-                      ++ ", "
-                      ++ show m
-                      ++ ", "
-                      ++ show n'
-                      ++ ", "
-                      ++ show p
-                      ++ ", &alpha, "
-                      ++ nodePtr a
-                      ++ ", "
-                      ++ show lda
-                      ++ ", "
-                      ++ nodePtr b
-                      ++ ", "
-                      ++ show ldb
-                      ++ ", &beta, "
-                      ++ dst
-                      ++ ", "
-                      ++ show ldc
-                      ++ ");",
-                    "  }"
-                  ]
-        OpBroadcastRow _ m n' | m == 0 || n' == 0 -> []
-        OpBroadcastRow x m n' ->
-          let blocks = max 1 ((m * n' + 255) `div` 256)
-           in [ "  htensor_bcast_row_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ");"
-              ]
-        OpBroadcastCol _ m n' | m == 0 || n' == 0 -> []
-        OpBroadcastCol x m n' ->
-          let blocks = max 1 ((m * n' + 255) `div` 256)
-           in [ "  htensor_bcast_col_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ");"
-              ]
-        OpBroadcastScalar _ len | len == 0 -> []
-        OpBroadcastScalar x len ->
-          let blocks = max 1 ((len + 255) `div` 256)
-           in [ "  htensor_bcast_scalar_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ");"
-              ]
-        OpTranspose _ m n' | m == 0 || n' == 0 -> []
-        OpTranspose x m n' ->
-          let gx = (m + 31) `div` 32
-              gy = (n' + 31) `div` 32
-           in [ "  htensor_tiled_transpose<<<dim3("
-                  ++ show gx
-                  ++ ", "
-                  ++ show gy
-                  ++ "), dim3(32, 32), 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ", (size_t)"
-                  ++ show m
-                  ++ "ULL, (size_t)"
-                  ++ show n'
-                  ++ "ULL);"
-              ]
-        OpRow _ _ _ n' | n' == 0 -> []
-        OpRow x _ _ n' ->
-          let blocks = max 1 ((n' + 255) `div` 256)
-           in [ "  htensor_row_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ");"
-              ]
-        OpCol _ _ m _ | m == 0 -> []
-        OpCol x colIdx m _ ->
-          [ "  cudaMemcpyAsync("
-              ++ dst
-              ++ ", "
-              ++ nodePtr x
-              ++ " + (size_t)"
-              ++ show (m * colIdx)
-              ++ "ULL, (size_t)"
-              ++ show m
-              ++ "ULL * sizeof("
-              ++ ty
-              ++ "), cudaMemcpyDeviceToDevice, stream);"
-          ]
-        OpDiag _ n' | n' == 0 -> []
-        OpDiag x n' ->
-          let blocks = max 1 ((n' + 255) `div` 256)
-           in [ "  htensor_diag_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ nodePtr x
-                  ++ ", "
-                  ++ dst
-                  ++ ");"
-              ]
-        OpSumAll x len ->
-          [ "  htensor_sum_all<<<1, 256, 0, stream>>>("
-              ++ nodePtr x
-              ++ ", "
-              ++ dst
-              ++ ", (size_t)"
-              ++ show len
-              ++ "ULL);"
-          ]
+  backendCloneState _ g mp outSz st = do
+    execSt <- allocExecState (cbsRuntime st) g mp outSz (cbsElemBytes st)
+    stVar <- newMVar execSt
+    return st {cbsState = stVar}
+
+  backendRunNIntoPtr _ g outSz cbs inputs outPtr = do
+    let rt = cbsRuntime cbs
+        elemBytes = cbsElemBytes cbs
+        outBytes = outSz * elemBytes
+        outRaw = castPtr outPtr
+    validateHostInputs "Data.Tensor.Compiler.CUDA.runNIntoPtr" g inputs
+    withMVar (cbsState cbs) $ \execSt ->
+      withInputPtrs inputs $ \hostInPtrs -> do
+        forM_ (zip [0 :: Int ..] (zip hostInPtrs inputs)) $ \(slot, (inPtr, inp)) ->
+          let inBytes = someTensorActualSize inp * elemBytes
+           in when (rangesOverlap outRaw outBytes inPtr inBytes) $
+                error $
+                  "Data.Tensor.Compiler.CUDA.runNIntoPtr: output buffer overlaps input slot "
+                    ++ show slot
+                    ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+        withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+          streamPtr <- rtCtxStream rt ctxPtr
+          withSlotDevicePtrs "CUDAPlan.inputs" (gNumInputs g) (cesInputBufs execSt) $ \inDevPtrs -> do
+            forM_ (IM.toList (gInputShapes g)) $ \(slot, dims) -> do
+              let nBytes = product dims * elemBytes
+              when (nBytes > 0) $ do
+                rc <- rtMemcpyH2DAsync rt (inDevPtrs !! slot) (hostInPtrs !! slot) (fromIntegral nBytes) streamPtr
+                checkCUDA rt "runNIntoPtr.H2D" rc
+            withDeviceBuf "CUDAPlan.output" (cesOutputBuf execSt) $ \outDevPtr -> do
+              launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr False
+              when (outBytes > 0) $ do
+                rcD2H <- rtMemcpyD2HAsync rt outRaw outDevPtr (fromIntegral outBytes) streamPtr
+                checkCUDA rt "runNIntoPtr.D2H" rcD2H
+              rcSync <- rtCtxSync rt ctxPtr
+              checkCUDA rt "runNIntoPtr.sync" rcSync
+
+-- ============================================================================
+-- Zero-Copy GPU-Resident Execution
+-- ============================================================================
+
+withSlotDevicePtrs :: String -> Int -> IM.IntMap DeviceBuf -> ([Ptr ()] -> IO a) -> IO a
+withSlotDevicePtrs caller numSlots slotMap cont = go 0 []
+  where
+    go idx acc
+      | idx >= numSlots = cont (reverse acc)
+      | otherwise = case IM.lookup idx slotMap of
+          Nothing -> go (idx + 1) (nullPtr : acc)
+          Just buf ->
+            withDeviceBuf caller buf $ \p ->
+              go (idx + 1) (p : acc)
+
+validateDeviceInputs :: String -> Graph -> [SomeDeviceTensor e] -> IO ()
+validateDeviceInputs caller g inputs = do
+  let expected = gNumInputs g
+  unless (length inputs >= expected) $
+    error $
+      caller
+        ++ ": expected at least "
+        ++ show expected
+        ++ " inputs, got "
+        ++ show (length inputs)
+  forM_ (IM.toList (gInputShapes g)) $ \(slot, reqDims) ->
+    let reqSz = product reqDims
+        inp = inputs !! slot
+        declaredSz = someDeviceTensorDeclaredSize inp
+        actualSz = dbElemCount (someDeviceTensorBuf inp)
+     in unless (declaredSz == reqSz && actualSz == reqSz) $
+          error $
+            caller
+              ++ ": input slot "
+              ++ show slot
+              ++ " size mismatch (expected "
+              ++ show reqSz
+              ++ " for shape "
+              ++ show reqDims
+              ++ ", got declared="
+              ++ show declaredSz
+              ++ ", actual="
+              ++ show actualSz
+              ++ ")"
+
+launchWithDevicePtrs ::
+  BackendState CUDA e ->
+  CUDAExecState ->
+  [Ptr ()] ->
+  Ptr () ->
+  Bool ->
+  IO ()
+launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr doSync = do
+  let rt = cbsRuntime cbs
+  withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+    handlePtr <- rtCtxHandle rt ctxPtr
+    streamPtr <- rtCtxStream rt ctxPtr
+    reduceWsPtr <- rtCtxReduceWs rt ctxPtr
+    withDeviceBufList "CUDAPlan.consts" (cbsConstBufs cbs) $ \constPtrs ->
+      withDeviceBufList "CUDAPlan.scratch" (cesScratchBufs execSt) $ \scratchPtrs ->
+        withPtrArrayOrNull inDevPtrs $ \inArr ->
+          withPtrArrayOrNull constPtrs $ \cArr ->
+            withPtrArrayOrNull scratchPtrs $ \sArr -> do
+              rc <- cbsEntry cbs handlePtr streamPtr inArr cArr sArr outDevPtr reduceWsPtr
+              checkCUDA rt "launch" rc
+              when doSync $ do
+                rcSync <- rtCtxSync rt ctxPtr
+                checkCUDA rt "streamSynchronize" rcSync
+
+runDeviceNIntoWithSync ::
+  Bool ->
+  Plan CUDA ins sh e ->
+  [SomeDeviceTensor e] ->
+  MDTensor sh e ->
+  IO ()
+runDeviceNIntoWithSync doSync plan inputs (MDTensor _ outBuf) = do
+  let g = planGraph plan
+      expected = planOutputSize plan
+      actual = dbElemCount outBuf
+      cbs = planBackendState plan
+  validateDeviceInputs "Data.Tensor.Compiler.CUDA.runDeviceNInto" g inputs
+  unless (actual == expected) $
+    error $
+      "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor length mismatch (expected "
+        ++ show expected
+        ++ ", got "
+        ++ show actual
+        ++ ")"
+  let inBufs = map someDeviceTensorBuf inputs
+  withMVar (cbsState cbs) $ \execSt ->
+    withDeviceBufList "Data.Tensor.Compiler.CUDA.runDeviceNInto.input" inBufs $ \inDevPtrs ->
+      withDeviceBuf "Data.Tensor.Compiler.CUDA.runDeviceNInto.output" outBuf $ \outDevPtr -> do
+        forM_ (zip [0 :: Int ..] (zip inDevPtrs inBufs)) $ \(slot, (inPtr, inBuf)) ->
+          when (rangesOverlap outDevPtr (dbBytes outBuf) inPtr (dbBytes inBuf)) $
+            error $
+              "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor aliases input slot "
+                ++ show slot
+                ++ " (in-place aliasing is disallowed; use a separate output MDTensor)"
+        launchWithDevicePtrs cbs execSt inDevPtrs outDevPtr doSync
+
+runDeviceNInto :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
+runDeviceNInto = runDeviceNIntoWithSync True
+
+runDeviceNIntoAsync :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
+runDeviceNIntoAsync = runDeviceNIntoWithSync False
+
+runDeviceN ::
+  forall ins sh e.
+  (Shape sh, TensorScalar e) =>
+  Plan CUDA ins sh e ->
+  [SomeDeviceTensor e] ->
+  IO (Tensor D sh e)
+runDeviceN plan inputs = do
+  outMut <- newDeviceTensor @sh @e
+  runDeviceNInto plan inputs outMut
+  unsafeFreezeDevice outMut
+
+-- | Synchronize the CUDA stream owned by this 'Plan CUDA' (used after 'runDeviceIntoAsync').
+syncPlan :: Plan CUDA ins sh e -> IO ()
+syncPlan plan = do
+  let cbs = planBackendState plan
+  withMVar (cbsState cbs) $ \execSt ->
+    withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+      rc <- rtCtxSync (cbsRuntime cbs) ctxPtr
+      checkCUDA (cbsRuntime cbs) "syncPlan" rc
+
+type family DeviceRunFn (ins :: [Type]) sh e :: Type where
+  DeviceRunFn '[] sh e = IO (Tensor D sh e)
+  DeviceRunFn (s ': ss) sh e = Tensor D s e -> DeviceRunFn ss sh e
+
+type family DeviceRunIntoFn (ins :: [Type]) sh e :: Type where
+  DeviceRunIntoFn '[] sh e = MDTensor sh e -> IO ()
+  DeviceRunIntoFn (s ': ss) sh e = Tensor D s e -> DeviceRunIntoFn ss sh e
+
+class DeviceRunnable (ins :: [Type]) where
+  runDeviceGo :: (Shape sh, TensorScalar e) => Proxy ins -> Plan CUDA anyIns sh e -> [SomeDeviceTensor e] -> DeviceRunFn ins sh e
+  runDeviceIntoGo :: Bool -> Proxy ins -> Plan CUDA anyIns sh e -> [SomeDeviceTensor e] -> DeviceRunIntoFn ins sh e
+
+instance DeviceRunnable '[] where
+  runDeviceGo _ p acc = runDeviceN p (reverse acc)
+  runDeviceIntoGo doSync _ p acc = runDeviceNIntoWithSync doSync p (reverse acc)
+
+instance (Shape s, DeviceRunnable ss) => DeviceRunnable (s ': ss) where
+  runDeviceGo _ p acc x = runDeviceGo (Proxy @ss) p (SomeDeviceTensor x : acc)
+  runDeviceIntoGo doSync _ p acc x = runDeviceIntoGo doSync (Proxy @ss) p (SomeDeviceTensor x : acc)
+
+runDevice :: forall ins sh e. (DeviceRunnable ins, Shape sh, TensorScalar e) => Plan CUDA ins sh e -> DeviceRunFn ins sh e
+runDevice p = runDeviceGo (Proxy @ins) p []
+
+runDeviceInto :: forall ins sh e. (DeviceRunnable ins) => Plan CUDA ins sh e -> DeviceRunIntoFn ins sh e
+runDeviceInto p = runDeviceIntoGo True (Proxy @ins) p []
+
+runDeviceIntoAsync :: forall ins sh e. (DeviceRunnable ins) => Plan CUDA ins sh e -> DeviceRunIntoFn ins sh e
+runDeviceIntoAsync p = runDeviceIntoGo False (Proxy @ins) p []
