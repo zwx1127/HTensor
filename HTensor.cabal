@@ -1,98 +1,117 @@
+cabal-version:       2.2
 name:                HTensor
 version:             0.2.0.0
+synopsis:            Type-safe multi-dimensional tensor compiler and AD library (CPU & CUDA JIT)
+description:
+  HTensor is a type-level multi-dimensional tensor compiler and reverse-mode
+  automatic differentiation library for Haskell.
+  .
+  Key features:
+  .
+  * Compile-time N-D shape verification via @DataKinds@ and @GHC.TypeLits@
+    (including @reshape@, @permute@, @sliceAxis@, @slice2D@, and axis reductions).
+  * Reverse-mode automatic differentiation (@vjp@, @grad@, @valAndGrad@,
+    @valAndGrad2@..@valAndGrad4@) with multi-output compilation into a single
+    fused native execution plan.
+  * CuTe-style hierarchical affine Layout Algebra and an orthogonal 5-op SSA IR.
+  * Pure functional @MathFlags@-guarded E-Graph equality saturation with
+    backend-parameterized @CostModel@ extraction and static scratch-buffer reuse.
+  * Polymorphic JIT compilation and execution across CPU (C99 / OpenMP / SIMD /
+    OpenBLAS) and NVIDIA CUDA (NVCC / cuBLAS, plus zero-copy GPU-resident
+    @Tensor D@ / @MDTensor@).
 homepage:            https://github.com/zwx1127/HTensor
+bug-reports:         https://github.com/zwx1127/HTensor/issues
+license:             Apache-2.0
 license-file:        LICENSE
-author:              zwx85624374@gmail.com
-maintainer:          example@example.com
-copyright:           zwx85624374@gmail.com
-category:            Math, Tensor, Matrix, Linear
+author:              Asuka <zwx85624374@gmail.com>
+maintainer:          Asuka <zwx85624374@gmail.com>
+copyright:           Copyright (c) 2026 Asuka
+category:            Math, Linear Algebra, Numerical
 build-type:          Simple
-cabal-version:       >=1.10
-extra-source-files:  README.md
+tested-with:         GHC == 9.6.7
+extra-doc-files:     README.md
 
 source-repository head
-   type:     git
-   location: https://github.com/zwx1127/HTensor.git
+  type:     git
+  location: https://github.com/zwx1127/HTensor.git
 
 library
   hs-source-dirs:
       src
-  ghc-options: -Wall -O2
+  ghc-options:         -Wall
   build-depends:
-      base ==4.*
-      , containers
-      , directory
-      , filepath
-      , mtl
-      , process
-      , vector >= 0.12 && < 0.14
+      base >= 4.14 && < 5
+    , containers >= 0.6 && < 0.8
+    , directory >= 1.3 && < 1.4
+    , filepath >= 1.4 && < 1.6
+    , mtl >= 2.2.2 && < 2.4
+    , process >= 1.6 && < 1.7
+    , vector >= 0.12 && < 0.14
   if os(windows)
     build-depends:
-        Win32
+        Win32 >= 2.12 && < 2.15
   else
     build-depends:
-        unix
+        unix >= 2.7 && < 2.9
   exposed-modules:
-      Data.Tensor.Shape,
-      Data.Tensor.Source,
-      Data.Tensor.Source.Storable,
-      Data.Tensor.Source.Unbox,
-      Data.Tensor.Source.Vector,
-      Data.Tensor.Symbolic,
-      Data.Tensor.AD,
-      Data.Tensor.Eval,
-      Data.Tensor.Linear,
-      Data.Tensor.Linear.Base,
-      Data.Tensor.Compiler,
-      Data.Tensor.Compiler.Layout,
-      Data.Tensor.Compiler.IR,
-      Data.Tensor.Compiler.EGraph,
-      Data.Tensor.Compiler.Optimize,
-      Data.Tensor.Compiler.Pretty,
-      Data.Tensor.Compiler.Backend,
-      Data.Tensor.Compiler.CPU,
-      Data.Tensor.Compiler.CUDA
+      Data.Tensor.Shape
+    , Data.Tensor.Source
+    , Data.Tensor.Source.Storable
+    , Data.Tensor.Source.Unbox
+    , Data.Tensor.Source.Vector
+    , Data.Tensor.Symbolic
+    , Data.Tensor.AD
+    , Data.Tensor.Eval
+    , Data.Tensor.Linear
+    , Data.Tensor.Linear.Base
+    , Data.Tensor.Compiler
+    , Data.Tensor.Compiler.Layout
+    , Data.Tensor.Compiler.IR
+    , Data.Tensor.Compiler.EGraph
+    , Data.Tensor.Compiler.Optimize
+    , Data.Tensor.Compiler.Pretty
+    , Data.Tensor.Compiler.Backend
+    , Data.Tensor.Compiler.CPU
+    , Data.Tensor.Compiler.CUDA
   other-modules:
-      Data.Tensor.Compiler.Common,
-      Data.Tensor.Compiler.CUDA.Codegen,
-      Data.Tensor.Compiler.CUDA.Runtime,
-      Data.Tensor.Symbolic.Internal,
-      Paths_HTensor
-  default-language: Haskell2010
+      Data.Tensor.Compiler.Common
+    , Data.Tensor.Compiler.CUDA.Codegen
+    , Data.Tensor.Compiler.CUDA.Runtime
+    , Data.Tensor.Symbolic.Internal
+  default-language:    Haskell2010
 
 test-suite HTensor-test
-  type: exitcode-stdio-1.0
-  main-is: Main.hs
+  type:                exitcode-stdio-1.0
+  main-is:             Main.hs
   hs-source-dirs:
       test
-  ghc-options: -Wall -O2 -threaded -rtsopts -with-rtsopts=-N
+  ghc-options:         -Wall -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-      base ==4.*
-    , containers
-    , hspec ==2.*
+      base >= 4.14 && < 5
+    , containers >= 0.6 && < 0.8
+    , hspec >= 2.7 && < 2.12
+    , mtl >= 2.2.2 && < 2.4
+    , random >= 1.2 && < 1.4
+    , transformers >= 0.5.6 && < 0.7
     , vector >= 0.12 && < 0.14
-    , random
-    , transformers
-    , mtl
     , HTensor
   other-modules:
-      TestCompiler,
-      TestLR,
-      TestBP,
-      TestEF,
-      Neural,
-      SVM,
-      Paths_HTensor
-  default-language: Haskell2010
+      TestCompiler
+    , TestLR
+    , TestBP
+    , TestEF
+    , Neural
+    , SVM
+  default-language:    Haskell2010
 
 executable HTensor-bench
-  main-is: Main.hs
+  main-is:             Main.hs
   hs-source-dirs:
       bench
-  ghc-options: -Wall -O2 -threaded -rtsopts -with-rtsopts=-N
+  ghc-options:         -Wall -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-      base ==4.*
-    , time
+      base >= 4.14 && < 5
+    , time >= 1.9 && < 1.15
     , vector >= 0.12 && < 0.14
     , HTensor
-  default-language: Haskell2010
+  default-language:    Haskell2010

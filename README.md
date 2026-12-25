@@ -273,9 +273,68 @@ cabal build all --enable-tests
 # Run the Hspec test suite (CPU tests always run; CUDA tests run automatically when a GPU is present)
 cabal test
 
-# Run CPU & CUDA benchmarks (GEMM+Transpose, fused elementwise chains, neural forward+grad)
+# Run CPU & CUDA benchmarks
 cabal run HTensor-bench
 ```
+
+### Benchmark Results
+
+Measured with `cabal run HTensor-bench` in default `balanced` math mode on:
+- **CPU**: Intel Core i5-12490F (6C / 12T) · GCC 16.2.0 (OpenBLAS + OpenMP)
+- **GPU**: NVIDIA GeForce RTX 5080 (Driver 610.88) · CUDA 12.8 (`nvcc` + cuBLAS)
+- **Runtime**: GHC 9.6.7 · Windows x86_64
+
+#### CPU Backend (C99 + OpenMP/SIMD + OpenBLAS)
+
+| Workload | `run` (fresh output) | `runInto` (`MTensor`, zero-alloc) | Peak Throughput (`runInto`) |
+| --- | ---: | ---: | ---: |
+| GEMM + Transpose (`128×128`, `Float`) | 0.0925 ms | 0.0806 ms | **52.0 GFLOPS** |
+| GEMM + Transpose (`512×512`, `Float`) | 0.7255 ms | 0.5301 ms | **506.4 GFLOPS** |
+| GEMM + Transpose (`1024×1024`, `Float`) | 5.0007 ms | 4.6713 ms | **459.7 GFLOPS** |
+| Fused 5-op Elementwise (`1024×1024`, `Double`, 32 MB) | 2.2109 ms | 1.4009 ms | **24.0 GB/s** |
+| Neural Forward + Error Grad (`128×64 → 64`, `Float`) | 0.1020 ms | 0.0943 ms | — |
+
+#### CUDA Backend (NVCC + cuBLAS + Fused Kernels)
+
+| Workload | `runInto` (H2D + GPU + D2H) | `runDeviceInto` (GPU-resident) | Peak Throughput (GPU-resident) |
+| --- | ---: | ---: | ---: |
+| GEMM + Transpose (`512×512`, `Float`) | 0.4301 ms (624.2 GFLOPS) | 0.0370 ms | **7,255.7 GFLOPS** |
+| GEMM + Transpose (`1024×1024`, `Float`) | 1.4312 ms (1,500.5 GFLOPS) | 0.0777 ms | **27,640.8 GFLOPS (27.6 TFLOPS)** |
+| Fused 5-op Elementwise (`1024×1024`, `Double`, 32 MB) | 4.5110 ms (7.4 GB/s) | 0.0730 ms | **459.6 GB/s** |
+
+<details>
+<summary>Sample <code>prettyOptReport</code> output (Neural Forward + Error Grad: 12 nodes → 6 nodes, 1 scratch slot)</summary>
+
+```text
+=== Optimization Stats (balanced) ===
+  nodes: 12 -> 6
+  algebraic rewrites:     0
+  e-graph rewrites:       0
+  transpose->GEMM fused:  1
+  elementwise fusions:    6
+  scratch buffer slots:   1 -> 1
+
+=== Optimized SSA Graph ===
+Graph (dtype=F32, inputs=4, consts=0, output=%5):
+  %0 : [128,64] = input[0]
+  %1 : [64,64] = input[1]
+  %2 : [128,64] = contract(%0 * %1@(64:64, 64:1) [128x64x64])
+  %3 : [64] = input[2]
+  %4 : [128,64] = input[3]
+  %5 : [128,64] = fused_ew([%4, %2, %3@(128:0, 64:1)], let t0 = (1.0f / (1.0f + exp((-(a1 + a2))))) in ((t0 - a0) * (t0 * (1.0f - t0))))
+
+MemoryPlan (scratch_slots=1, slot_sizes=[8192], copy_out=False):
+  %0 -> LocInput 0
+  %1 -> LocInput 1
+  %2 -> LocScratch 0
+  %3 -> LocInput 2
+  %4 -> LocInput 3
+  %5 -> LocOutput 0
+```
+
+Notice how `transpose` folds directly into the BLAS `contract` view (`%1@(64:64, 64:1)`), `broadcastRow` folds directly into the fused elementwise kernel (`%3@(128:0, 64:1)`), and local ANF CSE shares `t0 = sigmoid(z)` across both `(sigmoid(z) - y)` and `sigmoid'(z)` so `exp()` is computed only once.
+
+</details>
 
 ---
 
