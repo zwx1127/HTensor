@@ -279,28 +279,47 @@ cabal run HTensor-bench
 
 ### Benchmark Results
 
-Measured with `cabal run HTensor-bench` in default `balanced` math mode on:
+Measured via `cabal run HTensor-bench` in default `balanced` math mode on:
 - **CPU**: Intel Core i5-12490F (6C / 12T) · GCC 16.2.0 (OpenBLAS + OpenMP)
 - **GPU**: NVIDIA GeForce RTX 5080 (Driver 610.88) · CUDA 12.8 (`nvcc` + cuBLAS)
 - **Runtime**: GHC 9.6.7 · Windows x86_64
 
-#### CPU Backend (C99 + OpenMP/SIMD + OpenBLAS)
+> **Methodology & Transparency:**
+> - **Timing**: Monotonic nanosecond clock (`GHC.Clock.getMonotonicTimeNSec`), adaptive warmup (≥ 150 ms), 9 independent timed batches (~40 ms each), reporting **median** and **IQR** (`Q3 − Q1`).
+> - **CUDA Sync**: `runDeviceInto` calls `cudaStreamSynchronize` on every iteration (measuring per-step latency); `runDeviceIntoAsync + syncPlan` batches launches on the plan stream with `syncPlan` strictly inside the timed window (measuring steady-state GPU throughput).
+> - **Correctness**: Fused vs. unfused and E-Graph vs. strict outputs are numerically verified before timing (`maxDiff < 1e-12` for fusion; identical `loss = 4.0910` across CPU & CUDA MLP AD steps).
+> - **Attribution**: GEMM contractions lower directly to OpenBLAS (CPU) / cuBLAS (CUDA); HTensor's contribution is compile-time shape safety, zero-copy layout views, kernel fusion, E-Graph rewrites, single-plan AD, and low-overhead FFI dispatch.
+> - **Compile vs. Execution Latency**: Tables below measure steady-state execution of pre-compiled `Plan`s. For the 2-layer MLP AD plan (`45 -> 20..22` nodes), cold JIT compilation takes **~321 ms** (CPU GCC) / **~1.83 s** (CUDA NVCC), warm XDG disk cache loading takes **~2.4 ms**, and in-process cache hits take **~1.2 ms**.
 
-| Workload | `run` (fresh output) | `runInto` (`MTensor`, zero-alloc) | Peak Throughput (`runInto`) |
-| --- | ---: | ---: | ---: |
-| GEMM + Transpose (`128×128`, `Float`) | 0.0925 ms | 0.0806 ms | **52.0 GFLOPS** |
-| GEMM + Transpose (`512×512`, `Float`) | 0.7255 ms | 0.5301 ms | **506.4 GFLOPS** |
-| GEMM + Transpose (`1024×1024`, `Float`) | 5.0007 ms | 4.6713 ms | **459.7 GFLOPS** |
-| Fused 5-op Elementwise (`1024×1024`, `Double`, 32 MB) | 2.2109 ms | 1.4009 ms | **24.0 GB/s** |
-| Neural Forward + Error Grad (`128×64 → 64`, `Float`) | 0.1020 ms | 0.0943 ms | — |
+#### 1. Compiler Optimizations (Kernel Fusion & E-Graph Rewrites)
 
-#### CUDA Backend (NVCC + cuBLAS + Fused Kernels)
+| Optimization Benchmark | Backend | Baseline | HTensor Optimized | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| **Kernel Fusion**: 5-op chain (`1024×1024` `Double`, 32 MB logical I/O) | CPU | 4.1034 ms (8.2 GB/s, 5 plans) | **1.4031 ms** (IQR 0.05 ms · **23.9 GB/s**, 0 scratch) | **2.92×** |
+| **Kernel Fusion**: 5-op chain (`4096×2048` `Double`, 256 MB > 64 MB L2) | CUDA | 1.2846 ms (209.0 GB/s, 5 plans) | **0.5278 ms** sync / **0.5181 ms** async (**518.2 GB/s**) | **2.43× / 2.48×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`1024×1024×16` `Float`) | CPU | 4.3254 ms (`strict`, 2.18 GFLOPs) | **0.3930 ms** (`balanced`, 0.07 GFLOPs) | **11.01×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`2048×2048×16` `Float`) | CUDA | 0.4995 ms sync / 0.4812 ms async | **0.0547 ms** sync / **0.0450 ms** async | **9.14× / 10.68×** |
 
-| Workload | `runInto` (H2D + GPU + D2H) | `runDeviceInto` (GPU-resident) | Peak Throughput (GPU-resident) |
-| --- | ---: | ---: | ---: |
-| GEMM + Transpose (`512×512`, `Float`) | 0.4301 ms (624.2 GFLOPS) | 0.0370 ms | **7,255.7 GFLOPS** |
-| GEMM + Transpose (`1024×1024`, `Float`) | 1.4312 ms (1,500.5 GFLOPS) | 0.0777 ms | **27,640.8 GFLOPS (27.6 TFLOPS)** |
-| Fused 5-op Elementwise (`1024×1024`, `Double`, 32 MB) | 4.5110 ms (7.4 GB/s) | 0.0730 ms | **459.6 GB/s** |
+#### 2. End-to-End Single-Plan Reverse-Mode AD (`valAndGrad4`: Forward + Loss + Backward + SGD)
+
+| 2-Layer MLP (`tanh` + MSE + SGD) | Backend | Graph Optimization | Median Step Latency (IQR) | Throughput |
+| --- | --- | --- | ---: | ---: |
+| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | `45 → 22` nodes, `11 → 6` scratch | 0.5872 ms (0.0089 ms) | **218k samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CUDA (GPU sync / async) | `45 → 20` nodes, `9 → 6` scratch | 0.1678 ms / **0.1606 ms** (0.0130 ms) | **797k samples/s** |
+| `512×256 → 512 → 64` (`Float`) | CUDA (GPU sync / async) | `45 → 20` nodes, `9 → 6` scratch | 0.1484 ms / **0.1481 ms** (0.0044 ms) | **3.46M samples/s** |
+
+#### 3. Zero-Copy Layout Algebra & BLAS / cuBLAS Throughput (`Float`)
+
+| Workload | Backend & Mode | Median Latency (IQR) | Throughput |
+| --- | --- | ---: | ---: |
+| GEMM + Transpose (`512×512`) | CPU `run` / `runInto` | 0.8246 ms / **0.5363 ms** (0.052 ms) | 325.5 / **500.6 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CPU `run` / `runInto` | 5.9320 ms / **3.7713 ms** (0.693 ms) | 362.0 / **569.4 GFLOPS** |
+| `slice2D` GEMM (`512×512` in `640×640`, 0 scratch) | CPU `runInto` | 0.7435 ms (0.214 ms) | **361.0 GFLOPS** |
+| `batchedMatmul` + `permute` (`128×128×16`) | CPU `runInto` | 0.2047 ms (0.008 ms) | **327.8 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CUDA `H2D+GPU+D2H` / `GPU sync` / `pipelined` | 1.6940 ms / 0.0792 ms / **0.0687 ms** | 1.27 / 27.1 / **31.3 TFLOPS** |
+| GEMM + Transpose (`2048×2048`) | CUDA `GPU sync` / `pipelined` | 0.4525 ms / **0.4491 ms** (0.005 ms) | 38.0 / **38.3 TFLOPS** |
+| GEMM + Transpose (`4096×4096`) | CUDA `GPU sync` / `pipelined` | 3.5314 ms / **3.5350 ms** (0.042 ms) | **38.9 TFLOPS** |
+| `batchedMatmul` + `permute` (`256×256×16`) | CUDA `GPU sync` / `pipelined` | 0.0411 ms / **0.0310 ms** (0.0003 ms) | 13.1 / **17.3 TFLOPS** |
 
 <details>
 <summary>Sample <code>prettyOptReport</code> output (Neural Forward + Error Grad: 12 nodes → 6 nodes, 1 scratch slot)</summary>
