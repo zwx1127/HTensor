@@ -296,15 +296,15 @@ adAccum target contrib = do
           (OpMapReduce [ViewRef prev lay, ViewRef contrib lay] (scalarBlock (SAdd (SArg 0) (SArg 1))) Nothing)
       modify' (\s -> s {adAdjs = IM.insert target summed (adAdjs s)})
 
--- | Exact algebraic adjoint (pullback) of a 'Layout' view morphism.
+-- | Exact algebraic adjoint (pullback) of an 'IndexLayout' view morphism.
 -- Handles identity, reshape, scalar/row/col/N-D broadcast, transpose, N-D permute,
 -- reduceAxisLayout, and any composition thereof in one unified rule.
-pullbackLayoutInto :: NodeId -> Layout -> [Int] -> NodeId -> State ADState ()
+pullbackLayoutInto :: NodeId -> IndexLayout -> [Int] -> NodeId -> State ADState ()
 pullbackLayoutInto srcId layRaw outDims adjOut = do
   srcDims <- adDimsOf srcId
   let srcSz = product srcDims
       outSz = product outDims
-      lay@(Layout off ms) = normalizeLayout layRaw
+      lay@(IndexLayout off ms) = normalizeLayout layRaw
   when (srcSz > 0) $
     if outSz == 0
       then return ()
@@ -334,18 +334,18 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                           sortBy
                             (comparing (modeStride . fst))
                             [(m, os) | (m, os) <- tagged, modeStride m > 0]
-                        posPhysical = normalizeLayout (Layout 0 (map fst posModes))
+                        posPhysical = normalizeLayout (IndexLayout 0 (map fst posModes))
                         isSurjectiveBijection =
                           if srcSz == 1
                             then null posModes
-                            else posPhysical == Layout 0 [Mode srcSz 1]
+                            else posPhysical == IndexLayout 0 [Mode srcSz 1]
                     if isSurjectiveBijection
                       then do
                         let redLen = product (map fst zeroModes)
                             pullModes =
                               [Mode d os | (d, os) <- zeroModes]
                                 ++ [Mode (modeExtent m) os | (m, os) <- posModes]
-                            pullLay = normalizeLayout (Layout 0 pullModes)
+                            pullLay = normalizeLayout (IndexLayout 0 pullModes)
                         contrib <-
                           if redLen == 1
                             then adEmit srcDims (OpView (ViewRef adjOut pullLay))
@@ -429,7 +429,7 @@ differentiateGraph fwdG paramSlots mSeedSlot =
           OpMapReduce _ _ (Just (ReduceSpec _ 0)) -> return ()
           OpMapReduce xs blk (Just (ReduceSpec rop rlen)) -> do
             let iterDims = rlen : outDims
-                bcastLay = normalizeLayout (Layout 0 [Mode rlen 0, Mode outSz 1])
+                bcastLay = normalizeLayout (IndexLayout 0 [Mode rlen 0, Mode outSz 1])
                 bcastAdjRef = ViewRef adjOut bcastLay
             -- Compute per-iteration upstream adjoint dVal (shape: rlen : outDims):
             --   RedSum: dVal = adjOut[o]

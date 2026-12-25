@@ -270,10 +270,10 @@ runNMultiInto ::
   (Backend b, HostOutputs out, Storable e) =>
   Plan b ins out e ->
   [SomeTensorS e] ->
-  MutOut out e ->
+  MHostOut out e ->
   IO ()
 runNMultiInto p inputs mutOut =
-  withMutOutputs (Proxy @out) mutOut $ \lenPtrs -> do
+  withMHostOutputs (Proxy @out) mutOut $ \lenPtrs -> do
     let expectedSzs = planOutputSizes p
     unless (length lenPtrs == length expectedSzs) $
       error $
@@ -299,7 +299,7 @@ type family RunFn (ins :: [Type]) out e :: Type where
   RunFn (s ': ss) out e = Tensor S s e -> RunFn ss out e
 
 type family RunIntoFn (ins :: [Type]) out e :: Type where
-  RunIntoFn '[] out e = MutOut out e -> IO ()
+  RunIntoFn '[] out e = MHostOut out e -> IO ()
   RunIntoFn (s ': ss) out e = Tensor S s e -> RunIntoFn ss out e
 
 popPlanInput :: Plan b (s ': ss) out e -> Plan b ss out e

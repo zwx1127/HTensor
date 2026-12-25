@@ -319,10 +319,10 @@ instance TensorScalar Int where
 
 type NodeId = Int
 
--- | A tensor edge referencing a producer node through a zero-copy 'Layout'.
+-- | A tensor edge referencing a producer node through a zero-copy 'IndexLayout'.
 data ViewRef = ViewRef
   { vrNode :: !NodeId,
-    vrLayout :: !Layout
+    vrLayout :: !IndexLayout
   }
   deriving (Eq, Ord, Show)
 

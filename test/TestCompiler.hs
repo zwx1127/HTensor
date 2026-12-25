@@ -238,8 +238,12 @@ testCompiler = do
       statsScratchSlots stats `shouldSatisfy` (< statsNaiveScratchSlots stats)
       length (mpSlotSizes plan) `shouldSatisfy` (<= 2)
 
-    it "verifies Layout algebra composition laws exhaustively against evalLayout" $ do
-      let checkCompose label inner outer =
+    it "verifies IndexLayout algebra composition laws exhaustively against evalLayout" $ do
+      -- Verify Data.Tensor.Source.Layout and Data.Tensor.Compiler.Layout.IndexLayout coexist cleanly
+      let _srcOrder :: Layout
+          _srcOrder = RowMajor
+          checkCompose :: String -> IndexLayout -> IndexLayout -> Expectation
+          checkCompose label inner outer =
             case composeLayout inner outer of
               Nothing -> expectationFailure (label ++ ": expected Just composition")
               Just comp ->
@@ -952,7 +956,7 @@ testCompiler = do
       gotDot <- compute (rv (constTensor v) |⋅| cv (constTensor v2))
       abs (gotDot ! Z - refDot) `shouldSatisfy` (<= 1e-10)
 
-    it "matches oracle on unified Layout views, Map-View-Reduce, axis reductions, epilogue GEMM, outer products, slice2D GEMM, and bmm (CPU)" $ do
+    it "matches oracle on unified IndexLayout views, Map-View-Reduce, axis reductions, epilogue GEMM, outer products, slice2D GEMM, and batchedMatmul (CPU)" $ do
       -- Fused transpose + elementwise + slice2D + permute
       let a46 :: Matrix S 4 6 Double
           a46 = generate (\(i :. j :. Z) -> fromIntegral (i * 6 + j + 1) * 0.25)
@@ -1045,7 +1049,7 @@ testCompiler = do
       compute ((cv (constTensor u6) |*| rv (constTensor v4)) |+| constTensor b64) >>= \g ->
         shouldMatchS 1e-12 g refOuter
 
-      -- Strided-batched MatMul (bmm) including per-batch transpose via permute @[1, 0, 2]
+      -- Strided-batched MatMul (batchedMatmul) including per-batch transpose via permute @[1, 0, 2]
       let ba :: BatchedMatrix S 16 12 4 Double
           ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 3 + b * 7)) * 0.4)
           bbT :: BatchedMatrix S 14 12 4 Double
@@ -1055,7 +1059,7 @@ testCompiler = do
             generate $ \(i :. j :. b :. Z) ->
               sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
       planBmm <- compile $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
-        bmm x (permute @'[1, 0, 2] y)
+        batchedMatmul x (permute @'[1, 0, 2] y)
       run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
 
     it "supports multi-output tuple Plans (run & runInto) sharing forward intermediates with zero redundant work (CPU)" $ do
@@ -1171,7 +1175,7 @@ testCompiler = do
          in (l, wE |-| (0.1 .*| dw))
       any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes (cpGraph pSimpleGrad)) `shouldBe` False
 
-      -- 4. VJP + Batched MatMul (bmm) + permute + expandAxis AD
+      -- 4. VJP + Batched MatMul (batchedMatmul) + permute + expandAxis AD
       let ba :: BatchedMatrix S 4 3 2 Double
           ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 2 + b * 5 + 1)) * 0.5)
           bb :: BatchedMatrix S 5 3 2 Double
@@ -1179,7 +1183,7 @@ testCompiler = do
           cot :: BatchedMatrix S 4 5 2 Double
           cot = generate (\(i :. j :. b :. Z) -> fromIntegral (i - j + b + 1) * 0.1)
           bmmFn :: BatchedMatrix E 4 3 2 Double -> BatchedMatrix E 5 3 2 Double -> BatchedMatrix E 4 5 2 Double
-          bmmFn aE bE = bmm aE (permute @'[1, 0, 2] bE)
+          bmmFn aE bE = batchedMatmul aE (permute @'[1, 0, 2] bE)
       pVjp <- compile $ \aE bE dE -> vjp (\a' -> bmmFn a' bE) aE dE
       pBmmScalar <- compile $ \aE bE dE -> sumAll (bmmFn aE bE |⊙| dE)
       (bmmOut, bmmDA) <- run pVjp ba bb cot
@@ -1664,7 +1668,7 @@ testCompiler = do
         rClone <- run plan2 a0 b0
         shouldMatchS 1e-5 rClone (head expected)
 
-    it "matches oracle on unified Layout views, Map-View-Reduce, axis reductions, epilogue GEMM, slice2D GEMM, and bmm on CUDA" $
+    it "matches oracle on unified IndexLayout views, Map-View-Reduce, axis reductions, epilogue GEMM, slice2D GEMM, and batchedMatmul on CUDA" $
       requireCUDA $ do
         -- Zero-copy slice2D directly into cuBLAS GEMM
         let bigA :: Matrix S 28 24 Double
@@ -1721,7 +1725,7 @@ testCompiler = do
           (x1 |*| y1) |+| (x2 |*| y2)
         run planSumGemm subA subB subA subB >>= \g -> shouldMatchS 1e-10 g refSumGemm
 
-        -- Strided-batched cuBLAS bmm (Double & Int64) with per-batch transpose via permute @[1, 0, 2]
+        -- Strided-batched cuBLAS batchedMatmul (Double & Int64) with per-batch transpose via permute @[1, 0, 2]
         let ba :: BatchedMatrix S 16 12 4 Double
             ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 3 + b * 7)) * 0.4)
             bbT :: BatchedMatrix S 14 12 4 Double
@@ -1731,7 +1735,7 @@ testCompiler = do
               generate $ \(i :. j :. b :. Z) ->
                 sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
         planBmm <- compileOn @CUDA $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
-          bmm x (permute @'[1, 0, 2] y)
+          batchedMatmul x (permute @'[1, 0, 2] y)
         run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
 
         let baI :: BatchedMatrix S 12 10 3 Int
@@ -1743,7 +1747,7 @@ testCompiler = do
               generate $ \(i :. j :. b :. Z) ->
                 sum [(baI ! (i :. k :. b :. Z)) * (bbI ! (k :. j :. b :. Z)) | k <- [0 .. 9]]
         planBmmI <- compileOn @CUDA $ \(x :: BatchedMatrix E 12 10 3 Int) (y :: BatchedMatrix E 10 8 3 Int) ->
-          bmm x y
+          batchedMatmul x y
         run planBmmI baI bbI >>= \g -> shouldMatchS 0 g refBmmI
 
     it "supports multi-output Plans (host & GPU-resident Tensor D) and fused whole-step Symbolic AD on CUDA" $

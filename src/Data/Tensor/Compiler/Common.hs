@@ -279,9 +279,9 @@ instance
 -- | Host output tree marshalling for single shapes ('Z', @d >< sh@) and arbitrary nested tuples.
 class HostOutputs out where
   type HostOut out e :: Type
-  type MutOut out e :: Type
+  type MHostOut out e :: Type
   withAllocHostOutputs :: (Storable e) => Proxy out -> ([Ptr e] -> IO ()) -> IO (HostOut out e)
-  withMutOutputs :: (Storable e) => Proxy out -> MutOut out e -> ([(Int, Ptr e)] -> IO ()) -> IO ()
+  withMHostOutputs :: (Storable e) => Proxy out -> MHostOut out e -> ([(Int, Ptr e)] -> IO ()) -> IO ()
 
 allocSingleHost :: forall sh e. (Shape sh, Storable e) => ([Ptr e] -> IO ()) -> IO (Tensor S sh e)
 allocSingleHost action = do
@@ -290,25 +290,25 @@ allocSingleHost action = do
   v <- VS.unsafeFreeze mv
   return (TStorable @sh v)
 
-withSingleMut :: (Storable e) => MTensor sh e -> ([(Int, Ptr e)] -> IO ()) -> IO ()
-withSingleMut (MTensor mv) cont =
+withSingleMHost :: (Storable e) => MTensor sh e -> ([(Int, Ptr e)] -> IO ()) -> IO ()
+withSingleMHost (MTensor mv) cont =
   VSM.unsafeWith mv $ \p -> cont [(VSM.length mv, p)]
 
 instance HostOutputs Z where
   type HostOut Z e = Tensor S Z e
-  type MutOut Z e = MTensor Z e
+  type MHostOut Z e = MTensor Z e
   withAllocHostOutputs _ = allocSingleHost @Z
-  withMutOutputs _ = withSingleMut
+  withMHostOutputs _ = withSingleMHost
 
 instance (KnownNat d, Shape sh) => HostOutputs (d >< sh) where
   type HostOut (d >< sh) e = Tensor S (d >< sh) e
-  type MutOut (d >< sh) e = MTensor (d >< sh) e
+  type MHostOut (d >< sh) e = MTensor (d >< sh) e
   withAllocHostOutputs _ = allocSingleHost @(d >< sh)
-  withMutOutputs _ = withSingleMut
+  withMHostOutputs _ = withSingleMHost
 
 instance (HostOutputs a, HostOutputs b) => HostOutputs (a, b) where
   type HostOut (a, b) e = (HostOut a e, HostOut b e)
-  type MutOut (a, b) e = (MutOut a e, MutOut b e)
+  type MHostOut (a, b) e = (MHostOut a e, MHostOut b e)
   withAllocHostOutputs _ action = do
     -- Allocate b inside a's pointer callback so both buffers are live simultaneously
     resRef <- newEmptyRes
@@ -317,36 +317,36 @@ instance (HostOutputs a, HostOutputs b) => HostOutputs (a, b) where
       writeRes resRef bVal
     bVal <- readRes resRef
     return (aVal, bVal)
-  withMutOutputs _ (ma, mb) cont =
-    withMutOutputs (Proxy @a) ma $ \psA ->
-      withMutOutputs (Proxy @b) mb $ \psB -> cont (psA ++ psB)
+  withMHostOutputs _ (ma, mb) cont =
+    withMHostOutputs (Proxy @a) ma $ \psA ->
+      withMHostOutputs (Proxy @b) mb $ \psB -> cont (psA ++ psB)
 
 instance (HostOutputs a, HostOutputs b, HostOutputs c) => HostOutputs (a, b, c) where
   type HostOut (a, b, c) e = (HostOut a e, HostOut b e, HostOut c e)
-  type MutOut (a, b, c) e = (MutOut a e, MutOut b e, MutOut c e)
+  type MHostOut (a, b, c) e = (MHostOut a e, MHostOut b e, MHostOut c e)
   withAllocHostOutputs _ action = do
     (aVal, (bVal, cVal)) <- withAllocHostOutputs (Proxy @(a, (b, c))) action
     return (aVal, bVal, cVal)
-  withMutOutputs _ (ma, mb, mc) cont =
-    withMutOutputs (Proxy @(a, (b, c))) (ma, (mb, mc)) cont
+  withMHostOutputs _ (ma, mb, mc) cont =
+    withMHostOutputs (Proxy @(a, (b, c))) (ma, (mb, mc)) cont
 
 instance (HostOutputs a, HostOutputs b, HostOutputs c, HostOutputs d) => HostOutputs (a, b, c, d) where
   type HostOut (a, b, c, d) e = (HostOut a e, HostOut b e, HostOut c e, HostOut d e)
-  type MutOut (a, b, c, d) e = (MutOut a e, MutOut b e, MutOut c e, MutOut d e)
+  type MHostOut (a, b, c, d) e = (MHostOut a e, MHostOut b e, MHostOut c e, MHostOut d e)
   withAllocHostOutputs _ action = do
     ((aVal, bVal), (cVal, dVal)) <- withAllocHostOutputs (Proxy @((a, b), (c, d))) action
     return (aVal, bVal, cVal, dVal)
-  withMutOutputs _ (ma, mb, mc, md) cont =
-    withMutOutputs (Proxy @((a, b), (c, d))) ((ma, mb), (mc, md)) cont
+  withMHostOutputs _ (ma, mb, mc, md) cont =
+    withMHostOutputs (Proxy @((a, b), (c, d))) ((ma, mb), (mc, md)) cont
 
 instance (HostOutputs a, HostOutputs b, HostOutputs c, HostOutputs d, HostOutputs g) => HostOutputs (a, b, c, d, g) where
   type HostOut (a, b, c, d, g) e = (HostOut a e, HostOut b e, HostOut c e, HostOut d e, HostOut g e)
-  type MutOut (a, b, c, d, g) e = (MutOut a e, MutOut b e, MutOut c e, MutOut d e, MutOut g e)
+  type MHostOut (a, b, c, d, g) e = (MHostOut a e, MHostOut b e, MHostOut c e, MHostOut d e, MHostOut g e)
   withAllocHostOutputs _ action = do
     ((aVal, bVal), (cVal, (dVal, gVal))) <- withAllocHostOutputs (Proxy @((a, b), (c, (d, g)))) action
     return (aVal, bVal, cVal, dVal, gVal)
-  withMutOutputs _ (ma, mb, mc, md, mg) cont =
-    withMutOutputs (Proxy @((a, b), (c, (d, g)))) ((ma, mb), (mc, (md, mg))) cont
+  withMHostOutputs _ (ma, mb, mc, md, mg) cont =
+    withMHostOutputs (Proxy @((a, b), (c, (d, g)))) ((ma, mb), (mc, (md, mg))) cont
 
 newEmptyRes :: IO (IORef (Maybe a))
 newEmptyRes = newIORef Nothing

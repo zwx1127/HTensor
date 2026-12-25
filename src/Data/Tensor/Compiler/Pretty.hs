@@ -55,16 +55,16 @@ prettyScalarBlock (ScalarBlock bs res) =
     ++ " in "
     ++ prettyScalar res
 
-prettyLayout :: Layout -> String
+prettyLayout :: IndexLayout -> String
 prettyLayout lay =
-  let Layout off ms = normalizeLayout lay
+  let IndexLayout off ms = normalizeLayout lay
       offStr = if off == 0 then "" else "+" ++ show off
       modesStr = "(" ++ intercalate ", " [show d ++ ":" ++ show s | Mode d s <- ms] ++ ")"
    in offStr ++ modesStr
 
 prettyViewRef :: ViewRef -> String
 prettyViewRef (ViewRef nid lay) =
-  let Layout off ms = normalizeLayout lay
+  let IndexLayout off ms = normalizeLayout lay
    in case (off, ms) of
         (0, []) -> "%" ++ show nid
         (0, [Mode _ 1]) -> "%" ++ show nid

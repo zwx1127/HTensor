@@ -20,7 +20,7 @@ module Data.Tensor.Symbolic
     lit,
     maxScalar,
     minScalar,
-    selectPos,
+    selectPosScalar,
     relu,
     input,
     input0,
@@ -68,7 +68,7 @@ module Data.Tensor.Symbolic
     hadamard,
     matdiv,
     matmul,
-    bmm,
+    batchedMatmul,
     dot,
     trace,
     normSq,
@@ -97,10 +97,10 @@ maxScalar = EMax
 minScalar :: Exp e -> Exp e -> Exp e
 minScalar = EMin
 
--- | Branchless positive selector: @selectPos c a b@ evaluates to @a@ when @c > 0@, else @b@.
-{-# INLINE selectPos #-}
-selectPos :: Exp e -> Exp e -> Exp e -> Exp e
-selectPos = ESelectPos
+-- | Branchless positive selector: @selectPosScalar c a b@ evaluates to @a@ when @c > 0@, else @b@.
+{-# INLINE selectPosScalar #-}
+selectPosScalar :: Exp e -> Exp e -> Exp e -> Exp e
+selectPosScalar = ESelectPos
 
 -- | Rectified linear unit: @relu x = maxScalar x 0@.
 {-# INLINE relu #-}
@@ -376,9 +376,9 @@ matmul :: (KnownNat m, KnownNat p, KnownNat n) => Matrix E m p e -> Matrix E p n
 matmul = EMatMul
 
 -- | Column-major strided-batched matrix multiplication: @(m x p x b) * (p x n x b) -> (m x n x b)@.
-{-# INLINE bmm #-}
-bmm :: (KnownNat m, KnownNat p, KnownNat n, KnownNat b) => BatchedMatrix E m p b e -> BatchedMatrix E p n b e -> BatchedMatrix E m n b e
-bmm = EBatchedMatMul
+{-# INLINE batchedMatmul #-}
+batchedMatmul :: (KnownNat m, KnownNat p, KnownNat n, KnownNat b) => BatchedMatrix E m p b e -> BatchedMatrix E p n b e -> BatchedMatrix E m n b e
+batchedMatmul = EBatchedMatMul
 
 {-# INLINE (|⋅|) #-}
 (|⋅|) :: (KnownNat m, Num e) => RVector E m e -> CVector E m e -> Scalar E e
