@@ -1,47 +1,209 @@
-{-# LANGUAGE MonoLocalBinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 
-module Data.Tensor.Eval where
+module Data.Tensor.Eval
+  ( -- * Compilation Semantics & Configuration
+    TensorScalar,
+    MathFlags (..),
+    strictMath,
+    balancedMath,
+    fastMath,
+    CompileConfig (..),
+    strictConfig,
+    balancedConfig,
+    fastConfig,
+    defaultConfig,
+    withMath,
+    envConfig,
 
-import Data.Tensor.Eval.Load
-import Data.Tensor.Eval.Target
-import Data.Tensor.Shape
+    -- * Unified Multi-Backend Compilation & Execution
+    Backend,
+    CPU,
+    CUDA,
+    Plan,
+    CompiledPlan,
+    planGraph,
+    planMemoryPlan,
+    planStats,
+    planSource,
+    planOutputSize,
+    planOutputSizes,
+    cpGraph,
+    cpMemoryPlan,
+    cpOptStats,
+    cpSourceC,
+    cpOutputSize,
+    SomeTensorS (..),
+    SymbolicOutputs (..),
+    Compilable (..),
+    HostOutputs (..),
+    Runnable (..),
+    RunFn,
+    RunIntoFn,
+    compile,
+    compileWith,
+    compileOn,
+    compileOnWith,
+    compileRaw,
+    compileRawWith,
+    compileRawOn,
+    compileRawOnWith,
+    run,
+    runInto,
+    runN,
+    runNInto,
+    runNIntoPtr,
+    runNIntoPtrs,
+    runNMulti,
+    runNMultiInto,
+    compute,
+    computeWith,
+    computeOn,
+    computeOnWith,
+    clonePlan,
+
+    -- * Host Mutable Buffers
+    MTensor (..),
+    MMatrix,
+    MVector,
+    newTensor,
+    freeze,
+    unsafeFreeze,
+
+    -- * CUDA Device Queries & GPU-Resident Tensors (Tensor D / MDTensor)
+    cudaAvailable,
+    cudaDeviceCount,
+    D,
+    MDTensor,
+    MDMatrix,
+    MDVector,
+    SomeDeviceTensor (..),
+    newDeviceTensor,
+    freezeDevice,
+    unsafeFreezeDevice,
+    toDevice,
+    fromDevice,
+    copyToDevice,
+    copyFromDevice,
+    freeDevice,
+    freeMDevice,
+    DeviceOutputs (..),
+    DeviceRunnable (..),
+    DeviceRunFn,
+    DeviceRunIntoFn,
+    runDevice,
+    runDeviceInto,
+    runDeviceIntoAsync,
+    runDeviceN,
+    runDeviceNInto,
+    runDeviceNIntoAsync,
+    runDeviceNMulti,
+    runDeviceNMultiInto,
+    runDeviceNMultiIntoAsync,
+    syncPlan,
+
+    -- * Storage Conversion
+    copy,
+  )
+where
+
+import Data.Tensor.Compiler.Backend
+  ( Backend,
+    Compilable (..),
+    HostOutputs (..),
+    Plan,
+    RunFn,
+    RunIntoFn,
+    Runnable (..),
+    SomeTensorS (..),
+    SymbolicOutputs (..),
+    clonePlan,
+    compileOn,
+    compileOnWith,
+    compileRawOn,
+    compileRawOnWith,
+    computeOn,
+    computeOnWith,
+    envConfig,
+    planGraph,
+    planMemoryPlan,
+    planOutputSize,
+    planOutputSizes,
+    planSource,
+    planStats,
+    run,
+    runInto,
+    runN,
+    runNInto,
+    runNIntoPtr,
+    runNIntoPtrs,
+    runNMulti,
+    runNMultiInto,
+  )
+import Data.Tensor.Compiler.CPU
+  ( CPU,
+    CompiledPlan,
+    compile,
+    compileRaw,
+    compileRawWith,
+    compileWith,
+    compute,
+    computeWith,
+    cpGraph,
+    cpMemoryPlan,
+    cpOptStats,
+    cpOutputSize,
+    cpSourceC,
+  )
+import Data.Tensor.Compiler.CUDA
+  ( CUDA,
+    D,
+    DeviceOutputs (..),
+    DeviceRunFn,
+    DeviceRunIntoFn,
+    DeviceRunnable (..),
+    MDMatrix,
+    MDTensor,
+    MDVector,
+    SomeDeviceTensor (..),
+    copyFromDevice,
+    copyToDevice,
+    cudaAvailable,
+    cudaDeviceCount,
+    freeDevice,
+    freeMDevice,
+    freezeDevice,
+    fromDevice,
+    newDeviceTensor,
+    runDevice,
+    runDeviceInto,
+    runDeviceIntoAsync,
+    runDeviceN,
+    runDeviceNInto,
+    runDeviceNIntoAsync,
+    runDeviceNMulti,
+    runDeviceNMultiInto,
+    runDeviceNMultiIntoAsync,
+    syncPlan,
+    toDevice,
+    unsafeFreezeDevice,
+  )
+import Data.Tensor.Compiler.IR
+  ( CompileConfig (..),
+    MathFlags (..),
+    TensorScalar,
+    balancedConfig,
+    balancedMath,
+    defaultConfig,
+    fastConfig,
+    fastMath,
+    strictConfig,
+    strictMath,
+    withMath,
+  )
+import Data.Tensor.Shape (Shape)
 import Data.Tensor.Source
-import Data.Tensor.Source.Delay
-import System.IO.Unsafe
+import Data.Tensor.Source.Storable
 
-{-# INLINE [4] now #-}
-now :: (Shape sh, Source r e, Monad m) => Tensor r sh e -> m (Tensor r sh e)
-now arr = do
-  arr `seqTensor` return ()
-  return arr
-
-{-# INLINE [4] suspendedComputeP #-}
-suspendedComputeP :: (Load r1 sh e, Target r2 e) => Tensor r1 sh e -> Tensor r2 sh e
-suspendedComputeP arr1 = arr1 `seqTensor` unsafePerformIO $ do
-  mvec2 <- new (size $ extent arr1)
-  loadP arr1 mvec2
-  unsafeFreeze mvec2
-
-{-# INLINE [4] computeP #-}
-computeP :: (Load r1 sh e, Target r2 e, Source r2 e, Monad m) => Tensor r1 sh e -> m (Tensor r2 sh e)
-computeP arr = now $ suspendedComputeP arr
-
-{-# INLINE [4] computeS #-}
-computeS :: (Load r1 sh e, Target r2 e) => Tensor r1 sh e -> Tensor r2 sh e
-computeS arr1 = arr1 `seqTensor` unsafePerformIO $ do
-  mvec2 <- new (size $ extent arr1)
-  loadS arr1 mvec2
-  unsafeFreeze mvec2
-
-{-# INLINE [4] suspendedCopyP #-}
-suspendedCopyP :: (Source r1 e, Load D sh e, Target r2 e) => Tensor r1 sh e -> Tensor r2 sh e
-suspendedCopyP arr1 = suspendedComputeP $ delay arr1
-
-{-# INLINE [4] copyP #-}
-copyP :: (Source r1 e, Source r2 e, Load D sh e, Target r2 e, Monad m) => Tensor r1 sh e -> m (Tensor r2 sh e)
-copyP arr = now $ suspendedCopyP arr
-
-{-# INLINE [4] copyS #-}
-copyS :: (Source r1 e, Load D sh e, Target r2 e) => Tensor r1 sh e -> Tensor r2 sh e
-copyS arr1 = computeS $ delay arr1
+{-# INLINE copy #-}
+copy :: (Source r1 e, Source r2 e, Shape sh) => Tensor r1 sh e -> Tensor r2 sh e
+copy arr = generate (unsafeIndex arr)

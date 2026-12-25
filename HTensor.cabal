@@ -1,5 +1,5 @@
 name:                HTensor
-version:             0.1.0.0
+version:             0.2.0.0
 homepage:            https://github.com/zwx1127/HTensor
 license-file:        LICENSE
 author:              zwx85624374@gmail.com
@@ -17,34 +17,46 @@ source-repository head
 library
   hs-source-dirs:
       src
-  ghc-options: -Wall
+  ghc-options: -Wall -O2
   build-depends:
       base ==4.*
-      , hspec ==2.*
-      , vector >= 0.12 && < 0.13
-      , random
-      , transformers
+      , containers
+      , directory
+      , filepath
       , mtl
+      , process
+      , vector >= 0.12 && < 0.14
+  if os(windows)
+    build-depends:
+        Win32
+  else
+    build-depends:
+        unix
   exposed-modules:
-      Data.Tensor.Source,
       Data.Tensor.Shape,
-      Data.Tensor.Source.Vector,
+      Data.Tensor.Source,
+      Data.Tensor.Source.Storable,
       Data.Tensor.Source.Unbox,
-      Data.Tensor.Source.Delay,
-      Data.Tensor.Eval.Chunk,
-      Data.Tensor.Eval.Gang,
-      Data.Tensor.Eval.Load,
-      Data.Tensor.Eval.Target,
-      Data.Tensor.Eval.Reduce,
-      Data.Tensor.Linear.Base,
-      Data.Tensor.Linear.Par,
-      Data.Tensor.Linear.Seq,
-      Data.Tensor.Linear.Delay,
+      Data.Tensor.Source.Vector,
+      Data.Tensor.Symbolic,
+      Data.Tensor.AD,
       Data.Tensor.Eval,
-      Data.Tensor.Operators.Delay,
-      Data.Tensor.Operators.Par,
-      Data.Tensor.Operators.Seq
+      Data.Tensor.Linear,
+      Data.Tensor.Linear.Base,
+      Data.Tensor.Compiler,
+      Data.Tensor.Compiler.Layout,
+      Data.Tensor.Compiler.IR,
+      Data.Tensor.Compiler.EGraph,
+      Data.Tensor.Compiler.Optimize,
+      Data.Tensor.Compiler.Pretty,
+      Data.Tensor.Compiler.Backend,
+      Data.Tensor.Compiler.CPU,
+      Data.Tensor.Compiler.CUDA
   other-modules:
+      Data.Tensor.Compiler.Common,
+      Data.Tensor.Compiler.CUDA.Codegen,
+      Data.Tensor.Compiler.CUDA.Runtime,
+      Data.Tensor.Symbolic.Internal,
       Paths_HTensor
   default-language: Haskell2010
 
@@ -53,16 +65,18 @@ test-suite HTensor-test
   main-is: Main.hs
   hs-source-dirs:
       test
---   ghc-options: -Wall
+  ghc-options: -Wall -O2 -threaded -rtsopts -with-rtsopts=-N
   build-depends:
       base ==4.*
+    , containers
     , hspec ==2.*
-    , vector ==0.12.*
+    , vector >= 0.12 && < 0.14
     , random
     , transformers
     , mtl
     , HTensor
   other-modules:
+      TestCompiler,
       TestLR,
       TestBP,
       TestEF,
@@ -70,4 +84,15 @@ test-suite HTensor-test
       SVM,
       Paths_HTensor
   default-language: Haskell2010
-  build-tool-depends: hspec-discover:hspec-discover == 2.*
+
+executable HTensor-bench
+  main-is: Main.hs
+  hs-source-dirs:
+      bench
+  ghc-options: -Wall -O2 -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base ==4.*
+    , time
+    , vector >= 0.12 && < 0.14
+    , HTensor
+  default-language: Haskell2010
