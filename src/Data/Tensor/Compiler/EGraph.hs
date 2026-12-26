@@ -19,6 +19,7 @@ where
 
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.List (foldl', nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -112,6 +113,12 @@ opSelfCost cm dims op =
                 + flops * cmContractFlopWeight cm
                 + mem * cmMemoryElemWeight cm
                 + extraC
+        OpScatter _ ps ->
+          let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+              bgWrite = if covered >= product dims then 0.0 else sz
+              pieceElems = fromIntegral covered :: Double
+           in cmLaunchOverhead cm
+                + (bgWrite + 2.0 * pieceElems) * cmMemoryElemWeight cm
 
 -- | True DAG cost of a 'Graph' (every unique node counted once).
 graphDagCost :: CostModel -> Graph -> Double
@@ -304,7 +311,8 @@ defaultRewriteRules =
     ruleContractDistRight,
     ruleContractHoistScale,
     ruleContractTransposePush,
-    ruleReduceHoistScale
+    ruleReduceHoistScale,
+    ruleTraceProductToDot
   ]
 
 -- | @(A * B) * C -> A * (B * C)@ (matrix chain reassociation, guarded by @allowReassoc@).
@@ -651,6 +659,47 @@ ruleReduceHoistScale =
                 ]
     }
 
+-- | @trace(alpha * A * B) -> alpha * sumAll(A |⊙| B^T)@:
+-- reduces an @O(n^2 k)@ matrix multiply + diagonal trace to an @O(n k)@ fused
+-- dot product with zero intermediate matrix allocation.
+ruleTraceProductToDot :: RewriteRule
+ruleTraceProductToDot =
+  RewriteRule
+    { rrName = "trace-product-to-dot",
+      rrGuard = \mf dt -> dt == I64 || allowReassoc mf,
+      rrApply = \eg cid ->
+        case IM.lookup cid (egClasses eg) of
+          Nothing -> []
+          Just ec ->
+            [ \eg0 ->
+                let prodOp = SMul (SArg 0) (SArg 1)
+                    scOp =
+                      if isOneLit (ctAlpha cs)
+                        then prodOp
+                        else SMul (SLit (ctAlpha cs)) prodOp
+                    dotOp =
+                      OpMapReduce
+                        [ctA cs, ViewRef (vrNode (ctB cs)) bT]
+                        (scalarBlock scOp)
+                        (Just (ReduceSpec RedSum (n * k)))
+                    (newId, eg1) = egAdd (ENode dimsOut dotOp) eg0
+                 in snd (egUnion cid newId eg1)
+            | ENode dimsOut (OpMapReduce [ViewRef mmId diagLay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum n))) <- ecNodes ec,
+              null dimsOut,
+              n > 1,
+              normalizeLayout diagLay == diagLayout n,
+              Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
+              ENode _ (OpContract cs) <- ecNodes mmClass,
+              Nothing <- [ctC cs],
+              ctBatch cs == 1,
+              ctM cs == n,
+              ctN cs == n,
+              let k = ctK cs,
+              k > 0,
+              Just bT <- [composeLayout (vrLayout (ctB cs)) (transposeLayout k n)]
+            ]
+    }
+
 -- ============================================================================
 -- Saturation Loop & Acyclic Cost-Guided DAG Extraction
 -- ============================================================================
@@ -668,7 +717,9 @@ saturateAndExtract mf cm g =
         then (g, 0)
         else
           let bestMap = computeBestCosts cm egSat
-              extracted = extractGraph g egSat bestMap (map (egFind egSat) rootClasses)
+              roots = map (egFind egSat) rootClasses
+              refinedMap = refineDagChoices cm egSat roots bestMap
+              extracted = extractGraph g egSat refinedMap roots
               origCost = graphDagCost cm g
               newCost = graphDagCost cm extracted
            in if newCost + 1e-6 < origCost
@@ -738,6 +789,75 @@ computeBestCosts cm eg = go (IM.size (egClasses eg) + 1) IM.empty
                in case IM.lookup cid best of
                     Just (oldCost, _) | oldCost <= cost -> (best, chg)
                     _ -> (IM.insert cid (cost, en) best, True)
+
+-- | DAG-aware greedy refinement starting from the acyclic tree-cost optimum:
+-- evaluates true shared-node DAG cost (every shared e-class counted strictly once)
+-- and adopts any acyclic alternative e-node that strictly lowers total DAG cost.
+refineDagChoices :: CostModel -> EGraph -> [EClassId] -> IntMap (Double, ENode) -> IntMap (Double, ENode)
+refineDagChoices cm eg roots initChoice = go (6 :: Int) initChoice (evalChoiceDagCost initChoice)
+  where
+    go 0 choice _ = choice
+    go iter choice curCost =
+      let activeClasses = IS.toList (reachableClasses choice roots)
+          (choice', cost', improved) = foldl' tryImproveClass (choice, curCost, False) activeClasses
+       in if improved then go (iter - 1) choice' cost' else choice'
+
+    tryImproveClass (choice, bestCost, imp) cid =
+      case IM.lookup cid (egClasses eg) of
+        Nothing -> (choice, bestCost, imp)
+        Just ec
+          | length (ecNodes ec) <= 1 -> (choice, bestCost, imp)
+          | otherwise ->
+              foldl' (tryCandidate cid) (choice, bestCost, imp) (ecNodes ec)
+
+    tryCandidate cid (choice, bestCost, imp) cand@(ENode _ op) =
+      let deps = nub (map (egFind eg) (nodeInputs op))
+       in if all (`IM.member` choice) deps && not (reachesTarget choice cid deps)
+            then
+              let candChoice = IM.insert cid (0, cand) choice
+                  candCost = evalChoiceDagCost candChoice
+               in if candCost + 1e-6 < bestCost
+                    then (candChoice, candCost, True)
+                    else (choice, bestCost, imp)
+            else (choice, bestCost, imp)
+
+    reachableClasses choice = foldl' (visit choice) IS.empty
+    visit choice vis cid0 =
+      let cid = egFind eg cid0
+       in if IS.member cid vis
+            then vis
+            else
+              let vis' = IS.insert cid vis
+               in case IM.lookup cid choice of
+                    Nothing -> vis'
+                    Just (_, ENode _ op) ->
+                      foldl' (visit choice) vis' (nodeInputs op)
+
+    reachesTarget choice target = goReach IS.empty
+      where
+        goReach _ [] = False
+        goReach vis (c0 : cs) =
+          let c = egFind eg c0
+           in if c == target
+                then True
+                else
+                  if IS.member c vis
+                    then goReach vis cs
+                    else case IM.lookup c choice of
+                      Nothing -> goReach (IS.insert c vis) cs
+                      Just (_, ENode _ op) ->
+                        goReach (IS.insert c vis) (nodeInputs op ++ cs)
+
+    evalChoiceDagCost choice =
+      let active = reachableClasses choice roots
+       in IS.foldl'
+            ( \acc cid ->
+                case IM.lookup cid choice of
+                  Just (_, ENode dims op) -> acc + opSelfCost cm dims op
+                  Nothing -> acc
+            )
+            0.0
+            active
 
 extractGraph :: Graph -> EGraph -> IntMap (Double, ENode) -> [EClassId] -> Graph
 extractGraph origG eg bestMap rootClasses =

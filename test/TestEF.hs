@@ -6,9 +6,7 @@ module TestEF
   )
 where
 
-import Data.Tensor.Linear
-import Data.Tensor.Source
-import Data.Tensor.Source.Storable
+import Data.Tensor
 import qualified Data.Vector.Storable as VS
 import Test.Hspec
 

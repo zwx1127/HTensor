@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            ghc: "9.6.7"
+          - os: ubuntu-latest
+            ghc: "9.8.4"
+          - os: macos-14
+            ghc: "9.6.7"
+          - os: windows-latest
+            ghc: "9.6.7"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenBLAS & GCC (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libopenblas-dev
+
+      - name: Install OpenBLAS & GCC (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install gcc openblas
+          BREW_PREFIX=$(brew --prefix)
+          GCC_BIN=$(ls "${BREW_PREFIX}/bin"/gcc-[0-9]* | sort -V | tail -n 1)
+          OPENBLAS_PREFIX=$(brew --prefix openblas)
+          echo "HTENSOR_CC=${GCC_BIN}" >> "$GITHUB_ENV"
+          echo "HTENSOR_EXTRA_CFLAGS=-I${OPENBLAS_PREFIX}/include" >> "$GITHUB_ENV"
+          echo "HTENSOR_EXTRA_LDFLAGS=-L${OPENBLAS_PREFIX}/lib" >> "$GITHUB_ENV"
+
+      - name: Install OpenBLAS & GCC (Windows MSYS2)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm mingw-w64-x86_64-gcc mingw-w64-x86_64-openblas"
+          echo "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup Haskell (GHC ${{ matrix.ghc }})
+        id: setup-haskell
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: "3.12"
+
+      - name: Cache Cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('HTensor.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ matrix.ghc }}-
+
+      - name: Build library, tests, and benchmarks
+        run: |
+          cabal update
+          cabal build all --enable-tests --enable-benchmarks --ghc-options="-Werror"
+
+      - name: Run test suite
+        run: cabal test --test-show-details=direct
+
+      - name: Verify Haddock documentation
+        if: runner.os == 'Linux' && matrix.ghc == '9.6.7'
+        run: cabal haddock lib:HTensor

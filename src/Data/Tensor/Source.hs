@@ -4,6 +4,7 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE RankNTypes #-}
@@ -12,9 +13,14 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 
+-- | Unified tensor representation family ('TensorRepr'), higher-order mutable
+-- representation modifier ('Mut' / 'MutableRepr'), manifest storage interface
+-- ('Source'), and layout-aware N-D tensor builders ('fromListWith').
 module Data.Tensor.Source
   ( Layout (..),
+    Mut,
     TensorRepr (..),
+    MutableRepr (..),
     Fillable (..),
     Source (..),
     fromListWith,
@@ -28,6 +34,7 @@ import Data.Kind (Type)
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import qualified Data.Vector as V
+import GHC.TypeLits (Nat)
 
 -- | Linearization order for flat list tensor construction.
 data Layout
@@ -35,8 +42,15 @@ data Layout
   | RowMajor
   deriving (Eq, Ord, Show)
 
+-- | Higher-order representation modifier mapping an immutable storage tag @r@
+-- (such as host 'Data.Tensor.Source.Storable.S' or GPU 'Data.Tensor.Compiler.CUDA.D')
+-- to its mutable buffer counterpart @Mut r@.
+-- Because @Mut r@ is itself a 'TensorRepr', @Tensor (Mut S) sh e@, @Matrix (Mut D) m n e@,
+-- zero-copy 'reshape', and user-defined HKD records @Model (Mut D) Float@ work uniformly.
+data Mut (r :: Type)
+
 class TensorRepr (r :: Type) where
-  data Tensor r sh e
+  data Tensor r (sh :: [Nat]) e
 
   {-# INLINE extent #-}
   extent :: forall sh e. (Shape sh) => Tensor r sh e -> Proxy sh
@@ -46,7 +60,31 @@ class TensorRepr (r :: Type) where
 
   unsafeReshape :: (Shape sh1, Shape sh2) => Tensor r sh1 e -> Tensor r sh2 e
 
-class TensorRepr r => Fillable (r :: Type) e where
+-- | Lifecycle operations connecting an immutable storage representation @r@
+-- and its mutable counterpart @Mut r@ (unifying host and GPU buffer management).
+class (TensorRepr r, TensorRepr (Mut r)) => MutableRepr (r :: Type) e where
+  -- | Allocate an uninitialized mutable tensor of compile-time shape @sh@.
+  newMut :: (Shape sh) => IO (Tensor (Mut r) sh e)
+
+  -- | Copy a mutable tensor into an independent immutable tensor.
+  freeze :: (Shape sh) => Tensor (Mut r) sh e -> IO (Tensor r sh e)
+
+  -- | O(1) zero-copy conversion of a mutable tensor into an immutable tensor.
+  -- The caller must not mutate the source buffer afterwards.
+  unsafeFreeze :: (Shape sh) => Tensor (Mut r) sh e -> IO (Tensor r sh e)
+
+  -- | Copy an immutable tensor into a fresh mutable tensor.
+  thaw :: (Shape sh) => Tensor r sh e -> IO (Tensor (Mut r) sh e)
+
+  -- | Deterministically release backing resources of a mutable tensor (idempotent; no-op on GC-managed host memory).
+  freeMut :: Tensor (Mut r) sh e -> IO ()
+  freeMut _ = return ()
+
+  -- | Deterministically release backing resources of an immutable tensor (idempotent; no-op on GC-managed host memory).
+  freeImm :: Tensor r sh e -> IO ()
+  freeImm _ = return ()
+
+class (TensorRepr r) => Fillable (r :: Type) e where
   repeatTensor :: (Shape sh) => e -> Tensor r sh e
 
 class (TensorRepr r, Fillable r e) => Source (r :: Type) e where

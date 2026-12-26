@@ -13,15 +13,11 @@
 module Data.Tensor.Source.Storable
   ( S,
     Tensor (..),
-    MTensor (..),
-    MMatrix,
-    MVector,
-    newTensor,
-    freeze,
-    unsafeFreeze,
     fromStorableVector,
     toStorableVector,
+    toMStorableVector,
     unsafeWithTensor,
+    unsafeWithMutTensor,
     fromSource,
     fromUnbox,
     toUnbox,
@@ -54,12 +50,41 @@ instance TensorRepr S where
   unsafeReshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2) => Tensor S sh1 e -> Tensor S sh2 e
   unsafeReshape (TStorable vec) = TStorable @sh2 vec
 
-instance Storable e => Fillable S e where
+instance TensorRepr (Mut S) where
+  data Tensor (Mut S) sh e where
+    TMStorable :: (Shape sh) => !(VSM.IOVector e) -> Tensor (Mut S) sh e
+
+  {-# INLINE reshape #-}
+  reshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => Tensor (Mut S) sh1 e -> Tensor (Mut S) sh2 e
+  reshape (TMStorable mv) = TMStorable @sh2 mv
+
+  {-# INLINE unsafeReshape #-}
+  unsafeReshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2) => Tensor (Mut S) sh1 e -> Tensor (Mut S) sh2 e
+  unsafeReshape (TMStorable mv) = TMStorable @sh2 mv
+
+instance (Storable e) => MutableRepr S e where
+  {-# INLINE newMut #-}
+  newMut :: forall sh. (Shape sh) => IO (Tensor (Mut S) sh e)
+  newMut = TMStorable @sh <$> VSM.new (size (Proxy @sh))
+
+  {-# INLINE freeze #-}
+  freeze :: forall sh. (Shape sh) => Tensor (Mut S) sh e -> IO (Tensor S sh e)
+  freeze (TMStorable mv) = TStorable @sh <$> VS.freeze mv
+
+  {-# INLINE unsafeFreeze #-}
+  unsafeFreeze :: forall sh. (Shape sh) => Tensor (Mut S) sh e -> IO (Tensor S sh e)
+  unsafeFreeze (TMStorable mv) = TStorable @sh <$> VS.unsafeFreeze mv
+
+  {-# INLINE thaw #-}
+  thaw :: forall sh. (Shape sh) => Tensor S sh e -> IO (Tensor (Mut S) sh e)
+  thaw (TStorable vec) = TMStorable @sh <$> VS.thaw vec
+
+instance (Storable e) => Fillable S e where
   {-# INLINE repeatTensor #-}
   repeatTensor :: forall sh. (Shape sh) => e -> Tensor S sh e
   repeatTensor x = TStorable @sh (VS.replicate (size (Proxy @sh)) x)
 
-instance Storable e => Source S e where
+instance (Storable e) => Source S e where
   {-# INLINE linearIndex #-}
   linearIndex (TStorable vec) ix = vec VS.! ix
 
@@ -86,24 +111,6 @@ instance Storable e => Source S e where
   tensorToString :: forall sh. (Shape sh, Show e) => Tensor S sh e -> String
   tensorToString (TStorable vec) = "(" ++ shapeToString (Proxy @sh) ++ ") " ++ show vec
 
-newtype MTensor sh e = MTensor {unMTensor :: VSM.IOVector e}
-
-type MMatrix m n e = MTensor (m >< n >< Z) e
-
-type MVector m e = MTensor (m >< Z) e
-
-{-# INLINE newTensor #-}
-newTensor :: forall sh e. (Shape sh, Storable e) => IO (MTensor sh e)
-newTensor = MTensor <$> VSM.new (size (Proxy @sh))
-
-{-# INLINE freeze #-}
-freeze :: forall sh e. (Shape sh, Storable e) => MTensor sh e -> IO (Tensor S sh e)
-freeze (MTensor mv) = TStorable @sh <$> VS.freeze mv
-
-{-# INLINE unsafeFreeze #-}
-unsafeFreeze :: forall sh e. (Shape sh, Storable e) => MTensor sh e -> IO (Tensor S sh e)
-unsafeFreeze (MTensor mv) = TStorable @sh <$> VS.unsafeFreeze mv
-
 {-# INLINE fromStorableVector #-}
 fromStorableVector :: forall sh e. (Shape sh, Storable e) => VS.Vector e -> Tensor S sh e
 fromStorableVector vec
@@ -123,9 +130,17 @@ fromStorableVector vec
 toStorableVector :: Tensor S sh e -> VS.Vector e
 toStorableVector (TStorable vec) = vec
 
+{-# INLINE toMStorableVector #-}
+toMStorableVector :: Tensor (Mut S) sh e -> VSM.IOVector e
+toMStorableVector (TMStorable mv) = mv
+
 {-# INLINE unsafeWithTensor #-}
 unsafeWithTensor :: (Storable e) => Tensor S sh e -> (Ptr e -> IO a) -> IO a
 unsafeWithTensor (TStorable vec) = VS.unsafeWith vec
+
+{-# INLINE unsafeWithMutTensor #-}
+unsafeWithMutTensor :: (Storable e) => Tensor (Mut S) sh e -> (Ptr e -> IO a) -> IO a
+unsafeWithMutTensor (TMStorable mv) = VSM.unsafeWith mv
 
 {-# INLINE fromSource #-}
 fromSource :: forall r sh e. (Source r e, Shape sh, Storable e) => Tensor r sh e -> Tensor S sh e

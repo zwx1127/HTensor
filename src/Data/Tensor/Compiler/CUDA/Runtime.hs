@@ -4,6 +4,7 @@
 
 module Data.Tensor.Compiler.CUDA.Runtime
   ( RawCUDAEntryFn,
+    RawCUDAGraphCaptureFn,
     CUDARuntime (..),
     CUDAJitConfig (..),
     DeviceBuf (..),
@@ -11,6 +12,7 @@ module Data.Tensor.Compiler.CUDA.Runtime
     loadCUDAJitConfig,
     loadCUDARuntime,
     compileAndLoadCUDA,
+    compileAndLoadCUDAWithPtr,
     checkCUDA,
     cudaDeviceCount,
     cudaAvailable,
@@ -59,7 +61,12 @@ import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Unsafe (unsafePerformIO)
-import System.Process (readProcessWithExitCode)
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+#ifdef mingw32_HOST_OS
+import Data.Char (toUpper)
+import Data.List (isPrefixOf)
+import System.Process (shell)
+#endif
 
 type RawCUDADeviceCountFn = Ptr CInt -> IO CInt
 
@@ -74,6 +81,18 @@ type RawCUDACtxCreateFn = Ptr (Ptr ()) -> IO CInt
 type RawCUDACtxPtrFn = Ptr () -> IO (Ptr ())
 
 type RawCUDACtxSyncFn = Ptr () -> IO CInt
+
+type RawCUDAGraphCaptureFn =
+  Ptr () ->
+  FunPtr RawCUDAEntryFn ->
+  Ptr (Ptr ()) ->
+  Ptr (Ptr ()) ->
+  Ptr (Ptr ()) ->
+  Ptr (Ptr ()) ->
+  Ptr (Ptr ()) ->
+  IO CInt
+
+type RawCUDAGraphLaunchFn = Ptr () -> Ptr () -> IO CInt
 
 type RawCUDAErrStrFn = CInt -> IO CString
 
@@ -108,6 +127,12 @@ foreign import ccall unsafe "dynamic"
 foreign import ccall safe "dynamic"
   mkCUDACtxSyncFn :: FunPtr RawCUDACtxSyncFn -> RawCUDACtxSyncFn
 
+foreign import ccall safe "dynamic"
+  mkCUDAGraphCaptureFn :: FunPtr RawCUDAGraphCaptureFn -> RawCUDAGraphCaptureFn
+
+foreign import ccall safe "dynamic"
+  mkCUDAGraphLaunchFn :: FunPtr RawCUDAGraphLaunchFn -> RawCUDAGraphLaunchFn
+
 foreign import ccall unsafe "dynamic"
   mkCUDAErrStrFn :: FunPtr RawCUDAErrStrFn -> RawCUDAErrStrFn
 
@@ -130,11 +155,15 @@ data CUDARuntime = CUDARuntime
     rtCtxStream :: !RawCUDACtxPtrFn,
     rtCtxReduceWs :: !RawCUDACtxPtrFn,
     rtCtxSync :: !RawCUDACtxSyncFn,
+    rtGraphCapture :: !RawCUDAGraphCaptureFn,
+    rtGraphLaunch :: !RawCUDAGraphLaunchFn,
+    rtGraphDestroyFinalizer :: !(FinalizerPtr ()),
     rtErrorString :: !RawCUDAErrStrFn
   }
 
 data CachedCUDALib = CachedCUDALib
   { _cclDL :: !DynLib,
+    cclEntryPtr :: !(FunPtr RawCUDAEntryFn),
     cclEntry :: !RawCUDAEntryFn
   }
 
@@ -158,6 +187,77 @@ cudaKernelCache = unsafePerformIO (newMVar Map.empty)
 {-# NOINLINE cudaProbeCache #-}
 cudaProbeCache :: MVar (Map String (String, [String]))
 cudaProbeCache = unsafePerformIO (newMVar Map.empty)
+
+{-# NOINLINE msvcEnvCache #-}
+msvcEnvCache :: MVar (Maybe (Maybe [(String, String)]))
+msvcEnvCache = unsafePerformIO (newMVar Nothing)
+
+-- | On Windows, if @cl.exe@ is not already on @PATH@, automatically probe Visual Studio
+-- via @vswhere.exe@ + @vcvars64.bat@ once and return the MSVC environment for @nvcc@.
+getNvccProcessEnv :: IO (Maybe [(String, String)])
+#ifdef mingw32_HOST_OS
+getNvccProcessEnv =
+  modifyMVar msvcEnvCache $ \mCached ->
+    case mCached of
+      Just res -> return (mCached, res)
+      Nothing -> do
+        clWhere <- probeCommand "where.exe" ["cl.exe"]
+        if not (null (trimStr clWhere))
+          then return (Just Nothing, Nothing)
+          else do
+            res <- probeMsvcEnv
+            return (Just res, res)
+  where
+    probeMsvcEnv =
+      ( do
+          pf86 <- fromMaybe "C:\\Program Files (x86)" <$> lookupEnv "ProgramFiles(x86)"
+          let vswhere = pf86 </> "Microsoft Visual Studio" </> "Installer" </> "vswhere.exe"
+          hasVswhere <- doesFileExist vswhere
+          if not hasVswhere
+            then return Nothing
+            else do
+              vsPathRaw <-
+                probeCommand
+                  vswhere
+                  [ "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath"
+                  ]
+              let vsPath = trimStr vsPathRaw
+                  vcvars = vsPath </> "VC" </> "Auxiliary" </> "Build" </> "vcvars64.bat"
+              hasVcVars <- doesFileExist vcvars
+              if null vsPath || not hasVcVars
+                then return Nothing
+                else do
+                  let cmdStr = "call \"" ++ vcvars ++ "\" >nul && set"
+                  (ec, out, _) <- readCreateProcessWithExitCode (shell cmdStr) ""
+                  case ec of
+                    ExitSuccess ->
+                      let parsed = parseEnvLines (lines out)
+                       in if any (\(k, _) -> map toUpper k == "INCLUDE") parsed
+                            then return (Just parsed)
+                            else return Nothing
+                    ExitFailure _ -> return Nothing
+      )
+        `catch` (\(_ :: SomeException) -> return Nothing)
+
+    parseEnvLines [] = []
+    parseEnvLines (l : ls) =
+      let cleaned = filter (/= '\r') l
+       in case break (== '=') cleaned of
+            (k, '=' : v) | not (null k) && not ("=" `isPrefixOf` k) -> (k, v) : parseEnvLines ls
+            _ -> parseEnvLines ls
+#else
+getNvccProcessEnv = return Nothing
+#endif
+
+{-# NOINLINE nextDeviceBufId #-}
+nextDeviceBufId :: IORef Word64
+nextDeviceBufId = unsafePerformIO (newIORef 1)
 
 cudaRuntimeSource :: String
 cudaRuntimeSource =
@@ -243,6 +343,13 @@ cudaRuntimeSource =
            "    free(ctx);",
            "    return 10000 + (int)st;",
            "  }",
+           "  st = cublasSetStream(ctx->handle, ctx->stream);",
+           "  if (st != CUBLAS_STATUS_SUCCESS) {",
+           "    (void)cublasDestroy(ctx->handle);",
+           "    (void)cudaStreamDestroy(ctx->stream);",
+           "    free(ctx);",
+           "    return 10000 + (int)st;",
+           "  }",
            "  err = cudaMalloc(&ctx->reduce_ws, 256ULL * sizeof(double));",
            "  if (err != cudaSuccess) {",
            "    (void)cublasDestroy(ctx->handle);",
@@ -278,6 +385,61 @@ cudaRuntimeSource =
            "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_ctx_sync(void* raw_ctx) {",
            "  if (!raw_ctx) return (int)cudaErrorInvalidValue;",
            "  return (int)cudaStreamSynchronize(((HTensorCudaCtx*)raw_ctx)->stream);",
+           "}",
+           "",
+           "typedef int (*HTensorCudaEntryFn)(",
+           "    void*,",
+           "    void*,",
+           "    const void* const*,",
+           "    const void* const*,",
+           "    void* const*,",
+           "    void* const*,",
+           "    void*);",
+           "",
+           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_capture(",
+           "    void* raw_ctx,",
+           "    HTensorCudaEntryFn entry_fn,",
+           "    const void* const* raw_inputs,",
+           "    const void* const* raw_consts,",
+           "    void* const* raw_scratch,",
+           "    void* const* raw_outputs,",
+           "    void** out_exec) {",
+           "  if (!raw_ctx || !entry_fn || !out_exec) return (int)cudaErrorInvalidValue;",
+           "  HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;",
+           "  cudaError_t err = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeRelaxed);",
+           "  if (err != cudaSuccess) return (int)err;",
+           "  int rc = entry_fn(",
+           "      (void*)ctx->handle,",
+           "      (void*)ctx->stream,",
+           "      raw_inputs,",
+           "      raw_consts,",
+           "      raw_scratch,",
+           "      raw_outputs,",
+           "      ctx->reduce_ws);",
+           "  cudaGraph_t graph = NULL;",
+           "  cudaError_t end_err = cudaStreamEndCapture(ctx->stream, &graph);",
+           "  if (rc != 0) {",
+           "    if (graph) (void)cudaGraphDestroy(graph);",
+           "    return rc;",
+           "  }",
+           "  if (end_err != cudaSuccess) return (int)end_err;",
+           "  cudaGraphExec_t exec = NULL;",
+           "  err = cudaGraphInstantiateWithFlags(&exec, graph, 0ULL);",
+           "  (void)cudaGraphDestroy(graph);",
+           "  if (err != cudaSuccess) return (int)err;",
+           "  *out_exec = (void*)exec;",
+           "  return 0;",
+           "}",
+           "",
+           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_launch(void* raw_ctx, void* raw_exec) {",
+           "  if (!raw_ctx || !raw_exec) return (int)cudaErrorInvalidValue;",
+           "  return (int)cudaGraphLaunch((cudaGraphExec_t)raw_exec, ((HTensorCudaCtx*)raw_ctx)->stream);",
+           "}",
+           "",
+           "extern \"C\" HTENSOR_CUDA_EXPORT void htensor_cuda_graph_destroy_finalizer(void* raw_exec) {",
+           "  if (raw_exec) {",
+           "    (void)cudaGraphExecDestroy((cudaGraphExec_t)raw_exec);",
+           "  }",
            "}",
            "",
            "extern \"C\" HTENSOR_CUDA_EXPORT const char* htensor_cuda_error_string(int code) {",
@@ -420,7 +582,12 @@ compileCUDAShared cfg prefix src = do
           removeIfExists (tmpBase ++ ".lib")
             >> removeIfExists (tmpBase ++ ".exp")
         cleanup = removeIfExists tmpCu >> removeIfExists tmpLib >> cleanupSidecars
-    (ec, out, err) <- readProcessWithExitCode (cjcNvcc cfg) args "" `onException` cleanup
+    (ec, out, err) <-
+      do
+        nvccEnv <- getNvccProcessEnv
+        let cp = (proc (cjcNvcc cfg) args) {env = nvccEnv}
+        readCreateProcessWithExitCode cp ""
+        `onException` cleanup
     case ec of
       ExitSuccess -> do
         renameFile tmpLib libPath
@@ -483,6 +650,9 @@ loadCUDARuntime = do
             fCtxStream <- mkCUDACtxPtrFn <$> dynSym dl "htensor_cuda_ctx_stream"
             fCtxReduceWs <- mkCUDACtxPtrFn <$> dynSym dl "htensor_cuda_ctx_reduce_ws"
             fCtxSync <- mkCUDACtxSyncFn <$> dynSym dl "htensor_cuda_ctx_sync"
+            fGraphCap <- mkCUDAGraphCaptureFn <$> dynSym dl "htensor_cuda_graph_capture"
+            fGraphLaunch <- mkCUDAGraphLaunchFn <$> dynSym dl "htensor_cuda_graph_launch"
+            fGraphDestroyFin <- dynSym dl "htensor_cuda_graph_destroy_finalizer"
             fErrStr <- mkCUDAErrStrFn <$> dynSym dl "htensor_cuda_error_string"
             let rt =
                   CUDARuntime
@@ -501,12 +671,18 @@ loadCUDARuntime = do
                       rtCtxStream = fCtxStream,
                       rtCtxReduceWs = fCtxReduceWs,
                       rtCtxSync = fCtxSync,
+                      rtGraphCapture = fGraphCap,
+                      rtGraphLaunch = fGraphLaunch,
+                      rtGraphDestroyFinalizer = fGraphDestroyFin,
                       rtErrorString = fErrStr
                     }
             return (Map.insert rtKey rt cache, rt)
 
 compileAndLoadCUDA :: CUDAJitConfig -> String -> IO RawCUDAEntryFn
-compileAndLoadCUDA cfg src = do
+compileAndLoadCUDA cfg src = snd <$> compileAndLoadCUDAWithPtr cfg src
+
+compileAndLoadCUDAWithPtr :: CUDAJitConfig -> String -> IO (FunPtr RawCUDAEntryFn, RawCUDAEntryFn)
+compileAndLoadCUDAWithPtr cfg src = do
   let cacheKey =
         unlines
           ( [cjcNvcc cfg, show (cjcCompile cfg), cjcArchFingerprint cfg]
@@ -519,18 +695,18 @@ compileAndLoadCUDA cfg src = do
       h = hash128 cacheKey
   cached <- Map.lookup h <$> readMVar cudaKernelCache
   case cached of
-    Just lib -> return (cclEntry lib)
+    Just lib -> return (cclEntryPtr lib, cclEntry lib)
     Nothing -> do
       (libPath, _) <- compileCUDAShared cfg "htensor_cuda" src
       modifyMVar cudaKernelCache $ \cache ->
         case Map.lookup h cache of
-          Just lib -> return (cache, cclEntry lib)
+          Just lib -> return (cache, (cclEntryPtr lib, cclEntry lib))
           Nothing -> do
             dl <- dynOpen libPath
             fp <- dynSym dl "htensor_cuda_entry"
             let fn = mkCUDAEntryFn fp
-                lib = CachedCUDALib dl fn
-            return (Map.insert h lib cache, fn)
+                lib = CachedCUDALib dl fp fn
+            return (Map.insert h lib cache, (fp, fn))
 
 checkCUDA :: CUDARuntime -> String -> CInt -> IO ()
 checkCUDA _ _ 0 = return ()
@@ -549,12 +725,18 @@ checkCUDA rt ctx code = do
 cudaDeviceCount :: IO Int
 cudaDeviceCount =
   ( do
-      rt <- loadCUDARuntime
-      alloca $ \pCount -> do
-        rc <- rtDeviceCount rt pCount
-        if rc /= 0
-          then return 0
-          else fromIntegral <$> peek pCount
+      mNvcc <- lookupEnv "HTENSOR_NVCC"
+      let nvcc = fromMaybe "nvcc" (nonEmptyEnv mNvcc)
+      ver <- probeCommand nvcc ["--version"]
+      if null ver
+        then return 0
+        else do
+          rt <- loadCUDARuntime
+          alloca $ \pCount -> do
+            rc <- rtDeviceCount rt pCount
+            if rc /= 0
+              then return 0
+              else fromIntegral <$> peek pCount
   )
     `catch` (\(_ :: SomeException) -> return 0)
 
@@ -563,7 +745,8 @@ cudaAvailable :: IO Bool
 cudaAvailable = (> 0) <$> cudaDeviceCount
 
 data DeviceBuf = DeviceBuf
-  { dbForeignPtr :: !(ForeignPtr ()),
+  { dbId :: !Word64,
+    dbForeignPtr :: !(ForeignPtr ()),
     dbElemCount :: !Int,
     dbBytes :: !Int,
     dbFreed :: !(IORef Bool)
@@ -572,17 +755,18 @@ data DeviceBuf = DeviceBuf
 allocDeviceBuf :: CUDARuntime -> Int -> Int -> IO DeviceBuf
 allocDeviceBuf rt elemCount elemBytes = do
   let totalBytes = elemCount * elemBytes
+  bufId <- atomicModifyIORef' nextDeviceBufId (\i -> (i + 1, i))
   freedRef <- newIORef False
   if totalBytes <= 0
     then do
       fp <- newForeignPtr_ nullPtr
-      return (DeviceBuf fp elemCount 0 freedRef)
+      return (DeviceBuf bufId fp elemCount 0 freedRef)
     else alloca $ \pDev -> do
       rc <- rtMalloc rt (fromIntegral totalBytes) pDev
       checkCUDA rt "allocDeviceBuf" rc
       devPtr <- peek pDev
       fp <- newForeignPtr (rtFreeFinalizer rt) devPtr
-      return (DeviceBuf fp elemCount totalBytes freedRef)
+      return (DeviceBuf bufId fp elemCount totalBytes freedRef)
 
 assertDeviceBufAlive :: String -> DeviceBuf -> IO ()
 assertDeviceBufAlive caller buf = do

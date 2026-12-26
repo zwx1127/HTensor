@@ -8,17 +8,21 @@ description:
   .
   Key features:
   .
-  * Compile-time N-D shape verification via @DataKinds@ and @GHC.TypeLits@
-    (including @reshape@, @permute@, @sliceAxis@, @slice2D@, and axis reductions).
-  * Reverse-mode automatic differentiation (@vjp@, @grad@, @valAndGrad@,
-    @valAndGrad2@..@valAndGrad4@) with multi-output compilation into a single
-    fused native execution plan.
-  * CuTe-style hierarchical affine Layout Algebra and an orthogonal 5-op SSA IR.
-  * Pure functional @MathFlags@-guarded E-Graph equality saturation with
-    backend-parameterized @CostModel@ extraction and static scratch-buffer reuse.
+  * Compile-time N-D shape verification via @DataKinds@ @sh :: [Nat]@ lists
+    and @OverloadedLabels@ named axes (@#seqK@), including @reshape@, @permute@,
+    @sliceAxis@, @slice2D@, @padAxis@, @concatAxis@, @conv2d@, and reductions.
+  * Unified reverse-mode automatic differentiation (@DiffTree@, @vjp@, @grad@,
+    @valAndGrad@, @shareTree@) and neural building blocks (@Data.Tensor.NN@)
+    compiled into a single fused native execution plan.
+  * CuTe-style hierarchical affine Layout Algebra and an orthogonal 6-op SSA IR
+    (@OpInput@, @OpConst@, @OpView@, @OpMapReduce@, @OpContract@, @OpScatter@).
+  * Pure functional @MathFlags@-guarded DAG-aware E-Graph equality saturation
+    with backend-parameterized @CostModel@ extraction and in-place scratch reuse.
   * Polymorphic JIT compilation and execution across CPU (C99 / OpenMP / SIMD /
-    OpenBLAS) and NVIDIA CUDA (NVCC / cuBLAS, plus zero-copy GPU-resident
-    @Tensor D@ / @MDTensor@).
+    OpenBLAS) and NVIDIA CUDA (NVCC / cuBLAS / TF32 / CUDA Graphs) with
+    backend-native representations (@NativeRepr CPU = S@, @NativeRepr CUDA = D@)
+    and unified mutable lifecycle combinators (@Tensor (Mut r)@, @withMut@,
+    @create@, @iterateMut@).
 homepage:            https://github.com/zwx1127/HTensor
 bug-reports:         https://github.com/zwx1127/HTensor/issues
 license:             Apache-2.0
@@ -28,7 +32,7 @@ maintainer:          Asuka <zwx85624374@gmail.com>
 copyright:           Copyright (c) 2026 Asuka
 category:            Math, Linear Algebra, Numerical
 build-type:          Simple
-tested-with:         GHC == 9.6.7
+tested-with:         GHC == 9.6.7, GHC == 9.8.4
 extra-doc-files:     README.md
 
 source-repository head
@@ -54,13 +58,15 @@ library
     build-depends:
         unix >= 2.7 && < 2.9
   exposed-modules:
-      Data.Tensor.Shape
+      Data.Tensor
+    , Data.Tensor.Shape
     , Data.Tensor.Source
     , Data.Tensor.Source.Storable
     , Data.Tensor.Source.Unbox
     , Data.Tensor.Source.Vector
     , Data.Tensor.Symbolic
     , Data.Tensor.AD
+    , Data.Tensor.NN
     , Data.Tensor.Eval
     , Data.Tensor.Linear
     , Data.Tensor.Linear.Base
@@ -91,12 +97,14 @@ test-suite HTensor-test
     , containers >= 0.6 && < 0.8
     , hspec >= 2.7 && < 2.12
     , mtl >= 2.2.2 && < 2.4
+    , QuickCheck >= 2.14 && < 2.20
     , random >= 1.2 && < 1.4
     , transformers >= 0.5.6 && < 0.7
     , vector >= 0.12 && < 0.14
     , HTensor
   other-modules:
       TestCompiler
+    , TestNewFeatures
     , TestLR
     , TestBP
     , TestEF

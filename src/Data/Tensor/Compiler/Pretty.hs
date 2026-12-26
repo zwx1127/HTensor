@@ -1,3 +1,5 @@
+{-# LANGUAGE FlexibleContexts #-}
+
 module Data.Tensor.Compiler.Pretty
   ( prettyGraph,
     prettyLayout,
@@ -12,12 +14,10 @@ where
 
 import qualified Data.IntMap.Strict as IM
 import Data.List (intercalate)
+import Data.Tensor.Compiler.Common (Compilable (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
-import Data.Tensor.Shape (Shape)
-import Data.Tensor.Source (Tensor)
-import Data.Tensor.Symbolic (E)
 
 prettyScalarLit :: ScalarLit -> String
 prettyScalarLit (LitF32 x) = show x ++ "f"
@@ -42,10 +42,16 @@ prettyScalar s = case s of
   SSin a -> "sin(" ++ prettyScalar a ++ ")"
   SCos a -> "cos(" ++ prettyScalar a ++ ")"
   STanh a -> "tanh(" ++ prettyScalar a ++ ")"
+  SAsin a -> "asin(" ++ prettyScalar a ++ ")"
+  SAcos a -> "acos(" ++ prettyScalar a ++ ")"
+  SAtan a -> "atan(" ++ prettyScalar a ++ ")"
   SPow a b -> "pow(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
   SMax a b -> "max(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
   SMin a b -> "min(" ++ prettyScalar a ++ ", " ++ prettyScalar b ++ ")"
-  SSelectPos c a b -> "(" ++ prettyScalar c ++ " > 0 ? " ++ prettyScalar a ++ " : " ++ prettyScalar b ++ ")"
+  SSelectGt l r a b ->
+    "(" ++ prettyScalar l ++ " > " ++ prettyScalar r ++ " ? " ++ prettyScalar a ++ " : " ++ prettyScalar b ++ ")"
+  SGuardNz c v ->
+    "(" ++ prettyScalar c ++ " != 0 ? " ++ prettyScalar v ++ " : 0)"
 
 prettyScalarBlock :: ScalarBlock -> String
 prettyScalarBlock (ScalarBlock [] res) = prettyScalar res
@@ -115,6 +121,16 @@ prettyNodeOp op = case op of
           ++ " "
           ++ dimsStr
           ++ ")"
+  OpScatter bg ps ->
+    "scatter(bg="
+      ++ prettyScalarLit bg
+      ++ ", ["
+      ++ intercalate
+        ", "
+        [ prettyViewRef (spSrc p) ++ " -> @" ++ prettyLayout (spDstLayout p)
+        | p <- ps
+        ]
+      ++ "])"
 
 prettyGraph :: Graph -> String
 prettyGraph g =
@@ -157,12 +173,12 @@ prettyMemoryPlan mp =
          | (nid, loc) <- IM.toAscList (mpNodeLoc mp)
          ]
 
-prettyOptReport :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
+prettyOptReport :: (Compilable f, TensorScalar (CompiledElem f)) => f -> String
 prettyOptReport = prettyOptReportWith defaultConfig
 
-prettyOptReportWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
-prettyOptReportWith cfg arr =
-  let rawG = lowerTensor arr
+prettyOptReportWith :: (Compilable f, TensorScalar (CompiledElem f)) => CompileConfig -> f -> String
+prettyOptReportWith cfg f =
+  let rawG = lowerTensors (toSymbolicOutputsFn 0 f)
       (optG, plan, stats) = optimizeGraphWith cfg rawG
    in unlines
         [ "=== Raw SSA Graph ===",

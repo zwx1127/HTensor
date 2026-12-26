@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
@@ -15,14 +16,18 @@ module Data.Tensor.Compiler.IR
     CompileConfig (..),
     strictConfig,
     balancedConfig,
+    tf32Config,
     fastConfig,
     defaultConfig,
-    withMath,
+    setMath,
+    setTF32,
     ScalarLit (..),
     litZero,
     litOne,
     isAnyZeroLit,
+    isPosZeroLit,
     isOneLit,
+    isTwoLit,
     isFiniteNonZeroLit,
     negScalarLit,
     mulScalarLit,
@@ -31,6 +36,7 @@ module Data.Tensor.Compiler.IR
     ConstVec (..),
     constVecLength,
     ViewRef (..),
+    ScatterPiece (..),
     ReduceOp (..),
     ReduceSpec (..),
     ContractSpec (..),
@@ -44,6 +50,8 @@ module Data.Tensor.Compiler.IR
     findOutputNode,
     findOutputNodes,
     AdSubGraph (..),
+    mkAdSubGraph,
+    hash128,
     adParamSlot,
     adOuterRefSlot,
     lowerScalarExp,
@@ -75,7 +83,8 @@ where
 
 import Control.Monad (foldM, unless, when)
 import Control.Monad.State.Strict
-import Data.Bits ((.&.))
+import Data.Bits (shiftR, xor, (.&.))
+import Data.Char (ord)
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
@@ -86,7 +95,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Layout
-import Data.Tensor.Linear.Base (BatchedMatrix)
+import Data.Tensor.Linear.Base (Matrix, Vector)
 import Data.Tensor.Shape
 import Data.Tensor.Source.Storable
 import Data.Tensor.Symbolic.Internal
@@ -162,24 +171,35 @@ mathFlagsLabel mf
 
 -- | Pure compilation semantics configuration shared across IR optimization and backends.
 data CompileConfig = CompileConfig
-  { mathFlags :: !MathFlags
+  { mathFlags :: !MathFlags,
+    -- | Permit TF32 Tensor Core execution for F32 cuBLAS contractions on Ampere+ GPUs.
+    allowTF32 :: !Bool
   }
   deriving (Eq, Ord, Show)
 
 strictConfig :: CompileConfig
-strictConfig = CompileConfig {mathFlags = strictMath}
+strictConfig = CompileConfig {mathFlags = strictMath, allowTF32 = False}
 
 balancedConfig :: CompileConfig
-balancedConfig = CompileConfig {mathFlags = balancedMath}
+balancedConfig = CompileConfig {mathFlags = balancedMath, allowTF32 = False}
+
+-- | Balanced floating-point semantics with TF32 Tensor Cores enabled for F32 cuBLAS contractions.
+tf32Config :: CompileConfig
+tf32Config = balancedConfig {allowTF32 = True}
 
 fastConfig :: CompileConfig
-fastConfig = CompileConfig {mathFlags = fastMath}
+fastConfig = CompileConfig {mathFlags = fastMath, allowTF32 = True}
 
 defaultConfig :: CompileConfig
 defaultConfig = balancedConfig
 
-withMath :: MathFlags -> CompileConfig
-withMath mf = defaultConfig {mathFlags = mf}
+-- | Update the 'MathFlags' of an existing 'CompileConfig'.
+setMath :: MathFlags -> CompileConfig -> CompileConfig
+setMath mf cfg = cfg {mathFlags = mf}
+
+-- | Enable or disable TF32 Tensor Core acceleration on an existing 'CompileConfig'.
+setTF32 :: Bool -> CompileConfig -> CompileConfig
+setTF32 tf32 cfg = cfg {allowTF32 = tf32}
 
 data ScalarLit
   = LitF32 !Float
@@ -326,6 +346,15 @@ data ViewRef = ViewRef
   }
   deriving (Eq, Ord, Show)
 
+-- | A disjoint affine write piece inside 'OpScatter':
+-- for each logical index @i in [0 .. layoutSize spDstLayout - 1]@,
+-- writes @dst[spDstLayout(i)] = spSrc[spSrcLayout(i)]@.
+data ScatterPiece = ScatterPiece
+  { spSrc :: !ViewRef,
+    spDstLayout :: !IndexLayout
+  }
+  deriving (Eq, Ord, Show)
+
 -- | Associative reduction monoid inside 'OpMapReduce'.
 data ReduceOp
   = RedSum
@@ -374,10 +403,14 @@ data ScalarOp
   | SSin !ScalarOp
   | SCos !ScalarOp
   | STanh !ScalarOp
+  | SAsin !ScalarOp
+  | SAcos !ScalarOp
+  | SAtan !ScalarOp
   | SPow !ScalarOp !ScalarOp
   | SMax !ScalarOp !ScalarOp
   | SMin !ScalarOp !ScalarOp
-  | SSelectPos !ScalarOp !ScalarOp !ScalarOp
+  | SSelectGt !ScalarOp !ScalarOp !ScalarOp !ScalarOp
+  | SGuardNz !ScalarOp !ScalarOp
   deriving (Eq, Ord, Show)
 
 -- | Ordered SSA scalar block evaluated per iteration element.
@@ -391,17 +424,19 @@ data ScalarBlock = ScalarBlock
 scalarBlock :: ScalarOp -> ScalarBlock
 scalarBlock = ScalarBlock []
 
--- | Orthogonal 5-constructor core IR:
+-- | Orthogonal 6-constructor core IR:
 --   * 'OpInput' / 'OpConst': external data sources
---   * 'OpView': pure first-class 'Layout' morphism (eliminated by composition into consumers)
+--   * 'OpView': pure first-class 'Layout' gather morphism (eliminated by composition into consumers)
 --   * 'OpMapReduce': unified pointwise elementwise (@Nothing@) and fused map-view-reduce (@Just@)
 --   * 'OpContract': unified 2D/batched tensor contraction with linear epilogue
+--   * 'OpScatter': disjoint piecewise affine scatter onto a scalar background (pad/concat/diagMat & slice-adjoint)
 data NodeOp
   = OpInput !Int
   | OpConst !Int
   | OpView !ViewRef
   | OpMapReduce ![ViewRef] !ScalarBlock !(Maybe ReduceSpec)
   | OpContract !ContractSpec
+  | OpScatter !ScalarLit ![ScatterPiece]
   deriving (Eq, Ord, Show)
 
 data IRNode = IRNode
@@ -429,11 +464,75 @@ gOutput g = case gOutputs g of
   [] -> error "Data.Tensor.Compiler.IR.gOutput: graph has no outputs"
 
 -- | Internal payload stored inside 'ESubGraph' to splice shared AD graphs into 'Tensor E'.
+-- Carries a precomputed 128-bit content digest so repeated multi-output projections
+-- (e.g. 'valAndGradTree' composed with 'adamStep') memoize in @O(1)@ during lowering.
 data AdSubGraph = AdSubGraph
-  { asgGraph :: !Graph,
+  { asgDigest :: !(Word64, Word64),
+    asgGraph :: !Graph,
     asgOuterRefs :: !(IntMap NodeId)
   }
   deriving (Eq, Show, Typeable)
+
+-- | 128-bit dual FNV-1a hash (byte-granularity, zero external dependencies).
+hash128 :: String -> (Word64, Word64)
+hash128 = foldl' stepChar (0xcbf29ce484222325, 0x84222325cbf29ce4)
+  where
+    stepChar (!h1, !h2) c =
+      let cp = fromIntegral (ord c) :: Word64
+          b0 = cp .&. 0xff
+          b1 = (cp `shiftR` 8) .&. 0xff
+       in if cp < 256
+            then hashByte128 (h1, h2) b0
+            else hashByte128 (hashByte128 (h1, h2) b0) b1
+
+hashByte128 :: (Word64, Word64) -> Word64 -> (Word64, Word64)
+hashByte128 (!a, !b) !byte =
+  ( (a `xor` byte) * 0x100000001b3,
+    (b `xor` (byte `xor` 0x9e)) * 0x100000001f7
+  )
+
+hashWord64 :: (Word64, Word64) -> Word64 -> (Word64, Word64)
+hashWord64 !st !w =
+  let !s0 = hashByte128 st (w .&. 0xff)
+      !s1 = hashByte128 s0 ((w `shiftR` 8) .&. 0xff)
+      !s2 = hashByte128 s1 ((w `shiftR` 16) .&. 0xff)
+      !s3 = hashByte128 s2 ((w `shiftR` 24) .&. 0xff)
+      !s4 = hashByte128 s3 ((w `shiftR` 32) .&. 0xff)
+      !s5 = hashByte128 s4 ((w `shiftR` 40) .&. 0xff)
+      !s6 = hashByte128 s5 ((w `shiftR` 48) .&. 0xff)
+   in hashByte128 s6 ((w `shiftR` 56) .&. 0xff)
+
+hashConstVec :: (Word64, Word64) -> ConstVec -> (Word64, Word64)
+hashConstVec !st cv = case cv of
+  ConstF32 v ->
+    let !st1 = hashWord64 (hashByte128 st 1) (fromIntegral (VS.length v))
+     in VS.foldl' (\s w -> hashWord64 s (fromIntegral w)) st1 (VS.unsafeCast v :: VS.Vector Word32)
+  ConstF64 v ->
+    let !st1 = hashWord64 (hashByte128 st 2) (fromIntegral (VS.length v))
+     in VS.foldl' hashWord64 st1 (VS.unsafeCast v :: VS.Vector Word64)
+  ConstI64 v ->
+    let !st1 = hashWord64 (hashByte128 st 3) (fromIntegral (VS.length v))
+     in VS.foldl' (\s n -> hashWord64 s (fromIntegral n)) st1 v
+
+mkAdSubGraph :: Graph -> IntMap NodeId -> AdSubGraph
+mkAdSubGraph g outerRefs =
+  let !h0 =
+        hash128
+          ( show
+              ( gDType g,
+                gNumInputs g,
+                gInputShapes g,
+                gNodes g,
+                gOutputs g,
+                outerRefs
+              )
+          )
+      !digest = foldl' hashConstVec h0 (gConsts g)
+   in AdSubGraph
+        { asgDigest = digest,
+          asgGraph = g,
+          asgOuterRefs = outerRefs
+        }
 
 adParamSlot :: Int -> Int
 adParamSlot j = -1 - j
@@ -462,10 +561,14 @@ lowerExp = simplifyScalarBlock strictMath . scalarBlock . go
     go (ESin a) = SSin (go a)
     go (ECos a) = SCos (go a)
     go (ETanh a) = STanh (go a)
+    go (EAsin a) = SAsin (go a)
+    go (EAcos a) = SAcos (go a)
+    go (EAtan a) = SAtan (go a)
     go (EPow a b) = SPow (go a) (go b)
     go (EMax a b) = SMax (go a) (go b)
     go (EMin a b) = SMin (go a) (go b)
-    go (ESelectPos c a b) = SSelectPos (go c) (go a) (go b)
+    go (ESelectGt l r a b) = SSelectGt (go l) (go r) (go a) (go b)
+    go (EGuardNz c v) = SGuardNz (go c) (go v)
 
 isAnyZeroLit :: ScalarLit -> Bool
 isAnyZeroLit (LitF32 x) = x == 0
@@ -544,6 +647,11 @@ isExactPow2RecipF64 x
        in if m /= 0 && (m .&. (m - 1)) == 0 && not (isDenormalized r) && not (isInfinite r)
             then Just r
             else Nothing
+
+litZeroLike :: ScalarLit -> ScalarLit
+litZeroLike (LitF32 _) = LitF32 0
+litZeroLike (LitF64 _) = LitF64 0
+litZeroLike (LitI64 _) = LitI64 0
 
 litOneLike :: ScalarLit -> ScalarLit
 litOneLike (LitF32 _) = LitF32 1
@@ -673,6 +781,18 @@ simplifyScalar mf = go
         SLit (LitF32 x) -> SLit (LitF32 (tanh x))
         SLit (LitF64 x) -> SLit (LitF64 (tanh x))
         x -> STanh x
+      SAsin a -> case go a of
+        SLit (LitF32 x) | x >= -1 && x <= 1 -> SLit (LitF32 (asin x))
+        SLit (LitF64 x) | x >= -1 && x <= 1 -> SLit (LitF64 (asin x))
+        x -> SAsin x
+      SAcos a -> case go a of
+        SLit (LitF32 x) | x >= -1 && x <= 1 -> SLit (LitF32 (acos x))
+        SLit (LitF64 x) | x >= -1 && x <= 1 -> SLit (LitF64 (acos x))
+        x -> SAcos x
+      SAtan a -> case go a of
+        SLit (LitF32 x) -> SLit (LitF32 (atan x))
+        SLit (LitF64 x) -> SLit (LitF64 (atan x))
+        x -> SAtan x
       SPow a b -> case (go a, go b) of
         (SLit (LitF32 x), SLit (LitF32 y)) -> SLit (LitF32 (x ** y))
         (SLit (LitF64 x), SLit (LitF64 y)) -> SLit (LitF64 (x ** y))
@@ -686,12 +806,18 @@ simplifyScalar mf = go
       SMin a b -> case (go a, go b) of
         (SLit x, SLit y) -> SLit (foldBinLit cFmin cFmin min x y)
         (x, y) -> SMin x y
-      SSelectPos c a b -> case (go c, go a, go b) of
-        (SLit (LitF32 x), a', b') -> if x > 0 then a' else b'
-        (SLit (LitF64 x), a', b') -> if x > 0 then a' else b'
-        (SLit (LitI64 x), a', b') -> if x > 0 then a' else b'
-        (_, a', b') | a' == b' -> a'
-        (c', a', b') -> SSelectPos c' a' b'
+      SSelectGt l r a b -> case (go l, go r, go a, go b) of
+        (SLit (LitF32 x), SLit (LitF32 y), a', b') -> if x > y then a' else b'
+        (SLit (LitF64 x), SLit (LitF64 y), a', b') -> if x > y then a' else b'
+        (SLit (LitI64 x), SLit (LitI64 y), a', b') -> if x > y then a' else b'
+        (_, _, a', b') | a' == b' -> a'
+        (l', r', a', b') -> SSelectGt l' r' a' b'
+      SGuardNz c v -> case (go c, go v) of
+        (SLit x, _) | isAnyZeroLit x -> SLit (litZeroLike x)
+        (SLit _, v') -> v'
+        (_, SLit y) | isPosZeroLit y -> SLit y
+        (c', SGuardNz c2 v') | c' == c2 -> SGuardNz c' v'
+        (c', v') -> SGuardNz c' v'
 
 isAtomicScalar :: ScalarOp -> Bool
 isAtomicScalar (SLit _) = True
@@ -716,10 +842,14 @@ data DagOp
   | DSin !Int
   | DCos !Int
   | DTanh !Int
+  | DAsin !Int
+  | DAcos !Int
+  | DAtan !Int
   | DPow !Int !Int
   | DMax !Int !Int
   | DMin !Int !Int
-  | DSelectPos !Int !Int !Int
+  | DSelectGt !Int !Int !Int !Int
+  | DGuardNz !Int !Int
   deriving (Eq, Ord)
 
 dagChildren :: DagOp -> [Int]
@@ -739,10 +869,14 @@ dagChildren op = case op of
   DSin a -> [a]
   DCos a -> [a]
   DTanh a -> [a]
+  DAsin a -> [a]
+  DAcos a -> [a]
+  DAtan a -> [a]
   DPow a b -> [a, b]
   DMax a b -> [a, b]
   DMin a b -> [a, b]
-  DSelectPos c a b -> [c, a, b]
+  DSelectGt l r a b -> [l, r, a, b]
+  DGuardNz c v -> [c, v]
 
 isAtomicDag :: DagOp -> Bool
 isAtomicDag (DLit _) = True
@@ -819,14 +953,19 @@ simplifyScalarBlock mf (ScalarBlock bs res) =
               SSin a -> buildExpr env a >>= internDag . DSin
               SCos a -> buildExpr env a >>= internDag . DCos
               STanh a -> buildExpr env a >>= internDag . DTanh
+              SAsin a -> buildExpr env a >>= internDag . DAsin
+              SAcos a -> buildExpr env a >>= internDag . DAcos
+              SAtan a -> buildExpr env a >>= internDag . DAtan
               SPow a b -> bin DPow a b
               SMax a b -> bin DMax a b
               SMin a b -> bin DMin a b
-              SSelectPos c a b -> do
-                xc <- buildExpr env c
+              SSelectGt l r a b -> do
+                xl <- buildExpr env l
+                xr <- buildExpr env r
                 xa <- buildExpr env a
                 xb <- buildExpr env b
-                internDag (DSelectPos xc xa xb)
+                internDag (DSelectGt xl xr xa xb)
+              SGuardNz c v -> bin DGuardNz c v
 
       (rootDagId, dagSt) = runState buildAll (DagBuild 0 IM.empty Map.empty)
       dagNodes = dbNodes dagSt
@@ -867,10 +1006,14 @@ simplifyScalarBlock mf (ScalarBlock bs res) =
               DSin a -> SSin (cExpr a)
               DCos a -> SCos (cExpr a)
               DTanh a -> STanh (cExpr a)
+              DAsin a -> SAsin (cExpr a)
+              DAcos a -> SAcos (cExpr a)
+              DAtan a -> SAtan (cExpr a)
               DPow a b -> SPow (cExpr a) (cExpr b)
               DMax a b -> SMax (cExpr a) (cExpr b)
               DMin a b -> SMin (cExpr a) (cExpr b)
-              DSelectPos c a b -> SSelectPos (cExpr c) (cExpr a) (cExpr b)
+              DSelectGt l r a b -> SSelectGt (cExpr l) (cExpr r) (cExpr a) (cExpr b)
+              DGuardNz c v -> SGuardNz (cExpr c) (cExpr v)
             uses = IM.findWithDefault 0 nid inDeg
             shouldBind =
               nid /= rootDagId
@@ -913,10 +1056,14 @@ scalarCost s = case s of
   SSin a -> 8 + scalarCost a
   SCos a -> 8 + scalarCost a
   STanh a -> 10 + scalarCost a
+  SAsin a -> 10 + scalarCost a
+  SAcos a -> 10 + scalarCost a
+  SAtan a -> 10 + scalarCost a
   SPow a b -> 10 + scalarCost a + scalarCost b
   SMax a b -> 1 + scalarCost a + scalarCost b
   SMin a b -> 1 + scalarCost a + scalarCost b
-  SSelectPos c a b -> 2 + scalarCost c + scalarCost a + scalarCost b
+  SSelectGt l r a b -> 2 + scalarCost l + scalarCost r + scalarCost a + scalarCost b
+  SGuardNz c v -> 1 + scalarCost c + scalarCost v
 
 blockCost :: ScalarBlock -> Int
 blockCost (ScalarBlock bs r) = sum (map scalarCost bs) + scalarCost r
@@ -939,10 +1086,14 @@ hasTranscendental s = case s of
   SSin _ -> True
   SCos _ -> True
   STanh _ -> True
+  SAsin _ -> True
+  SAcos _ -> True
+  SAtan _ -> True
   SPow _ _ -> True
   SMax a b -> hasTranscendental a || hasTranscendental b
   SMin a b -> hasTranscendental a || hasTranscendental b
-  SSelectPos c a b -> hasTranscendental c || hasTranscendental a || hasTranscendental b
+  SSelectGt l r a b -> hasTranscendental l || hasTranscendental r || hasTranscendental a || hasTranscendental b
+  SGuardNz c v -> hasTranscendental c || hasTranscendental v
 
 blockHasTranscendental :: ScalarBlock -> Bool
 blockHasTranscendental (ScalarBlock bs r) = any hasTranscendental bs || hasTranscendental r
@@ -970,10 +1121,14 @@ substScalarWithLocals fArg fLoc = go
       SSin a -> SSin (go a)
       SCos a -> SCos (go a)
       STanh a -> STanh (go a)
+      SAsin a -> SAsin (go a)
+      SAcos a -> SAcos (go a)
+      SAtan a -> SAtan (go a)
       SPow a b -> SPow (go a) (go b)
       SMax a b -> SMax (go a) (go b)
       SMin a b -> SMin (go a) (go b)
-      SSelectPos c a b -> SSelectPos (go c) (go a) (go b)
+      SSelectGt l r a b -> SSelectGt (go l) (go r) (go a) (go b)
+      SGuardNz c v -> SGuardNz (go c) (go v)
 
 collectArgs :: ScalarOp -> IntSet
 collectArgs s = case s of
@@ -993,10 +1148,14 @@ collectArgs s = case s of
   SSin a -> collectArgs a
   SCos a -> collectArgs a
   STanh a -> collectArgs a
+  SAsin a -> collectArgs a
+  SAcos a -> collectArgs a
+  SAtan a -> collectArgs a
   SPow a b -> IS.union (collectArgs a) (collectArgs b)
   SMax a b -> IS.union (collectArgs a) (collectArgs b)
   SMin a b -> IS.union (collectArgs a) (collectArgs b)
-  SSelectPos c a b -> IS.union (collectArgs c) (IS.union (collectArgs a) (collectArgs b))
+  SSelectGt l r a b -> IS.union (IS.union (collectArgs l) (collectArgs r)) (IS.union (collectArgs a) (collectArgs b))
+  SGuardNz c v -> IS.union (collectArgs c) (collectArgs v)
 
 collectBlockArgs :: ScalarBlock -> IntSet
 collectBlockArgs (ScalarBlock bs r) =
@@ -1046,10 +1205,17 @@ scalarFeaturesOp s = case s of
   SSin a -> scalarFeaturesOp a
   SCos a -> scalarFeaturesOp a
   STanh a -> scalarFeaturesOp a
+  SAsin a -> scalarFeaturesOp a
+  SAcos a -> scalarFeaturesOp a
+  SAtan a -> scalarFeaturesOp a
   SPow a b -> mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b)
   SMax a b -> mergeFeatures (ScalarFeatures False True False) (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
   SMin a b -> mergeFeatures (ScalarFeatures False False True) (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
-  SSelectPos c a b -> mergeFeatures (scalarFeaturesOp c) (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
+  SSelectGt l r a b ->
+    mergeFeatures
+      (mergeFeatures (scalarFeaturesOp l) (scalarFeaturesOp r))
+      (mergeFeatures (scalarFeaturesOp a) (scalarFeaturesOp b))
+  SGuardNz c v -> mergeFeatures (scalarFeaturesOp c) (scalarFeaturesOp v)
 
 graphScalarFeatures :: Graph -> ScalarFeatures
 graphScalarFeatures g = foldl' step noScalarFeatures (gNodes g)
@@ -1117,6 +1283,9 @@ emitScalarCExpr mf dt argExpr = go
       SSin a -> fn "sin" ++ "(" ++ go a ++ ")"
       SCos a -> fn "cos" ++ "(" ++ go a ++ ")"
       STanh a -> fn "tanh" ++ "(" ++ go a ++ ")"
+      SAsin a -> fn "asin" ++ "(" ++ go a ++ ")"
+      SAcos a -> fn "acos" ++ "(" ++ go a ++ ")"
+      SAtan a -> fn "atan" ++ "(" ++ go a ++ ")"
       SPow a b -> fn "pow" ++ "(" ++ go a ++ ", " ++ go b ++ ")"
       SMax a b -> case dt of
         I64 -> "htensor_imax64(" ++ go a ++ ", " ++ go b ++ ")"
@@ -1126,8 +1295,10 @@ emitScalarCExpr mf dt argExpr = go
         I64 -> "htensor_imin64(" ++ go a ++ ", " ++ go b ++ ")"
         F32 -> (if fastMinMax then "fminf" else "htensor_fmin_f32") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
         F64 -> (if fastMinMax then "fmin" else "htensor_fmin_f64") ++ "(" ++ go a ++ ", " ++ go b ++ ")"
-      SSelectPos c a b ->
-        "((" ++ go c ++ ") > " ++ cZeroLit dt ++ " ? (" ++ go a ++ ") : (" ++ go b ++ "))"
+      SSelectGt l r a b ->
+        "((" ++ go l ++ ") > (" ++ go r ++ ") ? (" ++ go a ++ ") : (" ++ go b ++ "))"
+      SGuardNz c v ->
+        "((" ++ go c ++ ") != " ++ cZeroLit dt ++ " ? (" ++ go v ++ ") : " ++ cZeroLit dt ++ ")"
 
 nodeInputs :: NodeOp -> [NodeId]
 nodeInputs op = case op of
@@ -1138,6 +1309,7 @@ nodeInputs op = case op of
   OpContract cs ->
     [vrNode (ctA cs), vrNode (ctB cs)]
       ++ maybe [] (\c -> [vrNode c]) (ctC cs)
+  OpScatter _ ps -> map (vrNode . spSrc) ps
 
 remapViewRef :: (NodeId -> NodeId) -> ViewRef -> ViewRef
 remapViewRef f vr = vr {vrNode = f (vrNode vr)}
@@ -1155,6 +1327,8 @@ remapNodeInputs f op = case op of
           ctB = remapViewRef f (ctB cs),
           ctC = fmap (remapViewRef f) (ctC cs)
         }
+  OpScatter bg ps ->
+    OpScatter bg [p {spSrc = remapViewRef f (spSrc p)} | p <- ps]
 
 data LowerState = LowerState
   { lsNextId :: !NodeId,
@@ -1169,7 +1343,8 @@ data LowerState = LowerState
     lsAllowAdParams :: !Bool,
     lsNextOuterRef :: !Int,
     lsOuterRefToSlot :: !(IntMap Int),
-    lsSlotToOuterRef :: !(IntMap NodeId)
+    lsSlotToOuterRef :: !(IntMap NodeId),
+    lsSubGraphMemo :: !(Map ((Word64, Word64), [NodeId]) (IntMap NodeId))
   }
 
 emptyLowerState :: Bool -> LowerState
@@ -1187,7 +1362,8 @@ emptyLowerState allowAd =
       lsAllowAdParams = allowAd,
       lsNextOuterRef = 0,
       lsOuterRefToSlot = IM.empty,
-      lsSlotToOuterRef = IM.empty
+      lsSlotToOuterRef = IM.empty,
+      lsSubGraphMemo = Map.empty
     }
 
 emitNode :: [Int] -> Int -> NodeOp -> State LowerState NodeId
@@ -1315,12 +1491,24 @@ lowerTensorsImpl allowAd arrs =
               case cast rawPayload :: Maybe AdSubGraph of
                 Nothing ->
                   error "Data.Tensor.Compiler.IR.lowerTensor: invalid ESubGraph payload type"
-                Just (AdSubGraph subG outerRefMap) -> do
+                Just (AdSubGraph digest subG outerRefMap) -> do
                   paramIds <- mapM (\(SomeTensorE pe) -> go pe) paramExprs
-                  let paramSlotMap = IM.fromList [(adParamSlot j, pid) | (j, pid) <- zip [0 :: Int ..] paramIds]
-                      subConsts = IM.fromList (zip [0 :: Int ..] (gConsts subG))
-                  subIdMap <- foldM (spliceNode paramSlotMap outerRefMap subConsts) IM.empty (gNodes subG)
-                  return (subIdMap IM.! (gOutputs subG !! outIdx))
+                  let memoKey = (digest, paramIds)
+                  mCached <- gets (Map.lookup memoKey . lsSubGraphMemo)
+                  outMap <- case mCached of
+                    Just outs -> return outs
+                    Nothing -> do
+                      let paramSlotMap = IM.fromList [(adParamSlot j, pid) | (j, pid) <- zip [0 :: Int ..] paramIds]
+                          subConsts = IM.fromList (zip [0 :: Int ..] (gConsts subG))
+                      subIdMap <- foldM (spliceNode paramSlotMap outerRefMap subConsts) IM.empty (gNodes subG)
+                      let outs =
+                            IM.fromList
+                              [ (k, subIdMap IM.! oid)
+                              | (k, oid) <- zip [0 :: Int ..] (gOutputs subG)
+                              ]
+                      modify' (\s -> s {lsSubGraphMemo = Map.insert memoKey outs (lsSubGraphMemo s)})
+                      return outs
+                  return (outMap IM.! outIdx)
             EInput (InputId slot) -> do
               when (slot < 0) $
                 error ("Data.Tensor.Compiler.IR.lowerTensor: negative input slot " ++ show slot)
@@ -1339,30 +1527,34 @@ lowerTensorsImpl allowAd arrs =
                     ++ ")"
               cid <- addConst (packConstVec vec)
               emitNode dims sz (OpConst cid)
-            EFill s -> do
-              let blk = lowerExp s
-              emitNode dims sz (OpMapReduce [] blk Nothing)
-            EMap f a -> do
-              aid <- go a
-              let blk = lowerExp (f (EVar 0))
-              emitNode dims sz (OpMapReduce [ViewRef aid (idLayout dims)] blk Nothing)
-            EZipWith f a b -> do
-              aid <- go a
-              bid <- go b
-              let blk = lowerExp (f (EVar 0) (EVar 1))
+            EPointwise expr args -> do
+              argIds <- mapM go args
+              let rawBlk = lowerExp expr
                   lay = idLayout dims
-              if aid == bid
-                then
-                  let blk' =
+                  (dedupRev, oldToDedup, _) =
+                    foldl'
+                      ( \(acc, idxMap, seen) (oldIdx, aid) ->
+                          case IM.lookup aid seen of
+                            Just newIdx -> (acc, IM.insert oldIdx newIdx idxMap, seen)
+                            Nothing ->
+                              let newIdx = IM.size seen
+                               in (ViewRef aid lay : acc, IM.insert oldIdx newIdx idxMap, IM.insert aid newIdx seen)
+                      )
+                      ([], IM.empty, IM.empty)
+                      (zip [0 :: Int ..] argIds)
+                  vrs = reverse dedupRev
+                  blk =
+                    if length vrs == length argIds
+                      then rawBlk
+                      else
                         simplifyScalarBlock
                           strictMath
                           ScalarBlock
-                            { sbBindings = map (substScalar (\_ -> SArg 0)) (sbBindings blk),
-                              sbResult = substScalar (\_ -> SArg 0) (sbResult blk)
+                            { sbBindings = map (substScalar (\i -> SArg (oldToDedup IM.! i))) (sbBindings rawBlk),
+                              sbResult = substScalar (\i -> SArg (oldToDedup IM.! i)) (sbResult rawBlk)
                             }
-                   in emitNode dims sz (OpMapReduce [ViewRef aid lay] blk' Nothing)
-                else emitNode dims sz (OpMapReduce [ViewRef aid lay, ViewRef bid lay] blk Nothing)
-            ETranspose (a :: Tensor E (m >< n >< Z) e) -> do
+              emitNode dims sz (OpMapReduce vrs blk Nothing)
+            ETranspose (a :: Matrix E m n e) -> do
               aid <- go a
               let m = fromIntegral (natVal (Proxy @m))
                   n = fromIntegral (natVal (Proxy @n))
@@ -1377,6 +1569,44 @@ lowerTensorsImpl allowAd arrs =
               st <- get
               let srcDims = lsNodeDims st IM.! aid
               emitNode dims sz (OpView (ViewRef aid (sliceAxisLayout srcDims ax start len)))
+            EPadAxis ax before _after fillVal a -> do
+              aid <- go a
+              st <- get
+              let srcDims = lsNodeDims st IM.! aid
+                  srcSz = product srcDims
+                  srcLen = srcDims !! ax
+                  dstLay = sliceAxisLayout dims ax before srcLen
+                  pieces =
+                    [ ScatterPiece (ViewRef aid (idLayout srcDims)) dstLay
+                    | srcSz > 0
+                    ]
+              emitNode dims sz (OpScatter (toScalarLit fillVal) pieces)
+            EConcatAxis ax a b -> do
+              aid <- go a
+              bid <- go b
+              st <- get
+              let dt = dtypeOf (Proxy @e)
+                  dimsA = lsNodeDims st IM.! aid
+                  dimsB = lsNodeDims st IM.! bid
+                  lenA = dimsA !! ax
+                  lenB = dimsB !! ax
+                  pieces =
+                    [ ScatterPiece (ViewRef aid (idLayout dimsA)) (sliceAxisLayout dims ax 0 lenA)
+                    | product dimsA > 0
+                    ]
+                      ++ [ ScatterPiece (ViewRef bid (idLayout dimsB)) (sliceAxisLayout dims ax lenA lenB)
+                         | product dimsB > 0
+                         ]
+              emitNode dims sz (OpScatter (litZero dt) pieces)
+            EDiagMat (a :: Vector E n e) -> do
+              aid <- go a
+              let dt = dtypeOf (Proxy @e)
+                  n = fromIntegral (natVal (Proxy @n))
+                  pieces =
+                    [ ScatterPiece (ViewRef aid (idLayout [n])) (diagLayout n)
+                    | n > 0
+                    ]
+              emitNode dims sz (OpScatter (litZero dt) pieces)
             EBroadcastRow a -> do
               aid <- go a
               case dims of
@@ -1415,38 +1645,20 @@ lowerTensorsImpl allowAd arrs =
                     ++ show sz
                     ++ " elems])"
               emitNode dims sz (OpView (ViewRef aid (idLayout dims)))
-            EMatMul (a :: Tensor E (m >< p >< Z) e) (b :: Tensor E (p >< n >< Z) e) -> do
+            EMatMul (a :: Tensor E (m ': p ': batchSh) e) (b :: Tensor E (p ': n ': batchSh) e) -> do
               aid <- go a
               bid <- go b
               let dt = dtypeOf (Proxy @e)
                   m = fromIntegral (natVal (Proxy @m))
                   p = fromIntegral (natVal (Proxy @p))
                   n = fromIntegral (natVal (Proxy @n))
+                  batch = size (Proxy @batchSh)
+                  dimsA = if batch > 1 then [m, p, batch] else [m, p]
+                  dimsB = if batch > 1 then [p, n, batch] else [p, n]
                   spec =
                     ContractSpec
-                      { ctA = ViewRef aid (idLayout [m, p]),
-                        ctB = ViewRef bid (idLayout [p, n]),
-                        ctBatch = 1,
-                        ctM = m,
-                        ctK = p,
-                        ctN = n,
-                        ctAlpha = litOne dt,
-                        ctBeta = litZero dt,
-                        ctC = Nothing
-                      }
-              emitNode dims sz (OpContract spec)
-            EBatchedMatMul (a :: BatchedMatrix E m p b e) (b :: BatchedMatrix E p n b e) -> do
-              aid <- go a
-              bid <- go b
-              let dt = dtypeOf (Proxy @e)
-                  m = fromIntegral (natVal (Proxy @m))
-                  p = fromIntegral (natVal (Proxy @p))
-                  n = fromIntegral (natVal (Proxy @n))
-                  batch = fromIntegral (natVal (Proxy @b))
-                  spec =
-                    ContractSpec
-                      { ctA = ViewRef aid (idLayout [m, p, batch]),
-                        ctB = ViewRef bid (idLayout [p, n, batch]),
+                      { ctA = ViewRef aid (idLayout dimsA),
+                        ctB = ViewRef bid (idLayout dimsB),
                         ctBatch = batch,
                         ctM = m,
                         ctK = p,
@@ -1456,7 +1668,44 @@ lowerTensorsImpl allowAd arrs =
                         ctC = Nothing
                       }
               emitNode dims sz (OpContract spec)
-            ERow i (a :: Tensor E (m >< n >< Z) e) -> do
+            EIm2Col kH kW sH sW outH outW (a :: Tensor E '[h, w, cIn, b] e) -> do
+              aid <- go a
+              let dt = dtypeOf (Proxy @e)
+                  h = fromIntegral (natVal (Proxy @h))
+                  w = fromIntegral (natVal (Proxy @w))
+                  cIn = fromIntegral (natVal (Proxy @cIn))
+                  batch = fromIntegral (natVal (Proxy @b))
+                  outHW = outH * outW
+                  kHW = kH * kW
+                  kCols = kHW * cIn
+                  pieces =
+                    if outHW == 0 || kCols == 0 || batch == 0
+                      then []
+                      else
+                        [ ScatterPiece (ViewRef aid srcLay) dstLay
+                        | kw <- [0 .. kW - 1],
+                          kh <- [0 .. kH - 1],
+                          let srcLay =
+                                normalizeLayout $
+                                  IndexLayout
+                                    (kh + h * kw)
+                                    [ Mode outH sH,
+                                      Mode outW (h * sW),
+                                      Mode cIn (h * w),
+                                      Mode batch (h * w * cIn)
+                                    ]
+                              patchIdx = kh + kH * kw
+                              dstLay =
+                                normalizeLayout $
+                                  IndexLayout
+                                    (patchIdx * outHW)
+                                    [ Mode outHW 1,
+                                      Mode cIn (outHW * kHW),
+                                      Mode batch (outHW * kCols)
+                                    ]
+                        ]
+              emitNode dims sz (OpScatter (litZero dt) pieces)
+            ERow i (a :: Matrix E m n e) -> do
               let m = fromIntegral (natVal (Proxy @m))
                   n = fromIntegral (natVal (Proxy @n))
               when (i < 0 || i >= m) $
@@ -1470,7 +1719,7 @@ lowerTensorsImpl allowAd arrs =
                     ++ " matrix"
               aid <- go a
               emitNode dims sz (OpView (ViewRef aid (rowLayout i m n)))
-            ECol j (a :: Tensor E (m >< n >< Z) e) -> do
+            ECol j (a :: Matrix E m n e) -> do
               let m = fromIntegral (natVal (Proxy @m))
                   n = fromIntegral (natVal (Proxy @n))
               when (j < 0 || j >= n) $
@@ -1484,7 +1733,7 @@ lowerTensorsImpl allowAd arrs =
                     ++ " matrix"
               aid <- go a
               emitNode dims sz (OpView (ViewRef aid (colLayout j m n)))
-            EDiag (a :: Tensor E (n >< n >< Z) e) -> do
+            EDiag (a :: Matrix E n n e) -> do
               aid <- go a
               let n = fromIntegral (natVal (Proxy @n))
               emitNode dims sz (OpView (ViewRef aid (diagLayout n)))
@@ -1542,8 +1791,11 @@ lowerTensorsImpl allowAd arrs =
               | slot >= 0 -> do
                   recordInput slot sDims
                   emitNode sDims sSz (OpInput slot)
-              | otherwise ->
-                  error ("Data.Tensor.Compiler.IR.spliceNode: unbound AD input slot " ++ show slot)
+              | otherwise -> do
+                  st <- get
+                  if lsAllowAdParams st
+                    then emitNode sDims sSz (OpInput slot)
+                    else error ("Data.Tensor.Compiler.IR.spliceNode: unbound AD input slot " ++ show slot)
             OpConst cid -> do
               newCid <- addConst (subConsts IM.! cid)
               emitNode sDims sSz (OpConst newCid)

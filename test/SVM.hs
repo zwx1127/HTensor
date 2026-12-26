@@ -8,12 +8,8 @@
 
 module SVM (testSVM) where
 
-import Data.List (nub)
 import Data.Proxy (Proxy (..))
-import Data.Tensor.Linear
-import Data.Tensor.Shape
-import Data.Tensor.Source
-import Data.Tensor.Source.Storable
+import Data.Tensor
 import qualified Data.Vector.Storable as VS
 import GHC.TypeLits (KnownNat, Nat, natVal)
 import System.Random
@@ -114,10 +110,9 @@ smo g0 steps trainX trainY gamma c = do
 
     go 0 _ _ _ _ !st = return st
     go k mLen kMat scorePlan g !st@(SMOST aVec bVal) = do
-      let (g1, g2) = split g
-          pair = take 2 . nub $ randomRs (0, mLen - 1) g1
-          i = head pair
-          j = pair !! 1
+      let (i, g1) = randomR (0, mLen - 1) g
+          (j0, g2) = randomR (0, mLen - 2) g1
+          j = if j0 >= i then j0 + 1 else j0
       scores <- run scorePlan kMat aVec trainY
       let pi' = (scores !? (i :. Z)) + bVal
           pj' = (scores !? (j :. Z)) + bVal

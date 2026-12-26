@@ -6,10 +6,12 @@ import TestBP
 import TestCompiler
 import TestEF
 import TestLR
+import TestNewFeatures
 
 spec :: Spec
 spec = do
   testCompiler
+  testNewFeatures
   it "LR" $ do
     testLR
   it "BP" $ do

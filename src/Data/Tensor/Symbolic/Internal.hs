@@ -16,6 +16,7 @@ module Data.Tensor.Symbolic.Internal
     Tensor (..),
     SomeTensorE (..),
     InputId (..),
+    input,
     Exp (..),
     SymReduceOp (..),
   )
@@ -45,13 +46,17 @@ data Exp e
   | ESin !(Exp e)
   | ECos !(Exp e)
   | ETanh !(Exp e)
+  | EAsin !(Exp e)
+  | EAcos !(Exp e)
+  | EAtan !(Exp e)
   | EPow !(Exp e) !(Exp e)
   | EMax !(Exp e) !(Exp e)
   | EMin !(Exp e) !(Exp e)
-  | ESelectPos !(Exp e) !(Exp e) !(Exp e)
+  | ESelectGt !(Exp e) !(Exp e) !(Exp e) !(Exp e)
+  | EGuardNz !(Exp e) !(Exp e)
   deriving (Eq, Ord, Show)
 
-instance Num e => Num (Exp e) where
+instance (Num e) => Num (Exp e) where
   (+) = EAdd
   (-) = ESub
   (*) = EMul
@@ -60,11 +65,11 @@ instance Num e => Num (Exp e) where
   signum = ESignum
   fromInteger = ELit . fromInteger
 
-instance Fractional e => Fractional (Exp e) where
+instance (Fractional e) => Fractional (Exp e) where
   (/) = EDiv
   fromRational = ELit . fromRational
 
-instance Floating e => Floating (Exp e) where
+instance (Floating e) => Floating (Exp e) where
   pi = ELit pi
   exp = EExp
   log = ELog
@@ -73,9 +78,9 @@ instance Floating e => Floating (Exp e) where
   sin = ESin
   cos = ECos
   tanh = ETanh
-  asin _ = error "Exp.asin is not supported"
-  acos _ = error "Exp.acos is not supported"
-  atan _ = error "Exp.atan is not supported"
+  asin = EAsin
+  acos = EAcos
+  atan = EAtan
   sinh x = (exp x - exp (negate x)) / 2
   cosh x = (exp x + exp (negate x)) / 2
   asinh x = log (x + sqrt (x * x + 1))
@@ -87,6 +92,11 @@ data E
 newtype InputId = InputId {unInputId :: Int}
   deriving (Eq, Ord, Show)
 
+-- | Low-level positional input slot constructor (used internally by 'Compilable' HOAS lowering).
+{-# INLINE input #-}
+input :: (Shape sh) => Int -> Tensor E sh e
+input = EInput . InputId
+
 data SymReduceOp
   = SymSum
   | SymMax
@@ -97,32 +107,45 @@ instance TensorRepr E where
   data Tensor E sh e where
     EInput :: (Shape sh) => !InputId -> Tensor E sh e
     EConst :: (Shape sh, Storable e) => !(Tensor S sh e) -> Tensor E sh e
-    EFill :: (Shape sh) => !(Exp e) -> Tensor E sh e
-    EMap :: (Shape sh) => !(Exp e -> Exp e) -> !(Tensor E sh e) -> Tensor E sh e
-    EZipWith :: (Shape sh) => !(Exp e -> Exp e -> Exp e) -> !(Tensor E sh e) -> !(Tensor E sh e) -> Tensor E sh e
+    -- | Unified N-ary pointwise expression (@N >= 0@), subsuming fill, map, and N-way zipWith.
+    EPointwise :: (Shape sh) => !(Exp e) -> ![Tensor E sh e] -> Tensor E sh e
     ETranspose :: (KnownNat m, KnownNat n) => !(Matrix E m n e) -> Matrix E n m e
     EPermute :: (Shape sh, Shape shOut) => ![Int] -> !(Tensor E sh e) -> Tensor E shOut e
     ESliceAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
+    EPadAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !Int -> !e -> !(Tensor E sh e) -> Tensor E shOut e
+    EConcatAxis :: (Shape sh1, Shape sh2, Shape shOut) => !Int -> !(Tensor E sh1 e) -> !(Tensor E sh2 e) -> Tensor E shOut e
+    EDiagMat :: (KnownNat n) => !(Vector E n e) -> Matrix E n n e
     EBroadcastRow :: (KnownNat m, KnownNat n) => !(Vector E n e) -> Matrix E m n e
     EBroadcastCol :: (KnownNat m, KnownNat n) => !(Vector E m e) -> Matrix E m n e
     EBroadcastScalar :: (Shape sh) => !(Scalar E e) -> Tensor E sh e
     EExpandAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
     EReshape :: (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
     EView :: (Shape sh1, Shape sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
-    EMatMul :: (KnownNat m, KnownNat p, KnownNat n) => !(Matrix E m p e) -> !(Matrix E p n e) -> Matrix E m n e
-    EBatchedMatMul :: (KnownNat m, KnownNat p, KnownNat n, KnownNat b) => !(BatchedMatrix E m p b e) -> !(BatchedMatrix E p n b e) -> BatchedMatrix E m n b e
+    -- | Unified 2D, 3D batched, and N-D strided-batched matrix contraction over any @batchSh :: [Nat]@.
+    EMatMul ::
+      (KnownNat m, KnownNat p, KnownNat n, Shape batchSh) =>
+      !(Tensor E (m ': p ': batchSh) e) ->
+      !(Tensor E (p ': n ': batchSh) e) ->
+      Tensor E (m ': n ': batchSh) e
+    EIm2Col ::
+      (KnownNat h, KnownNat w, KnownNat cIn, KnownNat b, Shape outSh) =>
+      !Int ->
+      !Int ->
+      !Int ->
+      !Int ->
+      !Int ->
+      !Int ->
+      !(Tensor E '[h, w, cIn, b] e) ->
+      Tensor E outSh e
     ERow :: (KnownNat m, KnownNat n) => !Int -> !(Matrix E m n e) -> Vector E n e
     ECol :: (KnownNat m, KnownNat n) => !Int -> !(Matrix E m n e) -> Vector E m e
     EDiag :: (KnownNat n) => !(Matrix E n n e) -> Vector E n e
     ESumAll :: (Shape sh) => !(Tensor E sh e) -> Scalar E e
     EReduceAll :: (Shape sh) => !SymReduceOp -> !(Tensor E sh e) -> Scalar E e
     EReduceAxis :: (Shape sh, Shape shOut) => !SymReduceOp -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
-    ELet :: (Shape sh1, Shape sh2) => !(Tensor E sh1 e) -> (Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
+    ELet :: (Shape sh1, Shape sh2) => !(Tensor E sh1 e) -> !(Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
     ERef :: (Shape sh) => !Int -> Tensor E sh e
-    -- | Internal differentiable parameter marker used during symbolic AD lowering.
     EAdParam :: (Shape sh) => !Int -> Tensor E sh e
-    -- | Internal opaque spliced sub-graph (used by closed reverse-mode AD to preserve 100% DAG sharing).
-    -- Carries the bound parameter expressions, a pure opaque graph payload, and the output index.
     ESubGraph :: (Shape sh, Typeable subG) => ![SomeTensorE e] -> !subG -> !Int -> Tensor E sh e
 
   {-# INLINE reshape #-}
@@ -133,7 +156,7 @@ instance TensorRepr E where
 
 instance Fillable E e where
   {-# INLINE repeatTensor #-}
-  repeatTensor = EFill . ELit
+  repeatTensor x = EPointwise (ELit x) []
 
 -- | Existential wrapper for heterogeneous-shape symbolic tensors (used by multi-output & AD).
 data SomeTensorE e where

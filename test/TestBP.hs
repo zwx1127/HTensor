@@ -6,10 +6,7 @@ module TestBP
   )
 where
 
-import Data.Tensor.Linear.Base
-import Data.Tensor.Shape
-import Data.Tensor.Source
-import Data.Tensor.Source.Storable
+import Data.Tensor
 import Neural
 import Test.Hspec
 

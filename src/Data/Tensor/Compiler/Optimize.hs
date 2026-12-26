@@ -168,10 +168,71 @@ passAlgebraicAndViews mf g =
                       | otherwise ->
                           -- Pure layout copy lowers to first-class OpView so it composes with neighbors
                           (n {nodeOp = OpView (ViewRef x lay)} : acc, cnt + 1, aliases)
+                    (Just (ReduceSpec rop rlen), [ViewRef x lay], ScalarBlock [] (SArg 0))
+                      | rlen > 1,
+                        Just tailLay <- stripConstantReduceMode rlen sz lay ->
+                          case rop of
+                            RedSum
+                              | dt == I64 || allowReassoc mf ->
+                                  let rlenLit = intToScalarLit dt rlen
+                                      scaledBlk = simplifyScalarBlock mf (scalarBlock (SMul (SLit rlenLit) (SArg 0)))
+                                   in (n {nodeOp = OpMapReduce [ViewRef x tailLay] scaledBlk Nothing} : acc, cnt + 1, aliases)
+                              | otherwise ->
+                                  let changed = xs' /= xs || blk' /= blk
+                                      n' = n {nodeOp = OpMapReduce xs' blk' mRed}
+                                   in (n' : acc, cnt + if changed then 1 else 0, aliases)
+                            RedMax ->
+                              (n {nodeOp = OpView (ViewRef x tailLay)} : acc, cnt + 1, aliases)
+                            RedMin ->
+                              (n {nodeOp = OpView (ViewRef x tailLay)} : acc, cnt + 1, aliases)
                     _ ->
                       let changed = xs' /= xs || blk' /= blk
                           n' = n {nodeOp = OpMapReduce xs' blk' mRed}
                        in (n' : acc, cnt + if changed then 1 else 0, aliases)
+            OpScatter bg ps ->
+              let (ps', absorbed) = foldl' simplifyPiece ([], 0 :: Int) ps
+                  psFinal = reverse ps'
+                  simplifyPiece (pAcc, aCnt) (ScatterPiece (ViewRef srcId srcLayRaw) dstLayRaw) =
+                    let srcLay = normalizeLayout srcLayRaw
+                        dstLay = normalizeLayout dstLayRaw
+                        pSz = layoutSize dstLay
+                     in if pSz == 0
+                          then (pAcc, aCnt + 1)
+                          else case IM.lookup srcId nmap of
+                            -- Absorb upstream OpView into scatter source
+                            Just (IRNode _ _ _ (OpView (ViewRef orig origLay)))
+                              | Just compSrc <- composeLayout origLay srcLay ->
+                                  (ScatterPiece (ViewRef (resolve orig) compSrc) dstLay : pAcc, aCnt + 1)
+                            -- Flatten nested OpScatter (e.g. pad2D or chained concatAxis) into 1 zero-scratch scatter
+                            Just (IRNode _ _ innerSz (OpScatter innerBg innerPs))
+                              | isIdentityIso (layoutMorphism innerSz pSz srcLay),
+                                let innerCov = sum [layoutSize (spDstLayout ip) | ip <- innerPs],
+                                innerBg == bg || innerCov == innerSz,
+                                let outerDstMorph = layoutMorphism sz pSz dstLay,
+                                Just composedInner <-
+                                  traverse
+                                    ( \(ScatterPiece iSrc iDst) ->
+                                        let innerDstMorph = layoutMorphism innerSz (layoutSize iDst) iDst
+                                         in ScatterPiece (iSrc {vrNode = resolve (vrNode iSrc)}) . lmLayout
+                                              <$> composeMorphism outerDstMorph innerDstMorph
+                                    )
+                                    innerPs ->
+                                  (reverse composedInner ++ pAcc, aCnt + 1)
+                            _ ->
+                              let changedPiece = srcLay /= srcLayRaw || dstLay /= dstLayRaw
+                               in ( ScatterPiece (ViewRef srcId srcLay) dstLay : pAcc,
+                                    aCnt + if changedPiece then 1 else 0
+                                  )
+               in case psFinal of
+                    [] ->
+                      (n {nodeOp = OpMapReduce [] (scalarBlock (SLit bg)) Nothing} : acc, cnt + 1, aliases)
+                    [ScatterPiece srcRef dstLay]
+                      | isIdentityLayout sz dstLay ->
+                          (n {nodeOp = OpView srcRef} : acc, cnt + 1, aliases)
+                    _ ->
+                      let op' = OpScatter bg psFinal
+                          changed = absorbed > 0 || op' /= op
+                       in (n {nodeOp = op'} : acc, cnt + if changed then 1 else 0, aliases)
             _ ->
               (n {nodeOp = op} : acc, cnt, aliases)
 
@@ -631,9 +692,11 @@ passDCEandCSE g =
 planMemory :: Graph -> MemoryPlan
 planMemory = fst . planMemoryWithNaive
 
-isZeroCopyViewNode :: IRNode -> Bool
-isZeroCopyViewNode n = case nodeOp n of
-  OpView (ViewRef _ lay) -> isIdentityLayout (nodeSize n) lay
+isZeroCopyViewNode :: IntMap IRNode -> IRNode -> Bool
+isZeroCopyViewNode nmap n = case nodeOp n of
+  OpView (ViewRef x lay)
+    | Just srcNode <- IM.lookup x nmap ->
+        isIdentityIso (layoutMorphism (nodeSize srcNode) (nodeSize n) lay)
   _ -> False
 
 planMemoryWithNaive :: Graph -> (MemoryPlan, Int)
@@ -644,8 +707,8 @@ planMemoryWithNaive g =
       outs = gOutputs g
       rootOf nid = case IM.lookup nid nmap of
         Just n
-          | OpView (ViewRef x lay) <- nodeOp n,
-            isIdentityLayout (nodeSize n) lay ->
+          | OpView (ViewRef x _) <- nodeOp n,
+            isZeroCopyViewNode nmap n ->
               rootOf x
         _ -> nid
       -- For each output index k, claim rootOf out_k -> LocOutput k if computable and unclaimed.
@@ -678,9 +741,17 @@ planMemoryWithNaive g =
           )
           initLastUse
           (zip [0 ..] nodes)
-      initState = (IM.empty, IM.empty, IS.empty, 0 :: Int)
-      (locMap, slotSizes, _, naiveCount) =
+      initState = (IM.empty, IM.empty, IS.empty)
+      (locMap, slotSizes, _) =
         foldl' (assignStep nmap uses rootOf directOutMap lastUse) initState (zip [0 ..] nodes)
+      naiveCount =
+        length
+          [ n
+          | n <- nodes,
+            canWriteDirect n,
+            not (isZeroCopyViewNode nmap n),
+            not (IM.member (nodeId n) directOutMap)
+          ]
    in ( MemoryPlan
           { mpSlotSizes = IM.elems slotSizes,
             mpNodeLoc = locMap,
@@ -693,14 +764,13 @@ planMemoryWithNaive g =
       case IM.lookup cur nmap of
         Just (IRNode _ _ sz (OpContract cs))
           | Just (ViewRef cId cLay) <- ctC cs,
-            isIdentityLayout sz cLay,
             let cRoot = rootOf cId,
             cRoot /= rootOf (vrNode (ctA cs)),
             cRoot /= rootOf (vrNode (ctB cs)),
             IM.findWithDefault 0 cRoot uses == 1,
             not (IM.member cRoot dom),
             Just cNode <- IM.lookup cRoot nmap,
-            nodeSize cNode == sz,
+            isIdentityIso (layoutMorphism (nodeSize cNode) sz cLay),
             canWriteDirect cNode ->
               collectDirectAccumChain nmap uses rootOf outIdx cRoot (IM.insert cRoot outIdx dom)
         _ -> dom
@@ -709,12 +779,11 @@ planMemoryWithNaive g =
     canWriteDirect (IRNode _ _ _ (OpConst _)) = False
     canWriteDirect _ = True
 
-    assignStep nmap uses rootOf directOutMap lastUse (locMap, slotSizes, freeSlots, naiveCnt) (stepIdx, n) =
+    assignStep nmap uses rootOf directOutMap lastUse (locMap, slotSizes, freeSlots) (stepIdx, n) =
       let nid = nodeId n
           inPlaceScratchSlot = case nodeOp n of
             OpContract cs
               | Just (ViewRef cId cLay) <- ctC cs,
-                isIdentityLayout (nodeSize n) cLay,
                 let cRoot = rootOf cId,
                 cRoot /= rootOf (vrNode (ctA cs)),
                 cRoot /= rootOf (vrNode (ctB cs)),
@@ -722,30 +791,48 @@ planMemoryWithNaive g =
                 IM.findWithDefault (-1) cRoot lastUse == stepIdx,
                 Just (LocScratch sId) <- IM.lookup cRoot locMap,
                 Just cNode <- IM.lookup cRoot nmap,
-                nodeSize cNode == nodeSize n ->
+                isIdentityIso (layoutMorphism (nodeSize cNode) (nodeSize n) cLay) ->
                   Just sId
+            -- Safe in-place elementwise scratch reuse: when a same-sized scratch operand is accessed
+            -- strictly 1-to-1 (identity isomorphism) and dies at this step, overwrite it in-place.
+            OpMapReduce xs _ Nothing ->
+              let sz = nodeSize n
+                  candidates =
+                    [ sId
+                    | ViewRef dep lay <- xs,
+                      let r = rootOf dep,
+                      IM.findWithDefault (-1) r lastUse == stepIdx,
+                      Just rNode <- [IM.lookup r nmap],
+                      isIdentityIso (layoutMorphism (nodeSize rNode) sz lay),
+                      Just (LocScratch sId) <- [IM.lookup r locMap],
+                      IM.findWithDefault 0 sId slotSizes >= sz,
+                      -- Every reference to the same root in xs must be 1-to-1 identity
+                      all (\vr -> rootOf (vrNode vr) /= r || isIdentityIso (layoutMorphism (nodeSize rNode) sz (vrLayout vr))) xs
+                    ]
+               in case candidates of
+                    (sId : _) -> Just sId
+                    [] -> Nothing
             _ -> Nothing
-          (locMap', slotSizes', freeSlots', naiveCnt', reusedSlot) = case nodeOp n of
+          (locMap', slotSizes', freeSlots', reusedSlot) = case nodeOp n of
             OpInput k ->
-              (IM.insert nid (LocInput k) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+              (IM.insert nid (LocInput k) locMap, slotSizes, freeSlots, Nothing)
             OpConst k ->
-              (IM.insert nid (LocConst k) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+              (IM.insert nid (LocConst k) locMap, slotSizes, freeSlots, Nothing)
             OpView (ViewRef x _)
-              | isZeroCopyViewNode n ->
+              | isZeroCopyViewNode nmap n ->
                   let loc = locMap IM.! x
-                   in (IM.insert nid loc locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+                   in (IM.insert nid loc locMap, slotSizes, freeSlots, Nothing)
             _
               | Just outIdx <- IM.lookup nid directOutMap ->
-                  (IM.insert nid (LocOutput outIdx) locMap, slotSizes, freeSlots, naiveCnt, Nothing)
+                  (IM.insert nid (LocOutput outIdx) locMap, slotSizes, freeSlots, Nothing)
               | Just sId <- inPlaceScratchSlot ->
-                  (IM.insert nid (LocScratch sId) locMap, slotSizes, freeSlots, naiveCnt, Just sId)
+                  (IM.insert nid (LocScratch sId) locMap, slotSizes, freeSlots, Just sId)
               | otherwise ->
                   let reqSz = nodeSize n
                       (slotId, slotSizesNext, freeAfterAlloc) = allocSlot reqSz slotSizes freeSlots
                    in ( IM.insert nid (LocScratch slotId) locMap,
                         slotSizesNext,
                         freeAfterAlloc,
-                        naiveCnt + 1,
                         Nothing
                       )
           freedNow =
@@ -757,7 +844,7 @@ planMemoryWithNaive g =
               Just sId /= reusedSlot
             ]
           freeSlotsFinal = foldl' (flip IS.insert) freeSlots' freedNow
-       in (locMap', slotSizes', freeSlotsFinal, naiveCnt')
+       in (locMap', slotSizes', freeSlotsFinal)
 
     allocSlot reqSz slotSizes freeSlots =
       let indexedFree = [(sId, slotSizes IM.! sId) | sId <- IS.toList freeSlots]
@@ -776,3 +863,25 @@ planMemoryWithNaive g =
 updateAt :: Int -> a -> [a] -> [a]
 updateAt idx val xs =
   take idx xs ++ [val] ++ drop (idx + 1) xs
+
+intToScalarLit :: DType -> Int -> ScalarLit
+intToScalarLit F32 k = LitF32 (fromIntegral k)
+intToScalarLit F64 k = LitF64 (fromIntegral k)
+intToScalarLit I64 k = LitI64 (fromIntegral k)
+
+-- | Recognize an 'IndexLayout' whose innermost reduction dimension @rlen@ has stride 0
+-- (i.e. every reduction step reads the exact same physical element), returning the
+-- residual layout over the outer @outSz@ elements.
+stripConstantReduceMode :: Int -> Int -> IndexLayout -> Maybe IndexLayout
+stripConstantReduceMode rlen outSz lay
+  | outSz <= 0 || isZeroSizeLayout lay = Just emptyLayout
+  | otherwise =
+      let IndexLayout off ms = normalizeLayout lay
+       in case ms of
+            [] -> Just (constOffsetLayout off outSz)
+            [Mode _ 0] -> Just (constOffsetLayout off outSz)
+            (Mode d0 0 : rest)
+              | d0 == rlen -> Just (normalizeLayout (IndexLayout off rest))
+              | d0 > rlen && d0 `rem` rlen == 0 ->
+                  Just (normalizeLayout (IndexLayout off (Mode (d0 `quot` rlen) 0 : rest)))
+            _ -> Nothing

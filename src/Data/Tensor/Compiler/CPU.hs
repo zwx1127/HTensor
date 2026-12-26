@@ -14,13 +14,9 @@
 
 module Data.Tensor.Compiler.CPU
   ( CPU,
-    CompiledPlan,
-    cpGraph,
-    cpMemoryPlan,
-    cpOptStats,
-    cpSourceC,
-    cpOutputSize,
-    SomeTensorS (..),
+    SomeTensorS,
+    SomeTensor (..),
+    SomeMutTensor (..),
     Compilable (..),
     Runnable (..),
     RunFn,
@@ -34,6 +30,10 @@ module Data.Tensor.Compiler.CPU
     compileWith,
     run,
     runInto,
+    runIntoAsync,
+    syncPlan,
+    runHost,
+    runHostInto,
     compute,
     computeWith,
     clonePlan,
@@ -41,7 +41,10 @@ module Data.Tensor.Compiler.CPU
     compileRawWith,
     runN,
     runNInto,
-    runNIntoPtr,
+    runNIntoAsync,
+    runHostN,
+    runHostNInto,
+    runHostNIntoPtrs,
   )
 where
 
@@ -53,15 +56,14 @@ import qualified Data.IntMap.Strict as IM
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Backend
 import Data.Tensor.Compiler.Common
 import Data.Tensor.Compiler.EGraph (cpuCostModel)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
-import Data.Tensor.Shape
-import Data.Tensor.Source.Storable
-import Data.Tensor.Symbolic
+import Data.Tensor.Source.Storable (S)
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
 import Foreign.Ptr (FunPtr, Ptr, castPtr)
@@ -79,24 +81,6 @@ import System.Process (readProcessWithExitCode)
 
 -- | Backend tag for CPU C99 + OpenMP/SIMD + OpenBLAS JIT execution.
 data CPU
-
--- | Backwards-compatible alias for a CPU compiled execution plan.
-type CompiledPlan = Plan CPU
-
-cpGraph :: Plan b ins sh e -> Graph
-cpGraph = planGraph
-
-cpMemoryPlan :: Plan b ins sh e -> MemoryPlan
-cpMemoryPlan = planMemoryPlan
-
-cpOptStats :: Plan b ins sh e -> OptStats
-cpOptStats = planStats
-
-cpSourceC :: Plan b ins sh e -> String
-cpSourceC = planSource
-
-cpOutputSize :: Plan b ins sh e -> Int
-cpOutputSize = planOutputSize
 
 type RawKernelFn = Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> IO ()
 
@@ -158,25 +142,40 @@ getArchFingerprint cc isNative =
         let fp = unlines [take 200 ver, tgt]
         return (Map.insert (cc, isNative) fp cache, fp)
 
+-- | Mandatory semantic compiler flags enforced by 'MathFlags' even when a custom
+-- @HTENSOR_CFLAGS@ baseline is supplied (e.g. preventing FMA contraction in 'strictConfig').
+mathFlagsPolicyFlags :: MathFlags -> [String]
+mathFlagsPolicyFlags mf
+  | not (allowFMA mf) = ["-ffp-contract=off"]
+  | otherwise = []
+
 resolveCPUConfig :: Maybe CompileConfig -> IO CompileConfig
 resolveCPUConfig (Just cfg) = return cfg
 resolveCPUConfig Nothing = do
   mCFlags <- lookupEnv "HTENSOR_CFLAGS"
-  envConfigWithExtraFlags (maybe [] words mCFlags)
+  mExtraCFlags <- lookupEnv "HTENSOR_EXTRA_CFLAGS"
+  envConfigWithExtraFlags (maybe [] words mCFlags ++ maybe [] words mExtraCFlags)
 
 loadJitConfig :: CompileConfig -> IO JitConfig
 loadJitConfig compileCfg = do
   mHcc <- lookupEnv "HTENSOR_CC"
   mCc <- lookupEnv "CC"
   let cc = fromMaybe "gcc" (nonEmptyEnv mHcc `orElseMaybe` nonEmptyEnv mCc)
+      mf = mathFlags compileCfg
   mCFlags <- lookupEnv "HTENSOR_CFLAGS"
-  let cflags = case nonEmptyEnv mCFlags of
-        Just s -> words s
-        Nothing -> defaultCFlags (mathFlags compileCfg)
+  mExtraCFlags <- lookupEnv "HTENSOR_EXTRA_CFLAGS"
+  let extraCFlags = maybe [] words (nonEmptyEnv mExtraCFlags)
+      baseCFlags = case nonEmptyEnv mCFlags of
+        Just s -> words s ++ mathFlagsPolicyFlags mf
+        Nothing -> defaultCFlags mf
+      cflags = baseCFlags ++ extraCFlags
   mLDFlags <- lookupEnv "HTENSOR_LDFLAGS"
-  let ldflags = case nonEmptyEnv mLDFlags of
+  mExtraLDFlags <- lookupEnv "HTENSOR_EXTRA_LDFLAGS"
+  let extraLDFlags = maybe [] words (nonEmptyEnv mExtraLDFlags)
+      baseLDFlags = case nonEmptyEnv mLDFlags of
         Just s -> words s
         Nothing -> defaultLDFlags
+      ldflags = baseLDFlags ++ extraLDFlags
   cacheDir <- defaultCacheDir
   fp <- getArchFingerprint cc ("-march=native" `elem` cflags)
   return
@@ -247,13 +246,11 @@ compileAndLoadC cfg src = do
             return (Map.insert h lib cache, fn)
 
 -- C99 + OpenMP/SIMD + OpenBLAS code generation
-emitC :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
-emitC = emitCWith defaultConfig
+emitC :: (Compilable f, TensorScalar (CompiledElem f)) => f -> String
+emitC = emitOn @CPU
 
-emitCWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
-emitCWith cfg arr =
-  let (optG, plan, _stats) = optimizeGraphWith cfg (lowerTensor arr)
-   in emitCGraphWith cfg optG plan
+emitCWith :: (Compilable f, TensorScalar (CompiledElem f)) => CompileConfig -> f -> String
+emitCWith = emitOnWith @CPU
 
 emitCGraph :: Graph -> MemoryPlan -> String
 emitCGraph = emitCGraphWith defaultConfig
@@ -461,7 +458,7 @@ emitNodeC mf dt ty nodePtr n =
         OpInput _ -> []
         OpConst _ -> []
         OpView (ViewRef src lay)
-          | sz == 0 || isIdentityLayout sz lay -> []
+          | sz == 0 || dst == nodePtr src -> []
           | isContiguousLayout sz lay ->
               [ "  { /* %" ++ nidStr ++ " contiguous view copy */",
                 "    memcpy("
@@ -566,8 +563,10 @@ emitNodeC mf dt ty nodePtr n =
         OpMapReduce _ _ Nothing | sz == 0 -> []
         OpMapReduce xs blk Nothing ->
           let ompThresh = if blockHasTranscendental blk then 16384 else 65536
+              hasInPlaceAlias = any (\vr -> nodePtr (vrNode vr) == dst) xs
+              rQual = if hasInPlaceAlias then "" else " restrict"
               argDecls =
-                [ "    const " ++ ty ++ "* restrict a" ++ show i ++ " = " ++ nodePtr (vrNode vr) ++ ";"
+                [ "    const " ++ ty ++ "*" ++ rQual ++ " a" ++ show i ++ " = " ++ nodePtr (vrNode vr) ++ ";"
                 | (i, vr) <- zip [0 :: Int ..] xs
                 ]
               scalarHoists =
@@ -589,7 +588,7 @@ emitNodeC mf dt ty nodePtr n =
                                     ["      const " ++ ty ++ " b" ++ show i ++ " = a" ++ show i ++ "[" ++ (if off == 0 then "j" else show off ++ "ULL + j") ++ "];"]
                                   Nothing
                                     | isIdentityLayout sz (vrLayout vr) ->
-                                        ["      const " ++ ty ++ "* restrict c" ++ show i ++ " = a" ++ show i ++ " + j * (size_t)" ++ show m ++ "ULL;"]
+                                        ["      const " ++ ty ++ "*" ++ rQual ++ " c" ++ show i ++ " = a" ++ show i ++ " + j * (size_t)" ++ show m ++ "ULL;"]
                                     | otherwise -> []
                               | (i, vr) <- zip [0 :: Int ..] xs
                               ]
@@ -606,11 +605,11 @@ emitNodeC mf dt ty nodePtr n =
                           innerBody = emitBlockBodyC mf dt ty "        " argExpr2D "dst_col[i]" blk
                        in ["  { /* %" ++ nidStr ++ " elementwise (2D fused broadcast) */"]
                             ++ argDecls
-                            ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
+                            ++ ["    " ++ ty ++ "*" ++ rQual ++ " dst = " ++ dst ++ ";"]
                             ++ scalarHoists
                             ++ [ ompOuter,
                                  "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
-                                 "      " ++ ty ++ "* restrict dst_col = dst + j * (size_t)" ++ show m ++ "ULL;"
+                                 "      " ++ ty ++ "*" ++ rQual ++ " dst_col = dst + j * (size_t)" ++ show m ++ "ULL;"
                                ]
                             ++ colHoists
                             ++ [ "      #pragma omp simd",
@@ -634,7 +633,7 @@ emitNodeC mf dt ty nodePtr n =
                       loopBody = emitBlockBodyC mf dt ty "      " argExpr1D "dst[i]" blk
                    in ["  { /* %" ++ nidStr ++ " elementwise */"]
                         ++ argDecls
-                        ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
+                        ++ ["    " ++ ty ++ "*" ++ rQual ++ " dst = " ++ dst ++ ";"]
                         ++ scalarHoists
                         ++ [ pragma,
                              "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {"
@@ -653,6 +652,8 @@ emitNodeC mf dt ty nodePtr n =
           emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
         OpContract cs ->
           emitContractCPU mf dt ty nodePtr dst nidStr cs
+        OpScatter bg ps ->
+          emitScatterCPU dt ty nodePtr dst nidStr sz bg ps
 
 emitMapReduceCPU ::
   MathFlags ->
@@ -1108,6 +1109,79 @@ emitContractCPU mf dt ty nodePtr dst nidStr cs
     k = ctK cs
     n' = ctN cs
 
+emitScatterCPU ::
+  DType ->
+  String ->
+  (NodeId -> String) ->
+  String ->
+  String ->
+  Int ->
+  ScalarLit ->
+  [ScatterPiece] ->
+  [String]
+emitScatterCPU dt ty nodePtr dst nidStr sz bg ps
+  | sz == 0 = []
+  | otherwise =
+      let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+          bgStmts
+            | covered >= sz = []
+            | isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg) =
+                [ "    memset(dst, 0, (size_t)" ++ show sz ++ "ULL * sizeof(" ++ ty ++ "));"
+                ]
+            | otherwise =
+                let pragma =
+                      if sz >= 65536
+                        then "    #pragma omp parallel for simd schedule(static)"
+                        else "    #pragma omp simd"
+                 in [ "    const " ++ ty ++ " bg_val = " ++ cLiteral dt bg ++ ";",
+                      pragma,
+                      "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {",
+                      "      dst[i] = bg_val;",
+                      "    }"
+                    ]
+          pieceStmts = concatMap emitPiece (zip [0 :: Int ..] ps)
+          emitPiece (pIdx, ScatterPiece (ViewRef srcId srcLay) dstLay) =
+            let pSz = layoutSize dstLay
+             in if pSz == 0
+                  then []
+                  else
+                    if isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay
+                      then
+                        [ "    memcpy("
+                            ++ ptrWithOffset "dst" (layOffset dstLay)
+                            ++ ", "
+                            ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
+                            ++ ", (size_t)"
+                            ++ show pSz
+                            ++ "ULL * sizeof("
+                            ++ ty
+                            ++ "));"
+                        ]
+                      else
+                        let pragma =
+                              if pSz >= 65536
+                                then "      #pragma omp parallel for simd schedule(static)"
+                                else "      #pragma omp simd"
+                            srcVar = "src_p" ++ show pIdx
+                            srcElem =
+                              if isScalarLayout srcLay
+                                then srcVar ++ "[" ++ show (layOffset srcLay) ++ "ULL]"
+                                else srcVar ++ "[" ++ emitLayoutIndexC "i" srcLay ++ "]"
+                         in [ "    {",
+                              "      const " ++ ty ++ "* restrict " ++ srcVar ++ " = " ++ nodePtr srcId ++ ";",
+                              pragma,
+                              "      for (size_t i = 0; i < (size_t)" ++ show pSz ++ "ULL; ++i) {",
+                              "        dst[" ++ emitLayoutIndexC "i" dstLay ++ "] = " ++ srcElem ++ ";",
+                              "      }",
+                              "    }"
+                            ]
+       in [ "  { /* %" ++ nidStr ++ " scatter */",
+            "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"
+          ]
+            ++ bgStmts
+            ++ pieceStmts
+            ++ ["  }"]
+
 -- Backend CPU instance & CPU-defaulted convenience API
 withScratchPtrs :: (Storable e) => [VSM.IOVector e] -> ([Ptr ()] -> IO a) -> IO a
 withScratchPtrs [] cont = cont []
@@ -1115,6 +1189,7 @@ withScratchPtrs (v : vs) cont =
   VSM.unsafeWith v $ \p -> withScratchPtrs vs (\ps -> cont (castPtr p : ps))
 
 instance Backend CPU where
+  type NativeRepr CPU = S
   data BackendState CPU e = CPUBackendState
     { cpuKernel :: !RawKernelFn,
       cpuScratch :: !(MVar [VSM.IOVector e]),
@@ -1147,11 +1222,35 @@ instance Backend CPU where
     scratchLock <- newMVar scratches
     return st {cpuScratch = scratchLock}
 
-  backendRunNIntoPtrs _ g outSzs st inputs (outPtrs :: [Ptr e]) = do
-    validateHostInputs "Data.Tensor.Compiler.CPU.runNIntoPtrs" g inputs
+  backendCreateNative _ = create
+
+  backendRunNativeInto _ _ plan inputs mutOuts =
+    withMutHostPtrs mutOuts $ \lenPtrs -> do
+      let expectedSzs = planOutputSizes plan
+      unless (length lenPtrs == length expectedSzs) $
+        error $
+          "Data.Tensor.Compiler.CPU.runInto: output count mismatch (expected "
+            ++ show (length expectedSzs)
+            ++ ", got "
+            ++ show (length lenPtrs)
+            ++ ")"
+      forM_ (zip3 [0 :: Int ..] expectedSzs lenPtrs) $ \(k, expected, (actual, _)) ->
+        unless (actual == expected) $
+          error $
+            "Data.Tensor.Compiler.CPU.runInto: output "
+              ++ show k
+              ++ " mutable buffer length mismatch (expected "
+              ++ show expected
+              ++ ", got "
+              ++ show actual
+              ++ ")"
+      backendRunHostIntoPtrs (Proxy @CPU) (planGraph plan) expectedSzs (planBackendState plan) inputs (map snd lenPtrs)
+
+  backendRunHostIntoPtrs _ g outSzs st inputs (outPtrs :: [Ptr e]) = do
+    validateHostInputs "Data.Tensor.Compiler.CPU.runHostNIntoPtrs" g inputs
     unless (length outPtrs == length outSzs) $
       error $
-        "Data.Tensor.Compiler.CPU.runNIntoPtrs: output pointer count mismatch (expected "
+        "Data.Tensor.Compiler.CPU.runHostNIntoPtrs: output pointer count mismatch (expected "
           ++ show (length outSzs)
           ++ ", got "
           ++ show (length outPtrs)
@@ -1166,15 +1265,15 @@ instance Backend CPU where
             let inBytes = someTensorActualSize inp * elemBytes
              in when (rangesOverlap outRaw outBytes inPtr inBytes) $
                   error $
-                    "Data.Tensor.Compiler.CPU.runNIntoPtrs: output buffer "
+                    "Data.Tensor.Compiler.CPU.runHostNIntoPtrs: output buffer "
                       ++ show outIdx
                       ++ " overlaps input slot "
                       ++ show slot
-                      ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+                      ++ " (in-place aliasing is disallowed; use a separate mutable output buffer)"
           forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(otherIdx, otherRaw, otherBytes) ->
             when (outIdx < otherIdx && rangesOverlap outRaw outBytes otherRaw otherBytes) $
               error $
-                "Data.Tensor.Compiler.CPU.runNIntoPtrs: output buffer "
+                "Data.Tensor.Compiler.CPU.runHostNIntoPtrs: output buffer "
                   ++ show outIdx
                   ++ " overlaps output buffer "
                   ++ show otherIdx
@@ -1187,27 +1286,43 @@ instance Backend CPU where
                   withPtrArrayOrNull outRaws $ \outArr ->
                     cpuKernel st inArr cArr sArr outArr
 
-compileRaw :: forall ins sh e. (TensorScalar e, Shape sh) => Tensor E sh e -> IO (CompiledPlan ins sh e)
+compileRaw ::
+  forall ins t.
+  (SymbolicOutputs t, TensorScalar (SymOutElem t)) =>
+  t ->
+  IO (Plan CPU ins (SymOutTree t) (SymOutElem t))
 compileRaw = compileRawOn @CPU
 
-compileRawWith :: forall ins sh e. (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (CompiledPlan ins sh e)
+compileRawWith ::
+  forall ins t.
+  (SymbolicOutputs t, TensorScalar (SymOutElem t)) =>
+  CompileConfig ->
+  t ->
+  IO (Plan CPU ins (SymOutTree t) (SymOutElem t))
 compileRawWith = compileRawOnWith @CPU
 
 compile ::
   (Compilable f, TensorScalar (CompiledElem f)) =>
   f ->
-  IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
+  IO (Plan CPU (CompiledInputs f) (CompiledShape f) (CompiledElem f))
 compile = compileOn @CPU
 
 compileWith ::
   (Compilable f, TensorScalar (CompiledElem f)) =>
   CompileConfig ->
   f ->
-  IO (CompiledPlan (CompiledInputs f) (CompiledShape f) (CompiledElem f))
+  IO (Plan CPU (CompiledInputs f) (CompiledShape f) (CompiledElem f))
 compileWith = compileOnWith @CPU
 
-compute :: (TensorScalar e, Shape sh) => Tensor E sh e -> IO (Tensor S sh e)
+compute ::
+  (SymbolicOutputs t, ShapeTree (SymOutTree t), TensorScalar (SymOutElem t)) =>
+  t ->
+  IO (TreeVal S (SymOutTree t) (SymOutElem t))
 compute = computeOn @CPU
 
-computeWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> IO (Tensor S sh e)
+computeWith ::
+  (SymbolicOutputs t, ShapeTree (SymOutTree t), TensorScalar (SymOutElem t)) =>
+  CompileConfig ->
+  t ->
+  IO (TreeVal S (SymOutTree t) (SymOutElem t))
 computeWith = computeOnWith @CPU

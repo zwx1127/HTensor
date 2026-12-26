@@ -9,10 +9,8 @@ module Main where
 import Control.Monad (unless, when)
 import Data.List (sort)
 import Data.Proxy (Proxy (..))
+import Data.Tensor
 import Data.Tensor.Compiler
-import Data.Tensor.Linear.Base
-import Data.Tensor.Shape
-import Data.Tensor.Source
 import qualified Data.Vector.Storable as VS
 import Foreign.Storable (Storable)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -116,7 +114,7 @@ summarizeSamples nSamples batchIters xs =
    in BenchStats
         { bsMedianSec = med,
           bsIqrSec = q3 - q1,
-          bsMinSec = head sorted,
+          bsMinSec = at 0,
           bsSamples = nSamples,
           bsBatchIters = batchIters
         }
@@ -210,16 +208,16 @@ mlpTrainStep ::
     Vector E outD Float
   )
 mlpTrainStep lr xE w1E b1E w2E b2E yE =
-  let loss w1' b1' w2' b2' =
-        letTensor (mapTensor tanh ((xE |*| transpose w1') |+| broadcastRow b1')) $ \h ->
-          letTensor (((h |*| transpose w2') |+| broadcastRow b2') |-| yE) $ \err ->
-            (0.5 / fromIntegral (size (Proxy @(b >< Z)))) .*| sumAll (err |⊙| err)
-      (lVal, (dw1, db1, dw2, db2)) = valAndGrad4 loss w1E b1E w2E b2E
+  let loss (w1', b1', w2', b2') =
+        letTensor (tanh ((xE |*| transpose w1') + broadcastRow b1')) $ \h ->
+          letTensor (((h |*| transpose w2') + broadcastRow b2') - yE) $ \err ->
+            (0.5 / fromIntegral (size (Proxy @'[b]))) .*| sumAll (err * err)
+      (lVal, (dw1, db1, dw2, db2)) = valAndGrad loss (w1E, b1E, w2E, b2E)
    in ( lVal,
-        w1E |-| (lr .*| dw1),
-        b1E |-| (lr .*| db1),
-        w2E |-| (lr .*| dw2),
-        b2E |-| (lr .*| db2)
+        w1E - (lr .*| dw1),
+        b1E - (lr .*| db1),
+        w2E - (lr .*| dw2),
+        b2E - (lr .*| db2)
       )
 
 -- ============================================================================
@@ -261,12 +259,12 @@ main = do
     pAdd1 <- compile $ \(xE :: Matrix E 1024 1024 Double) -> xE |+| oneTensor
     pSig <- compile $ \(xE :: Matrix E 1024 1024 Double) -> mapTensor sigmoid xE
 
-    t1 <- newTensor :: IO (MMatrix 1024 1024 Double)
-    t2 <- newTensor :: IO (MMatrix 1024 1024 Double)
-    t3 <- newTensor :: IO (MMatrix 1024 1024 Double)
-    t4 <- newTensor :: IO (MMatrix 1024 1024 Double)
-    outUnfused <- newTensor :: IO (MMatrix 1024 1024 Double)
-    outFused <- newTensor :: IO (MMatrix 1024 1024 Double)
+    t1 <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
+    t2 <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
+    t3 <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
+    t4 <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
+    outUnfused <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
+    outFused <- newMut :: IO (Matrix (Mut S) 1024 1024 Double)
 
     let runUnfused = do
           runInto pSub a b t1
@@ -307,8 +305,8 @@ main = do
 
     pStrict <- compileWith strictConfig chainExpr
     pBalanced <- compileWith balancedConfig chainExpr
-    outS <- newTensor :: IO (MMatrix 1024 16 Float)
-    outB <- newTensor :: IO (MMatrix 1024 16 Float)
+    outS <- newMut :: IO (Matrix (Mut S) 1024 16 Float)
+    outB <- newMut :: IO (Matrix (Mut S) 1024 16 Float)
 
     runInto pStrict a b c outS
     runInto pBalanced a b c outB
@@ -336,7 +334,7 @@ main = do
         b512 :: Matrix S 512 512 Float
         b512 = fastFill (\k -> fromIntegral ((k * 3) `mod` 13) * 0.02)
     p512 <- compile $ \(x :: Matrix E 512 512 Float) y -> x |*| transpose y
-    out512 <- newTensor :: IO (MMatrix 512 512 Float)
+    out512 <- newMut :: IO (Matrix (Mut S) 512 512 Float)
     s512Alloc <- benchAction (run p512 a512 b512 >>= forceS)
     s512Reuse <- benchAction (runInto p512 a512 b512 out512)
     assertFiniteTensor "CPU-3a" =<< freeze out512
@@ -346,7 +344,7 @@ main = do
         b1024 :: Matrix S 1024 1024 Float
         b1024 = fastFill (\k -> fromIntegral ((k * 3) `mod` 13) * 0.02)
     p1024 <- compile $ \(x :: Matrix E 1024 1024 Float) y -> x |*| transpose y
-    out1024 <- newTensor :: IO (MMatrix 1024 1024 Float)
+    out1024 <- newMut :: IO (Matrix (Mut S) 1024 1024 Float)
     s1024Alloc <- benchAction (run p1024 a1024 b1024 >>= forceS)
     s1024Reuse <- benchAction (runInto p1024 a1024 b1024 out1024)
     assertFiniteTensor "CPU-3b" =<< freeze out1024
@@ -359,7 +357,7 @@ main = do
       slice2D @64 @512 @64 @512 x |*| slice2D @64 @512 @64 @512 y
     unless (statsScratchSlots (planStats pSlice) == 0) $
       error "Expected zero scratch slots for slice2D GEMM"
-    outSlice <- newTensor :: IO (MMatrix 512 512 Float)
+    outSlice <- newMut :: IO (Matrix (Mut S) 512 512 Float)
     sSlice <- benchAction (runInto pSlice bigA bigB outSlice)
     assertFiniteTensor "CPU-3c" =<< freeze outSlice
 
@@ -368,8 +366,8 @@ main = do
         bb :: BatchedMatrix S 128 128 16 Float
         bb = fastFill (\k -> fromIntegral ((k * 3) `mod` 13) * 0.02)
     pBmm <- compile $ \(x :: BatchedMatrix E 128 128 16 Float) (y :: BatchedMatrix E 128 128 16 Float) ->
-      batchedMatmul x (permute @'[1, 0, 2] y)
-    outBmm <- newTensor :: IO (MTensor (128 >< 128 >< 16 >< Z) Float)
+      x |*| permute @'[1, 0, 2] y
+    outBmm <- newMut :: IO (BatchedMatrix (Mut S) 128 128 16 Float)
     sBmm <- benchAction (runInto pBmm ba bb outBmm)
     assertFiniteTensor "CPU-3d" =<< freeze outBmm
 
@@ -402,11 +400,11 @@ main = do
 
     (tCompile1, pMlp) <- timeOnce $ compile (mlpTrainStep @128 @64 @128 @32 0.01)
     (tCompile2, _) <- timeOnce $ compile (mlpTrainStep @128 @64 @128 @32 0.01)
-    mLoss <- newTensor :: IO (MTensor Z Float)
-    mW1 <- newTensor :: IO (MMatrix 128 64 Float)
-    mB1 <- newTensor :: IO (MVector 128 Float)
-    mW2 <- newTensor :: IO (MMatrix 32 128 Float)
-    mB2 <- newTensor :: IO (MVector 32 Float)
+    mLoss <- newMut :: IO (Scalar (Mut S) Float)
+    mW1 <- newMut :: IO (Matrix (Mut S) 128 64 Float)
+    mB1 <- newMut :: IO (Vector (Mut S) 128 Float)
+    mW2 <- newMut :: IO (Matrix (Mut S) 32 128 Float)
+    mB2 <- newMut :: IO (Vector (Mut S) 32 Float)
 
     runInto pMlp x w1 b1 w2 b2 y (mLoss, mW1, mB1, mW2, mB2)
     lossS <- freeze mLoss
@@ -463,51 +461,51 @@ main = do
         da <- toDevice a
         db <- toDevice b
         dc <- toDevice c
-        t1 <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
-        t2 <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
-        t3 <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
-        t4 <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
-        outUnfused <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
-        outFused <- newDeviceTensor :: IO (MDMatrix 4096 2048 Double)
+        t1 <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
+        t2 <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
+        t3 <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
+        t4 <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
+        outUnfused <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
+        outFused <- newMut :: IO (Matrix (Mut D) 4096 2048 Double)
 
-        v1 <- unsafeFreezeDevice t1
-        v2 <- unsafeFreezeDevice t2
-        v3 <- unsafeFreezeDevice t3
-        v4 <- unsafeFreezeDevice t4
+        v1 <- unsafeFreeze t1
+        v2 <- unsafeFreeze t2
+        v3 <- unsafeFreeze t3
+        v4 <- unsafeFreeze t4
 
         let runUnfused = do
-              runDeviceInto pSub da db t1
-              runDeviceInto pScale dc t2
-              runDeviceInto pMul v1 v2 t3
-              runDeviceInto pAdd1 v3 t4
-              runDeviceInto pSig v4 outUnfused
+              runInto pSub da db t1
+              runInto pScale dc t2
+              runInto pMul v1 v2 t3
+              runInto pAdd1 v3 t4
+              runInto pSig v4 outUnfused
 
         runUnfused
-        runDeviceInto pFused da db dc outFused
-        refU <- fromDevice =<< unsafeFreezeDevice outUnfused
-        refF <- fromDevice =<< unsafeFreezeDevice outFused
+        runInto pFused da db dc outFused
+        refU <- fromDevice =<< unsafeFreeze outUnfused
+        refF <- fromDevice =<< unsafeFreeze outFused
         assertClose "CUDA-1 fused vs unfused" 1e-12 refU refF
 
         sUnfused <- benchAction runUnfused
-        sFusedSync <- benchAction (runDeviceInto pFused da db dc outFused)
-        sFusedAsync <- benchAsync (runDeviceIntoAsync pFused da db dc outFused) (syncPlan pFused)
+        sFusedSync <- benchAction (runInto pFused da db dc outFused)
+        sFusedAsync <- benchAsync (runIntoAsync pFused da db dc outFused) (syncPlan pFused)
 
-        freeDevice da
-        freeDevice db
-        freeDevice dc
-        freeMDevice t1
-        freeMDevice t2
-        freeMDevice t3
-        freeMDevice t4
-        freeMDevice outUnfused
-        freeMDevice outFused
+        freeImm da
+        freeImm db
+        freeImm dc
+        freeMut t1
+        freeMut t2
+        freeMut t3
+        freeMut t4
+        freeMut outUnfused
+        freeMut outFused
 
         let logicalBytes = 4.0 * 4096 * 2048 * 8 -- 256 MiB logical I/O (> 64 MB L2)
             speedupSync = bsMedianSec sUnfused / bsMedianSec sFusedSync
             speedupAsync = bsMedianSec sUnfused / bsMedianSec sFusedAsync
         printf "[CUDA-1] Kernel Fusion: 5-op Elementwise (4096x2048 Double, 256 MB logical I/O > L2)\n"
         printBandwidth "unfused GPU (5 plans, sync)" logicalBytes sUnfused
-        printBandwidth "fused GPU (runDeviceInto)" logicalBytes sFusedSync
+        printBandwidth "fused GPU (runInto)" logicalBytes sFusedSync
         printBandwidth "fused GPU (Async + syncPlan)" logicalBytes sFusedAsync
         printf
           "     fusion speedup                   : %.2fx (sync) / %.2fx (pipelined, verified maxDiff < 1e-12)\n\n"
@@ -530,25 +528,25 @@ main = do
         da <- toDevice a
         db <- toDevice b
         dc <- toDevice c
-        outS <- newDeviceTensor :: IO (MDMatrix 2048 16 Float)
-        outB <- newDeviceTensor :: IO (MDMatrix 2048 16 Float)
+        outS <- newMut :: IO (Matrix (Mut D) 2048 16 Float)
+        outB <- newMut :: IO (Matrix (Mut D) 2048 16 Float)
 
-        runDeviceInto pStrict da db dc outS
-        runDeviceInto pBalanced da db dc outB
-        resS <- fromDevice =<< unsafeFreezeDevice outS
-        resB <- fromDevice =<< unsafeFreezeDevice outB
+        runInto pStrict da db dc outS
+        runInto pBalanced da db dc outB
+        resS <- fromDevice =<< unsafeFreeze outS
+        resB <- fromDevice =<< unsafeFreeze outB
         assertClose "CUDA-2 E-Graph assoc" 5e-2 resS resB
 
-        sStrict <- benchAction (runDeviceInto pStrict da db dc outS)
-        sBalanced <- benchAction (runDeviceInto pBalanced da db dc outB)
-        sStrictAsync <- benchAsync (runDeviceIntoAsync pStrict da db dc outS) (syncPlan pStrict)
-        sBalancedAsync <- benchAsync (runDeviceIntoAsync pBalanced da db dc outB) (syncPlan pBalanced)
+        sStrict <- benchAction (runInto pStrict da db dc outS)
+        sBalanced <- benchAction (runInto pBalanced da db dc outB)
+        sStrictAsync <- benchAsync (runIntoAsync pStrict da db dc outS) (syncPlan pStrict)
+        sBalancedAsync <- benchAsync (runIntoAsync pBalanced da db dc outB) (syncPlan pBalanced)
 
-        freeDevice da
-        freeDevice db
-        freeDevice dc
-        freeMDevice outS
-        freeMDevice outB
+        freeImm da
+        freeImm db
+        freeImm dc
+        freeMut outS
+        freeMut outB
 
         printf "[CUDA-2] E-Graph Reassociation: (A*B)*C -> A*(B*C) (2048x2048 * 2048x2048 * 2048x16 Float)\n"
         printLatency "strictConfig   (sync,  17.3 GFLOPs)" sStrict
@@ -572,16 +570,16 @@ main = do
               b :: Matrix S 1024 1024 Float
               b = fastFill (\k -> fromIntegral ((k * 3) `mod` 13) * 0.02)
           plan <- compileOn @CUDA $ \(x :: Matrix E 1024 1024 Float) y -> x |*| transpose y
-          outH <- newTensor :: IO (MMatrix 1024 1024 Float)
+          outH <- newMut :: IO (Matrix (Mut S) 1024 1024 Float)
           da <- toDevice a
           db <- toDevice b
-          dout <- newDeviceTensor :: IO (MDMatrix 1024 1024 Float)
-          sHost <- benchAction (runInto plan a b outH)
-          sSync <- benchAction (runDeviceInto plan da db dout)
-          sAsync <- benchAsync (runDeviceIntoAsync plan da db dout) (syncPlan plan)
-          freeDevice da
-          freeDevice db
-          freeMDevice dout
+          dout <- newMut :: IO (Matrix (Mut D) 1024 1024 Float)
+          sHost <- benchAction (runHostInto plan a b outH)
+          sSync <- benchAction (runInto plan da db dout)
+          sAsync <- benchAsync (runIntoAsync plan da db dout) (syncPlan plan)
+          freeImm da
+          freeImm db
+          freeMut dout
           let flops = 2.0 * 1024 * 1024 * 1024
           printFlops "GEMM+T 1024x1024 H2D+GPU+D2H" flops sHost
           printFlops "GEMM+T 1024x1024 GPU sync" flops sSync
@@ -596,12 +594,12 @@ main = do
           plan <- compileOn @CUDA $ \(x :: Matrix E 2048 2048 Float) y -> x |*| transpose y
           da <- toDevice a
           db <- toDevice b
-          dout <- newDeviceTensor :: IO (MDMatrix 2048 2048 Float)
-          sSync <- benchAction (runDeviceInto plan da db dout)
-          sAsync <- benchAsync (runDeviceIntoAsync plan da db dout) (syncPlan plan)
-          freeDevice da
-          freeDevice db
-          freeMDevice dout
+          dout <- newMut :: IO (Matrix (Mut D) 2048 2048 Float)
+          sSync <- benchAction (runInto plan da db dout)
+          sAsync <- benchAsync (runIntoAsync plan da db dout) (syncPlan plan)
+          freeImm da
+          freeImm db
+          freeMut dout
           let flops = 2.0 * 2048 * 2048 * 2048
           printFlops "GEMM+T 2048x2048 GPU sync" flops sSync
           printFlops "GEMM+T 2048x2048 GPU pipelined" flops sAsync
@@ -615,12 +613,12 @@ main = do
           plan <- compileOn @CUDA $ \(x :: Matrix E 4096 4096 Float) y -> x |*| transpose y
           da <- toDevice a
           db <- toDevice b
-          dout <- newDeviceTensor :: IO (MDMatrix 4096 4096 Float)
-          sSync <- benchAction (runDeviceInto plan da db dout)
-          sAsync <- benchAsync (runDeviceIntoAsync plan da db dout) (syncPlan plan)
-          freeDevice da
-          freeDevice db
-          freeMDevice dout
+          dout <- newMut :: IO (Matrix (Mut D) 4096 4096 Float)
+          sSync <- benchAction (runInto plan da db dout)
+          sAsync <- benchAsync (runIntoAsync plan da db dout) (syncPlan plan)
+          freeImm da
+          freeImm db
+          freeMut dout
           let flops = 2.0 * 4096 * 4096 * 4096
           printFlops "GEMM+T 4096x4096 GPU sync" flops sSync
           printFlops "GEMM+T 4096x4096 GPU pipelined" flops sAsync
@@ -632,15 +630,15 @@ main = do
               bb :: BatchedMatrix S 256 256 16 Float
               bb = fastFill (\k -> fromIntegral ((k * 3) `mod` 13) * 0.02)
           pBmm <- compileOn @CUDA $ \(x :: BatchedMatrix E 256 256 16 Float) (y :: BatchedMatrix E 256 256 16 Float) ->
-            batchedMatmul x (permute @'[1, 0, 2] y)
+            x |*| permute @'[1, 0, 2] y
           dba <- toDevice ba
           dbb <- toDevice bb
-          dbout <- newDeviceTensor :: IO (MDTensor (256 >< 256 >< 16 >< Z) Float)
-          sSync <- benchAction (runDeviceInto pBmm dba dbb dbout)
-          sAsync <- benchAsync (runDeviceIntoAsync pBmm dba dbb dbout) (syncPlan pBmm)
-          freeDevice dba
-          freeDevice dbb
-          freeMDevice dbout
+          dbout <- newMut :: IO (BatchedMatrix (Mut D) 256 256 16 Float)
+          sSync <- benchAction (runInto pBmm dba dbb dbout)
+          sAsync <- benchAsync (runIntoAsync pBmm dba dbb dbout) (syncPlan pBmm)
+          freeImm dba
+          freeImm dbb
+          freeMut dbout
           let flops = 16.0 * 2.0 * 256 * 256 * 256
           printFlops "BMM+perm 256x256x16 GPU sync" flops sSync
           printFlops "BMM+perm 256x256x16 pipelined" flops sAsync
@@ -672,41 +670,41 @@ main = do
           dw2 <- toDevice w2
           db2 <- toDevice b2
           dy <- toDevice y
-          mLoss <- newDeviceTensor :: IO (MDTensor Z Float)
-          mW1 <- newDeviceTensor :: IO (MDMatrix 128 64 Float)
-          mB1 <- newDeviceTensor :: IO (MDVector 128 Float)
-          mW2 <- newDeviceTensor :: IO (MDMatrix 32 128 Float)
-          mB2 <- newDeviceTensor :: IO (MDVector 32 Float)
+          mLoss <- newMut :: IO (Scalar (Mut D) Float)
+          mW1 <- newMut :: IO (Matrix (Mut D) 128 64 Float)
+          mB1 <- newMut :: IO (Vector (Mut D) 128 Float)
+          mW2 <- newMut :: IO (Matrix (Mut D) 32 128 Float)
+          mB2 <- newMut :: IO (Vector (Mut D) 32 Float)
 
-          runDeviceInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2)
-          lossS <- fromDevice =<< unsafeFreezeDevice mLoss
+          runInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2)
+          lossS <- fromDevice =<< unsafeFreeze mLoss
           assertFiniteTensor "CUDA-4a MLP loss" lossS
 
-          sSync <- benchAction (runDeviceInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
+          sSync <- benchAction (runInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
           sAsync <-
             benchAsync
-              (runDeviceIntoAsync pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
+              (runIntoAsync pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
               (syncPlan pMlp)
 
-          freeDevice dx
-          freeDevice dw1
-          freeDevice db1
-          freeDevice dw2
-          freeDevice db2
-          freeDevice dy
-          freeMDevice mLoss
-          freeMDevice mW1
-          freeMDevice mB1
-          freeMDevice mW2
-          freeMDevice mB2
+          freeImm dx
+          freeImm dw1
+          freeImm db1
+          freeImm dw2
+          freeImm db2
+          freeImm dy
+          freeMut mLoss
+          freeMut mW1
+          freeMut mB1
+          freeMut mW2
+          freeMut mB2
 
           printf "[CUDA-4a] Single-Plan AD Step: 2-Layer MLP (128x64 -> 128 -> 32 Float, same as CPU-4)\n"
           printf
             "     compile latency (first / mem)    : %.2f ms / %.3f ms\n"
             (tCompile1 * 1e3)
             (tCompile2 * 1e3)
-          printLatency "runDeviceInto (GPU sync)" sSync
-          printLatency "runDeviceIntoAsync + syncPlan" sAsync
+          printLatency "runInto (GPU sync)" sSync
+          printLatency "runIntoAsync + syncPlan" sAsync
           printf
             "     throughput (pipelined)           : %.0f samples/sec (loss=%.4f)\n\n"
             (128.0 / bsMedianSec sAsync)
@@ -734,33 +732,33 @@ main = do
           dw2 <- toDevice w2
           db2 <- toDevice b2
           dy <- toDevice y
-          mLoss <- newDeviceTensor :: IO (MDTensor Z Float)
-          mW1 <- newDeviceTensor :: IO (MDMatrix 512 256 Float)
-          mB1 <- newDeviceTensor :: IO (MDVector 512 Float)
-          mW2 <- newDeviceTensor :: IO (MDMatrix 64 512 Float)
-          mB2 <- newDeviceTensor :: IO (MDVector 64 Float)
+          mLoss <- newMut :: IO (Scalar (Mut D) Float)
+          mW1 <- newMut :: IO (Matrix (Mut D) 512 256 Float)
+          mB1 <- newMut :: IO (Vector (Mut D) 512 Float)
+          mW2 <- newMut :: IO (Matrix (Mut D) 64 512 Float)
+          mB2 <- newMut :: IO (Vector (Mut D) 64 Float)
 
-          runDeviceInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2)
-          lossS <- fromDevice =<< unsafeFreezeDevice mLoss
+          runInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2)
+          lossS <- fromDevice =<< unsafeFreeze mLoss
           assertFiniteTensor "CUDA-4b MLP loss" lossS
 
-          sSync <- benchAction (runDeviceInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
+          sSync <- benchAction (runInto pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
           sAsync <-
             benchAsync
-              (runDeviceIntoAsync pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
+              (runIntoAsync pMlp dx dw1 db1 dw2 db2 dy (mLoss, mW1, mB1, mW2, mB2))
               (syncPlan pMlp)
 
-          freeDevice dx
-          freeDevice dw1
-          freeDevice db1
-          freeDevice dw2
-          freeDevice db2
-          freeDevice dy
-          freeMDevice mLoss
-          freeMDevice mW1
-          freeMDevice mB1
-          freeMDevice mW2
-          freeMDevice mB2
+          freeImm dx
+          freeImm dw1
+          freeImm db1
+          freeImm dw2
+          freeImm db2
+          freeImm dy
+          freeMut mLoss
+          freeMut mW1
+          freeMut mB1
+          freeMut mW2
+          freeMut mB2
 
           let st = planStats pMlp
           printf "[CUDA-4b] Single-Plan AD Step: 2-Layer MLP (512x256 -> 512 -> 64 Float, GPU-scale)\n"
@@ -770,8 +768,8 @@ main = do
             (statsOptNodes st)
             (statsNaiveScratchSlots st)
             (statsScratchSlots st)
-          printLatency "runDeviceInto (GPU sync)" sSync
-          printLatency "runDeviceIntoAsync + syncPlan" sAsync
+          printLatency "runInto (GPU sync)" sSync
+          printLatency "runIntoAsync + syncPlan" sAsync
           printf
             "     throughput (pipelined)           : %.0f samples/sec (loss=%.4f)\n\n"
             (512.0 / bsMedianSec sAsync)

@@ -1,0 +1,454 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE NoStarIsType #-}
+{-# LANGUAGE OverloadedLabels #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+
+-- | High-level, numerically stable, 100% differentiable neural network and
+-- scientific computing building blocks compiled through HTensor's SSA IR.
+module Data.Tensor.NN
+  ( -- * Reductions & Statistics (Numeric & Named @#axis@ Labels)
+    meanAll,
+    meanAxis,
+    meanNamed,
+    varAxis,
+    varNamed,
+
+    -- * Activations (Polymorphic over 'Exp' & 'Tensor E')
+    sigmoid,
+    relu,
+    leakyRelu,
+    silu,
+    gelu,
+    softplus,
+
+    -- * Normalization & Softmax (Numeric & Named @#axis@ Labels)
+    logSoftmaxAxis,
+    logSoftmaxNamed,
+    softmaxAxis,
+    softmaxNamed,
+    layerNormAxis,
+    layerNormNamed,
+    rmsNormAxis,
+    rmsNormNamed,
+
+    -- * Loss Functions
+    mseLoss,
+    binaryCrossEntropyWithLogits,
+    crossEntropyWithLogitsAxis,
+    crossEntropyWithLogitsNamed,
+
+    -- * Layers (Linear, Multi-Head Attention, 2D Convolution)
+    linear,
+    scaledDotProductAttention,
+    conv2d,
+    conv2dBias,
+
+    -- * Composable Single-Plan Optimizers (Arbitrary DiffTree)
+    sgdStep,
+    sgdMomentumStep,
+    adamStep,
+  )
+where
+
+import Data.Proxy (Proxy (..))
+import Data.Tensor.AD (DiffTree (..), shareTree)
+import Data.Tensor.Compiler.Common (SymbolicOutputs (..))
+import Data.Tensor.Compiler.IR (TensorScalar)
+import Data.Tensor.Linear.Base (BatchedMatrix, Matrix, Scalar, Vector)
+import Data.Tensor.Shape
+import Data.Tensor.Source (unsafeReshape)
+import Data.Tensor.Symbolic
+import GHC.TypeLits (CmpNat, KnownNat, natVal, type (*))
+
+-- ============================================================================
+-- Reductions & Statistics
+-- ============================================================================
+
+-- | Arithmetic mean of all elements in a non-empty tensor.
+{-# INLINE meanAll #-}
+meanAll ::
+  forall sh e.
+  (Shape sh, Fractional e, CmpNat 0 (Size sh) ~ 'LT) =>
+  Tensor E sh e ->
+  Scalar E e
+meanAll x = (1 / fromIntegral (size (Proxy @sh))) .*| sumAll x
+
+-- | Arithmetic mean along compile-time verified non-empty axis @ax@.
+{-# INLINE meanAxis #-}
+meanAxis ::
+  forall ax sh e.
+  (ValidNonEmptyAxis ax sh, Fractional e) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) e
+meanAxis x =
+  let invN = 1 / fromIntegral (natVal (Proxy @(AxisDim ax sh)))
+   in invN .*| sumAxis @ax x
+
+-- | Arithmetic mean along a compile-time named axis label (e.g. @meanNamed \@'[\"feat\", \"batch\"] #batch x@).
+{-# INLINE meanNamed #-}
+meanNamed ::
+  forall names name sh e.
+  (ValidNamedNonEmptyAxis names name sh, Fractional e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) e
+meanNamed _ = meanAxis @(LookupAxis name names)
+
+-- | Population variance along axis @ax@: @mean((x - mean(x))^2)@.
+{-# INLINE varAxis #-}
+varAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, Fractional e) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) e
+varAxis x =
+  letTensor (expandAxis @ax @(AxisDim ax sh) (meanAxis @ax x)) $ \mu ->
+    letTensor (x - mu) $ \centered ->
+      meanAxis @ax (centered * centered)
+
+-- | Population variance along a compile-time named axis label.
+{-# INLINE varNamed #-}
+varNamed ::
+  forall names name sh e.
+  (ValidNamedNormAxis names name sh, Fractional e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) e
+varNamed _ = varAxis @(LookupAxis name names)
+
+-- ============================================================================
+-- Activations (Polymorphic over Scalar Exp, Fixed-Shape Tensor E, and Host Floats)
+-- ============================================================================
+
+-- | Logistic sigmoid: @1 / (1 + exp(-x))@. Works on 'Exp', 'Tensor E', and plain 'Floating' scalars.
+{-# INLINE sigmoid #-}
+sigmoid :: (Floating a) => a -> a
+sigmoid x = 1 / (1 + exp (negate x))
+
+-- | SiLU / Swish activation: @x * sigmoid(x)@. Works on 'Exp', 'Tensor E', and plain 'Floating' scalars.
+{-# INLINE silu #-}
+silu :: (Floating a) => a -> a
+silu x = x / (1 + exp (negate x))
+
+-- | Gaussian Error Linear Unit (Hendrycks & Gimpel tanh approximation).
+-- Works on 'Exp', 'Tensor E', and plain 'Floating' scalars.
+{-# INLINE gelu #-}
+gelu :: (Floating a) => a -> a
+gelu x =
+  let c = sqrt (2 / pi)
+   in 0.5 * x * (1 + tanh (c * (x + 0.044715 * x * x * x)))
+
+-- | Leaky ReLU: @x > 0 ? x : alpha * x@.
+{-# INLINE leakyRelu #-}
+leakyRelu :: (Num e) => e -> Exp e -> Exp e
+leakyRelu alpha x = selectPos x x (lit alpha * x)
+
+-- | Numerically stable Softplus: @log(1 + exp(x)) = max(x, 0) + log(1 + exp(-|x|))@.
+{-# INLINE softplus #-}
+softplus :: (Floating e) => Exp e -> Exp e
+softplus x = maxScalar x 0 + log (1 + exp (negate (abs x)))
+
+-- ============================================================================
+-- Numerically Stable Normalization & Softmax
+-- ============================================================================
+
+-- | Numerically stable log-softmax along axis @ax@ using max-shift log-sum-exp.
+{-# INLINE logSoftmaxAxis #-}
+logSoftmaxAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, Floating e) =>
+  Tensor E sh e ->
+  Tensor E sh e
+logSoftmaxAxis x =
+  letTensor (expandAxis @ax @(AxisDim ax sh) (maxAxis @ax x)) $ \mx ->
+    letTensor (x - mx) $ \shifted ->
+      letTensor (log (sumAxis @ax (exp shifted))) $ \lse ->
+        shifted - expandAxis @ax @(AxisDim ax sh) lse
+
+-- | Numerically stable log-softmax along a compile-time named axis label.
+{-# INLINE logSoftmaxNamed #-}
+logSoftmaxNamed ::
+  forall names name sh e.
+  (ValidNamedNormAxis names name sh, Floating e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E sh e
+logSoftmaxNamed _ = logSoftmaxAxis @(LookupAxis name names)
+
+-- | Numerically stable softmax along axis @ax@.
+{-# INLINE softmaxAxis #-}
+softmaxAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, Floating e) =>
+  Tensor E sh e ->
+  Tensor E sh e
+softmaxAxis x =
+  letTensor (expandAxis @ax @(AxisDim ax sh) (maxAxis @ax x)) $ \mx ->
+    letTensor (exp (x - mx)) $ \ex ->
+      letTensor (expandAxis @ax @(AxisDim ax sh) (sumAxis @ax ex)) $ \s ->
+        ex / s
+
+-- | Numerically stable softmax along a compile-time named axis label
+-- (e.g. @softmaxNamed \@'[\"seqQ\", \"seqK\", \"heads\", \"batch\"] #seqK scores@).
+{-# INLINE softmaxNamed #-}
+softmaxNamed ::
+  forall names name sh e.
+  (ValidNamedNormAxis names name sh, Floating e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E sh e
+softmaxNamed _ = softmaxAxis @(LookupAxis name names)
+
+-- | Layer normalization along axis @ax@: @(x - mean) / sqrt(var + eps)@.
+{-# INLINE layerNormAxis #-}
+layerNormAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, Floating e) =>
+  e ->
+  Tensor E sh e ->
+  Tensor E sh e
+layerNormAxis eps x =
+  letTensor (expandAxis @ax @(AxisDim ax sh) (meanAxis @ax x)) $ \mu ->
+    letTensor (x - mu) $ \centered ->
+      letTensor (meanAxis @ax (centered * centered)) $ \v ->
+        let invStd = mapTensor (\t -> 1 / sqrt (t + lit eps)) v
+         in centered * expandAxis @ax @(AxisDim ax sh) invStd
+
+-- | Layer normalization along a compile-time named axis label.
+{-# INLINE layerNormNamed #-}
+layerNormNamed ::
+  forall names name sh e.
+  (ValidNamedNormAxis names name sh, Floating e) =>
+  Axis name ->
+  e ->
+  Tensor E sh e ->
+  Tensor E sh e
+layerNormNamed _ = layerNormAxis @(LookupAxis name names)
+
+-- | Root Mean Square Layer Normalization along axis @ax@: @x / sqrt(mean(x^2) + eps)@.
+{-# INLINE rmsNormAxis #-}
+rmsNormAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, Floating e) =>
+  e ->
+  Tensor E sh e ->
+  Tensor E sh e
+rmsNormAxis eps x =
+  letTensor (meanAxis @ax (x * x)) $ \ms ->
+    let invRms = mapTensor (\t -> 1 / sqrt (t + lit eps)) ms
+     in x * expandAxis @ax @(AxisDim ax sh) invRms
+
+-- | Root Mean Square Layer Normalization along a compile-time named axis label.
+{-# INLINE rmsNormNamed #-}
+rmsNormNamed ::
+  forall names name sh e.
+  (ValidNamedNormAxis names name sh, Floating e) =>
+  Axis name ->
+  e ->
+  Tensor E sh e ->
+  Tensor E sh e
+rmsNormNamed _ = rmsNormAxis @(LookupAxis name names)
+
+-- ============================================================================
+-- Loss Functions
+-- ============================================================================
+
+-- | Mean Squared Error loss: @mean((pred - target)^2)@.
+{-# INLINE mseLoss #-}
+mseLoss ::
+  forall sh e.
+  (Shape sh, Fractional e, CmpNat 0 (Size sh) ~ 'LT) =>
+  Tensor E sh e ->
+  Tensor E sh e ->
+  Scalar E e
+mseLoss preds targets =
+  letTensor (preds - targets) $ \err ->
+    meanAll (err * err)
+
+-- | Numerically stable Binary Cross-Entropy with raw logits:
+-- @mean(softplus(logits) - targets * logits)@.
+{-# INLINE binaryCrossEntropyWithLogits #-}
+binaryCrossEntropyWithLogits ::
+  forall sh e.
+  (Shape sh, Floating e, CmpNat 0 (Size sh) ~ 'LT) =>
+  Tensor E sh e ->
+  Tensor E sh e ->
+  Scalar E e
+binaryCrossEntropyWithLogits logits targets =
+  meanAll (zipWithTensor (\l t -> softplus l - t * l) logits targets)
+
+-- | Numerically stable multi-class Cross-Entropy with raw logits along class axis @ax@
+-- against probability/one-hot targets of the same shape @sh@.
+{-# INLINE crossEntropyWithLogitsAxis #-}
+crossEntropyWithLogitsAxis ::
+  forall ax sh e.
+  (ValidNormAxis ax sh, CmpNat 0 (Size (RemoveAxis ax sh)) ~ 'LT, Floating e) =>
+  Tensor E sh e ->
+  Tensor E sh e ->
+  Scalar E e
+crossEntropyWithLogitsAxis logits targets =
+  let logProbs = logSoftmaxAxis @ax logits
+      perSample = sumAxis @ax (targets * logProbs)
+   in negate (meanAll perSample)
+
+-- | Multi-class Cross-Entropy with raw logits along a compile-time named class axis label.
+{-# INLINE crossEntropyWithLogitsNamed #-}
+crossEntropyWithLogitsNamed ::
+  forall names name sh e.
+  ( ValidNamedNormAxis names name sh,
+    CmpNat 0 (Size (RemoveAxis (LookupAxis name names) sh)) ~ 'LT,
+    Floating e
+  ) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E sh e ->
+  Scalar E e
+crossEntropyWithLogitsNamed _ = crossEntropyWithLogitsAxis @(LookupAxis name names)
+
+-- ============================================================================
+-- Layers: Linear, 4D Multi-Head Attention, 2D Convolution
+-- ============================================================================
+
+-- | Fully connected affine projection: @x * transpose(w) + broadcastRow(b)@.
+{-# INLINE linear #-}
+linear ::
+  (KnownNat b, KnownNat inD, KnownNat outD, Num e) =>
+  Matrix E b inD e ->
+  Matrix E outD inD e ->
+  Vector E outD e ->
+  Matrix E b outD e
+linear x w b = (x |*| transpose w) + broadcastRow b
+
+-- | 4D Scaled Dot-Product Multi-Head Attention:
+-- @softmax_#seqK((Q * K^T) / sqrt(dK)) * V@.
+-- Zero-copy @permute \@'[1, 0, 2, 3]@ folds directly into strided-batched GEMM,
+-- and E-Graph hoists @1/sqrt(dK)@ into @alpha@ with zero extra kernels.
+{-# INLINE scaledDotProductAttention #-}
+scaledDotProductAttention ::
+  forall seqQ seqK dK dV heads batch e.
+  ( KnownNat seqQ,
+    KnownNat seqK,
+    KnownNat dK,
+    KnownNat dV,
+    KnownNat heads,
+    KnownNat batch,
+    CmpNat 0 seqK ~ 'LT,
+    CmpNat 0 dK ~ 'LT,
+    Floating e
+  ) =>
+  Tensor E '[seqQ, dK, heads, batch] e ->
+  Tensor E '[seqK, dK, heads, batch] e ->
+  Tensor E '[seqK, dV, heads, batch] e ->
+  Tensor E '[seqQ, dV, heads, batch] e
+scaledDotProductAttention q k v =
+  let scale = 1 / sqrt (fromIntegral (natVal (Proxy @dK)))
+      kT = permute @'[1, 0, 2, 3] k
+      scores = scale .*| (q |*| kT)
+      attn = softmaxNamed @'["seqQ", "seqK", "heads", "batch"] #seqK scores
+   in attn |*| v
+
+-- | Valid 2D convolution (with compile-time checked strides @(sH, sW)@ and output dimensions)
+-- lowered to @im2col@ ('OpScatter') + a single strided-batched BLAS/cuBLAS GEMM.
+-- Column-major layout: input @'[h, w, cIn, batch]@, kernel @'[kH, kW, cIn, cOut]@,
+-- output @'[outH, outW, cOut, batch]@. Fully differentiable via reverse-mode AD.
+{-# INLINE conv2d #-}
+conv2d ::
+  forall sH sW h w cIn cOut batch kH kW outH outW e.
+  (ValidConv2D sH sW h w cIn cOut batch kH kW outH outW) =>
+  Tensor E '[h, w, cIn, batch] e ->
+  Tensor E '[kH, kW, cIn, cOut] e ->
+  Tensor E '[outH, outW, cOut, batch] e
+conv2d x k =
+  let col :: BatchedMatrix E (outH * outW) (kH * kW * cIn) batch e
+      col = im2col @kH @kW @sH @sW @outH @outW x
+      kMat :: Matrix E (kH * kW * cIn) cOut e
+      kMat = unsafeReshape k
+      kBatched :: BatchedMatrix E (kH * kW * cIn) cOut batch e
+      kBatched = expandAxis @2 @batch kMat
+      outFlat :: BatchedMatrix E (outH * outW) cOut batch e
+      outFlat = col |*| kBatched
+   in unsafeReshape outFlat
+
+-- | 2D convolution with zero-copy broadcast per-output-channel bias.
+{-# INLINE conv2dBias #-}
+conv2dBias ::
+  forall sH sW h w cIn cOut batch kH kW outH outW e.
+  (ValidConv2D sH sW h w cIn cOut batch kH kW outH outW, Num e) =>
+  Tensor E '[h, w, cIn, batch] e ->
+  Tensor E '[kH, kW, cIn, cOut] e ->
+  Vector E cOut e ->
+  Tensor E '[outH, outW, cOut, batch] e
+conv2dBias x k b =
+  let b4d = expandAxis @3 @batch (expandAxis @1 @outW (expandAxis @0 @outH b))
+   in conv2d @sH @sW x k + b4d
+
+-- ============================================================================
+-- Composable Single-Plan Optimizers over Arbitrary DiffTree
+-- ============================================================================
+
+-- | Pure symbolic SGD parameter update over an arbitrary 'DiffTree'.
+{-# INLINE sgdStep #-}
+sgdStep ::
+  (DiffTree t, Num e, SymOutElem t ~ e) =>
+  e ->
+  t ->
+  t ->
+  t
+sgdStep lr = zipWithTree (\p g -> p - (lr .*| g))
+
+-- | Pure symbolic SGD with Momentum update over an arbitrary 'DiffTree':
+-- @v' = beta * v + grad; p' = p - lr * v'@. Returns @(params', vel')@
+-- with explicit @O(1)@ DAG sharing on @vel'@.
+{-# INLINE sgdMomentumStep #-}
+sgdMomentumStep ::
+  (DiffTree t, TensorScalar e, SymOutElem t ~ e) =>
+  e ->
+  e ->
+  t ->
+  t ->
+  t ->
+  (t, t)
+sgdMomentumStep lr beta params grads vel =
+  let vel' = shareTree (zipWithTree (\v g -> (beta .*| v) + g) vel grads)
+      params' = zipWithTree (\p v' -> p - (lr .*| v')) params vel'
+   in (params', vel')
+
+-- | Pure symbolic Adam update over an arbitrary 'DiffTree'.
+-- Takes bias-correction divisors @invBc1 = 1 / (1 - beta1^t)@ and
+-- @invBc2 = 1 / (1 - beta2^t)@ as symbolic 'Scalar E' inputs so one compiled
+-- 'Plan' runs all training steps without recompilation.
+-- Returns @(params', m', v')@ with explicit @O(1)@ DAG sharing on @m'@, @v'@, and @grads@.
+{-# INLINE adamStep #-}
+adamStep ::
+  (DiffTree t, TensorScalar e, Floating e, SymOutElem t ~ e) =>
+  e ->
+  e ->
+  e ->
+  e ->
+  Scalar E e ->
+  Scalar E e ->
+  t ->
+  t ->
+  t ->
+  t ->
+  (t, t, t)
+adamStep lr beta1 beta2 eps invBc1 invBc2 params grads0 m v =
+  let grads = shareTree grads0
+      m' = shareTree (zipWithTree (\mi g -> (beta1 .*| mi) + ((1 - beta1) .*| g)) m grads)
+      v' = shareTree (zipWithTree (\vi g -> (beta2 .*| vi) + ((1 - beta2) .*| (g * g))) v grads)
+      params' =
+        zipWith3Tree
+          ( \p mi' vi' ->
+              let mHat = scaleTensor invBc1 mi'
+                  vHat = scaleTensor invBc2 vi'
+               in zipWith3Tensor (\pi' mh vh -> pi' - lit lr * mh / (sqrt vh + lit eps)) p mHat vHat
+          )
+          params
+          m'
+          v'
+   in (params', m', v')

@@ -47,7 +47,7 @@ emitCUDAGraphWith cfg g mp =
       nodePtr nid = ptrExpr (locOf nid)
       outNodes = findOutputNodes g
       nodes = gNodes g
-      kernels = concatMap (emitDeviceKernel mf dt ty) nodes
+      kernels = concatMap (emitDeviceKernel mf dt ty nodePtr) nodes
       needsTransposeHelper = any isStandaloneTranspose nodes
       needsStrictSumHelper = dt /= I64 && not (allowReassoc mf) && any isDirectContigSumAll nodes
       needsDetSumHelper =
@@ -85,9 +85,12 @@ emitCUDAGraphWith cfg g mp =
           | (outIdx, outNode, needsCopy) <- zip3 [0 :: Int ..] outNodes (mpOutputsNeedsCopy mp)
           ]
       cublasMathMode =
-        if allowFMA mf
-          then "CUBLAS_DEFAULT_MATH"
-          else "CUBLAS_PEDANTIC_MATH"
+        if not (allowFMA mf)
+          then "CUBLAS_PEDANTIC_MATH"
+          else
+            if allowTF32 cfg && dt == F32
+              then "CUBLAS_TF32_TENSOR_OP_MATH"
+              else "CUBLAS_DEFAULT_MATH"
       cublasSetup =
         if hasFloatContract
           then
@@ -276,19 +279,26 @@ sumAllStrictKernel dt ty =
 sumAllDetKernel :: DType -> String -> [String]
 sumAllDetKernel dt ty =
   [ "__global__ void htensor_sum_all_det(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
-    "  __shared__ " ++ ty ++ " sdata[256];",
+    "  __shared__ " ++ ty ++ " warp_sums[8];",
     "  size_t tid = (size_t)threadIdx.x;",
     "  size_t bid = (size_t)blockIdx.x;",
     "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
     "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
     "  for (size_t i = bid * (size_t)blockDim.x + tid; i < n; i += stride) acc += src[i];",
-    "  sdata[tid] = acc;",
+    "  acc += __shfl_down_sync(0xffffffffu, acc, 16);",
+    "  acc += __shfl_down_sync(0xffffffffu, acc, 8);",
+    "  acc += __shfl_down_sync(0xffffffffu, acc, 4);",
+    "  acc += __shfl_down_sync(0xffffffffu, acc, 2);",
+    "  acc += __shfl_down_sync(0xffffffffu, acc, 1);",
+    "  if ((tid & 31ULL) == 0ULL) warp_sums[tid >> 5] = acc;",
     "  __syncthreads();",
-    "  for (size_t s = 128ULL; s > 0ULL; s >>= 1) {",
-    "    if (tid < s) sdata[tid] += sdata[tid + s];",
-    "    __syncthreads();",
+    "  if (tid < 32ULL) {",
+    "    " ++ ty ++ " w = (tid < 8ULL) ? warp_sums[tid] : " ++ cZeroLit dt ++ ";",
+    "    w += __shfl_down_sync(0xffffffffu, w, 4);",
+    "    w += __shfl_down_sync(0xffffffffu, w, 2);",
+    "    w += __shfl_down_sync(0xffffffffu, w, 1);",
+    "    if (tid == 0ULL) dst[bid] = w;",
     "  }",
-    "  if (tid == 0ULL) dst[bid] = sdata[0];",
     "}",
     ""
   ]
@@ -331,13 +341,14 @@ ptrWithOffset :: String -> Int -> String
 ptrWithOffset base 0 = base
 ptrWithOffset base off = "(" ++ base ++ " + (size_t)" ++ show off ++ "ULL)"
 
-emitDeviceKernel :: MathFlags -> DType -> String -> IRNode -> [String]
-emitDeviceKernel mf dt ty n =
+emitDeviceKernel :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
+emitDeviceKernel mf dt ty nodePtr n =
   let sz = nodeSize n
       nidStr = show (nodeId n)
+      dstPtr = nodePtr (nodeId n)
    in case nodeOp n of
         OpView (ViewRef _ lay)
-          | sz == 0 || isIdentityLayout sz lay || isContiguousLayout sz lay -> []
+          | sz == 0 || isContiguousLayout sz lay -> []
           | isStandaloneTranspose n -> []
           | isScalarLayout lay ->
               let kName = "htensor_view_" ++ nidStr
@@ -364,11 +375,13 @@ emitDeviceKernel mf dt ty n =
                   ]
         OpMapReduce _ _ Nothing | sz == 0 -> []
         OpMapReduce xs (ScalarBlock bs res) Nothing ->
-          let params =
-                [ "const " ++ ty ++ "* __restrict__ a" ++ show i
+          let hasAlias = any (\vr -> nodePtr (vrNode vr) == dstPtr) xs
+              rQual = if hasAlias then "" else " __restrict__"
+              params =
+                [ "const " ++ ty ++ "*" ++ rQual ++ " a" ++ show i
                 | (i, _) <- zip [0 :: Int ..] xs
                 ]
-                  ++ [ty ++ "* __restrict__ dst", "size_t n"]
+                  ++ [ty ++ "*" ++ rQual ++ " dst", "size_t n"]
               kName = "htensor_fused_ew_" ++ nidStr
               scalarHoists =
                 [ "  const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ show (layOffset (vrLayout vr)) ++ "ULL];"
@@ -385,18 +398,84 @@ emitDeviceKernel mf dt ty n =
                 | (k, e) <- zip [0 :: Int ..] bs
                 ]
               resLine = "    dst[i] = " ++ emitScalarCExpr mf dt argExpr res ++ ";"
-           in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
-                "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-              ]
-                ++ scalarHoists
-                ++ ["  for (size_t i = idx; i < n; i += stride) {"]
-                ++ bindLines
-                ++ [ resLine,
-                     "  }",
-                     "}",
-                     ""
-                   ]
+              allContigOrScalar =
+                all (\vr -> isIdentityLayout sz (vrLayout vr) || isScalarLayout (vrLayout vr)) xs
+              vecInfo =
+                if sz >= 1024 && allContigOrScalar && not (null xs)
+                  then case dt of
+                    F32 -> Just (4 :: Int, "float4", "make_float4", ["x", "y", "z", "w"])
+                    F64 -> Just (2 :: Int, "double2", "make_double2", ["x", "y"])
+                    I64 -> Nothing
+                  else Nothing
+           in case vecInfo of
+                Just (vw, vTy, vMake, fields) ->
+                  let nonScalarIdxs = [i | (i, vr) <- zip [0 :: Int ..] xs, not (isScalarLayout (vrLayout vr))]
+                      alignTerms =
+                        "(uintptr_t)dst"
+                          : ["(uintptr_t)a" ++ show i | i <- nonScalarIdxs]
+                      alignCheck = "((" ++ intercalate " | " alignTerms ++ ") & 15ULL) == 0ULL"
+                      vecLoads =
+                        [ "      const " ++ vTy ++ " va" ++ show i ++ " = ((const " ++ vTy ++ "*)a" ++ show i ++ ")[vi];"
+                        | i <- nonScalarIdxs
+                        ]
+                      emitLane (lIdx, fld) =
+                        let laneArg i =
+                              if isScalarLayout (vrLayout (xs !! i))
+                                then "s" ++ show i
+                                else "va" ++ show i ++ "." ++ fld
+                            lBinds =
+                              [ "        const " ++ ty ++ " t" ++ show k ++ " = " ++ emitScalarCExpr mf dt laneArg e ++ ";"
+                              | (k, e) <- zip [0 :: Int ..] bs
+                              ]
+                            lRes = "        r" ++ show lIdx ++ " = " ++ emitScalarCExpr mf dt laneArg res ++ ";"
+                         in ["      {"] ++ lBinds ++ [lRes, "      }"]
+                      laneResDecls =
+                        "      " ++ ty ++ " " ++ intercalate ", " ["r" ++ show l | l <- [0 .. vw - 1]] ++ ";"
+                      laneBlocks = concatMap emitLane (zip [0 :: Int ..] fields)
+                      vecStore =
+                        "      ((" ++ vTy ++ "*)dst)[vi] = " ++ vMake ++ "(" ++ intercalate ", " ["r" ++ show l | l <- [0 .. vw - 1]] ++ ");"
+                   in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
+                        "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                        "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                      ]
+                        ++ scalarHoists
+                        ++ [ "  if (" ++ alignCheck ++ ") {",
+                             "    size_t vec_n = n / " ++ show vw ++ "ULL;",
+                             "    for (size_t vi = idx; vi < vec_n; vi += stride) {"
+                           ]
+                        ++ vecLoads
+                        ++ [laneResDecls]
+                        ++ laneBlocks
+                        ++ [ vecStore,
+                             "    }",
+                             "    for (size_t i = vec_n * " ++ show vw ++ "ULL + idx; i < n; i += stride) {"
+                           ]
+                        ++ map ("  " ++) bindLines
+                        ++ [ "  " ++ resLine,
+                             "    }",
+                             "    return;",
+                             "  }",
+                             "  for (size_t i = idx; i < n; i += stride) {"
+                           ]
+                        ++ bindLines
+                        ++ [ resLine,
+                             "  }",
+                             "}",
+                             ""
+                           ]
+                Nothing ->
+                  [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
+                    "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                  ]
+                    ++ scalarHoists
+                    ++ ["  for (size_t i = idx; i < n; i += stride) {"]
+                    ++ bindLines
+                    ++ [ resLine,
+                         "  }",
+                         "}",
+                         ""
+                       ]
         OpMapReduce _ _ (Just _) | sz == 0 -> []
         OpMapReduce _ _ (Just (ReduceSpec _ 0)) -> []
         OpMapReduce _ _ (Just (ReduceSpec RedSum _)) | isDirectContigSumAll n -> []
@@ -444,7 +523,7 @@ emitDeviceKernel mf dt ty n =
                     else case rop of
                       RedSum ->
                         [ "__global__ void htensor_reduce_det_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                          "  __shared__ " ++ ty ++ " sdata[256];",
+                          "  __shared__ " ++ ty ++ " warp_sums[8];",
                           "  size_t tid = (size_t)threadIdx.x;",
                           "  size_t bid = (size_t)blockIdx.x;",
                           "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
@@ -456,13 +535,20 @@ emitDeviceKernel mf dt ty n =
                           ++ evalVal "    " "i" "v"
                           ++ [ "    acc += v;",
                                "  }",
-                               "  sdata[tid] = acc;",
+                               "  acc += __shfl_down_sync(0xffffffffu, acc, 16);",
+                               "  acc += __shfl_down_sync(0xffffffffu, acc, 8);",
+                               "  acc += __shfl_down_sync(0xffffffffu, acc, 4);",
+                               "  acc += __shfl_down_sync(0xffffffffu, acc, 2);",
+                               "  acc += __shfl_down_sync(0xffffffffu, acc, 1);",
+                               "  if ((tid & 31ULL) == 0ULL) warp_sums[tid >> 5] = acc;",
                                "  __syncthreads();",
-                               "  for (size_t s = 128ULL; s > 0ULL; s >>= 1) {",
-                               "    if (tid < s) sdata[tid] += sdata[tid + s];",
-                               "    __syncthreads();",
+                               "  if (tid < 32ULL) {",
+                               "    " ++ ty ++ " w = (tid < 8ULL) ? warp_sums[tid] : " ++ zero ++ ";",
+                               "    w += __shfl_down_sync(0xffffffffu, w, 4);",
+                               "    w += __shfl_down_sync(0xffffffffu, w, 2);",
+                               "    w += __shfl_down_sync(0xffffffffu, w, 1);",
+                               "    if (tid == 0ULL) dst[bid] = w;",
                                "  }",
-                               "  if (tid == 0ULL) dst[bid] = sdata[0];",
                                "}",
                                ""
                              ]
@@ -500,6 +586,7 @@ emitDeviceKernel mf dt ty n =
                 else
                   -- Axis reduction (sz > 1)
                   let useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlen <= 32
+                      useWarpPerOut = rop == RedSum && not useSeqThread && rlen <= 256
                    in if useSeqThread
                         then
                           [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
@@ -538,48 +625,106 @@ emitDeviceKernel mf dt ty n =
                                  ""
                                ]
                         else
-                          -- Block-per-output deterministic tree reduction
-                          [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                            "  __shared__ " ++ ty ++ " sdata[256];",
-                            "  __shared__ int svalid[256];",
-                            "  size_t tid = (size_t)threadIdx.x;"
-                          ]
-                            ++ scalarHoists
-                            ++ [ "  for (size_t o = (size_t)blockIdx.x; o < (size_t)" ++ show sz ++ "ULL; o += (size_t)gridDim.x) {",
-                                 "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
-                                 "    int valid = 0;",
-                                 "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                                 "    for (size_t r = tid; r < (size_t)" ++ show rlen ++ "ULL; r += 256ULL) {",
-                                 "      const size_t idx = base + r;"
-                               ]
-                            ++ evalVal "      " "idx" "v"
-                            ++ ( case rop of
-                                   RedSum ->
-                                     [ "      acc += v;",
-                                       "      valid = 1;"
-                                     ]
-                                   _ ->
-                                     [ "      acc = valid ? " ++ comb "acc" "v" ++ " : v;",
-                                       "      valid = 1;"
-                                     ]
-                               )
-                            ++ [ "    }",
-                                 "    sdata[tid] = acc;",
-                                 "    svalid[tid] = valid;",
-                                 "    __syncthreads();",
-                                 "    for (size_t s = 128ULL; s > 0ULL; s >>= 1) {",
-                                 "      if (tid < s && svalid[tid + s]) {",
-                                 "        sdata[tid] = svalid[tid] ? " ++ comb "sdata[tid]" "sdata[tid + s]" ++ " : sdata[tid + s];",
-                                 "        svalid[tid] = 1;",
-                                 "      }",
-                                 "      __syncthreads();",
-                                 "    }",
-                                 "    if (tid == 0ULL) dst[o] = sdata[0];",
-                                 "    __syncthreads();",
-                                 "  }",
-                                 "}",
-                                 ""
-                               ]
+                          if useWarpPerOut
+                            then
+                              -- Warp-per-output (8 warps/block): zero shared memory, zero __syncthreads()!
+                              [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
+                                "  size_t warp_id = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;",
+                                "  size_t lane = (size_t)threadIdx.x & 31ULL;",
+                                "  size_t warp_stride = ((size_t)blockDim.x * (size_t)gridDim.x) >> 5;"
+                              ]
+                                ++ scalarHoists
+                                ++ [ "  for (size_t o = warp_id; o < (size_t)" ++ show sz ++ "ULL; o += warp_stride) {",
+                                     "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                     "    " ++ ty ++ " acc = " ++ zero ++ ";",
+                                     "    for (size_t r = lane; r < (size_t)" ++ show rlen ++ "ULL; r += 32ULL) {",
+                                     "      const size_t idx = base + r;"
+                                   ]
+                                ++ evalVal "      " "idx" "v"
+                                ++ [ "      acc += v;",
+                                     "    }",
+                                     "    acc += __shfl_down_sync(0xffffffffu, acc, 16);",
+                                     "    acc += __shfl_down_sync(0xffffffffu, acc, 8);",
+                                     "    acc += __shfl_down_sync(0xffffffffu, acc, 4);",
+                                     "    acc += __shfl_down_sync(0xffffffffu, acc, 2);",
+                                     "    acc += __shfl_down_sync(0xffffffffu, acc, 1);",
+                                     "    if (lane == 0ULL) dst[o] = acc;",
+                                     "  }",
+                                     "}",
+                                     ""
+                                   ]
+                            else
+                              if rop == RedSum
+                                then
+                                  -- Block-per-output 1-barrier warp-shuffle reduction
+                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
+                                    "  __shared__ " ++ ty ++ " warp_sums[8];",
+                                    "  size_t tid = (size_t)threadIdx.x;"
+                                  ]
+                                    ++ scalarHoists
+                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < (size_t)" ++ show sz ++ "ULL; o += (size_t)gridDim.x) {",
+                                         "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                         "    " ++ ty ++ " acc = " ++ zero ++ ";",
+                                         "    for (size_t r = tid; r < (size_t)" ++ show rlen ++ "ULL; r += 256ULL) {",
+                                         "      const size_t idx = base + r;"
+                                       ]
+                                    ++ evalVal "      " "idx" "v"
+                                    ++ [ "      acc += v;",
+                                         "    }",
+                                         "    acc += __shfl_down_sync(0xffffffffu, acc, 16);",
+                                         "    acc += __shfl_down_sync(0xffffffffu, acc, 8);",
+                                         "    acc += __shfl_down_sync(0xffffffffu, acc, 4);",
+                                         "    acc += __shfl_down_sync(0xffffffffu, acc, 2);",
+                                         "    acc += __shfl_down_sync(0xffffffffu, acc, 1);",
+                                         "    if ((tid & 31ULL) == 0ULL) warp_sums[tid >> 5] = acc;",
+                                         "    __syncthreads();",
+                                         "    if (tid < 32ULL) {",
+                                         "      " ++ ty ++ " w = (tid < 8ULL) ? warp_sums[tid] : " ++ zero ++ ";",
+                                         "      w += __shfl_down_sync(0xffffffffu, w, 4);",
+                                         "      w += __shfl_down_sync(0xffffffffu, w, 2);",
+                                         "      w += __shfl_down_sync(0xffffffffu, w, 1);",
+                                         "      if (tid == 0ULL) dst[o] = w;",
+                                         "    }",
+                                         "    __syncthreads();",
+                                         "  }",
+                                         "}",
+                                         ""
+                                       ]
+                                else
+                                  -- Block-per-output deterministic extremum tree reduction
+                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
+                                    "  __shared__ " ++ ty ++ " sdata[256];",
+                                    "  __shared__ int svalid[256];",
+                                    "  size_t tid = (size_t)threadIdx.x;"
+                                  ]
+                                    ++ scalarHoists
+                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < (size_t)" ++ show sz ++ "ULL; o += (size_t)gridDim.x) {",
+                                         "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                         "    int valid = 0;",
+                                         "    " ++ ty ++ " acc = " ++ zero ++ ";",
+                                         "    for (size_t r = tid; r < (size_t)" ++ show rlen ++ "ULL; r += 256ULL) {",
+                                         "      const size_t idx = base + r;"
+                                       ]
+                                    ++ evalVal "      " "idx" "v"
+                                    ++ [ "      acc = valid ? " ++ comb "acc" "v" ++ " : v;",
+                                         "      valid = 1;",
+                                         "    }",
+                                         "    sdata[tid] = acc;",
+                                         "    svalid[tid] = valid;",
+                                         "    __syncthreads();",
+                                         "    for (size_t s = 128ULL; s > 0ULL; s >>= 1) {",
+                                         "      if (tid < s && svalid[tid + s]) {",
+                                         "        sdata[tid] = svalid[tid] ? " ++ comb "sdata[tid]" "sdata[tid + s]" ++ " : sdata[tid + s];",
+                                         "        svalid[tid] = 1;",
+                                         "      }",
+                                         "      __syncthreads();",
+                                         "    }",
+                                         "    if (tid == 0ULL) dst[o] = sdata[0];",
+                                         "    __syncthreads();",
+                                         "  }",
+                                         "}",
+                                         ""
+                                       ]
         OpContract cs
           | ctBatch cs > 0 && ctM cs > 0 && ctN cs > 0 && ctK cs == 0,
             Just _ <- ctC cs ->
@@ -593,6 +738,47 @@ emitDeviceKernel mf dt ty n =
                     "}",
                     ""
                   ]
+        OpScatter bg ps
+          | sz == 0 -> []
+          | otherwise ->
+              let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+                  needsFillKernel =
+                    covered < sz && not (isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg))
+                  fillKernel =
+                    if needsFillKernel
+                      then
+                        [ "__global__ void htensor_scatter_fill_" ++ nidStr ++ "(" ++ ty ++ "* __restrict__ dst) {",
+                          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                          "  const " ++ ty ++ " bg_val = " ++ cLiteral dt bg ++ ";",
+                          "  for (size_t i = idx; i < (size_t)" ++ show sz ++ "ULL; i += stride) {",
+                          "    dst[i] = bg_val;",
+                          "  }",
+                          "}",
+                          ""
+                        ]
+                      else []
+                  pieceKernels = concatMap emitPieceKernel (zip [0 :: Int ..] ps)
+                  emitPieceKernel (pIdx, ScatterPiece (ViewRef _ srcLay) dstLay) =
+                    let pSz = layoutSize dstLay
+                     in if pSz == 0 || (isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay)
+                          then []
+                          else
+                            let kName = "htensor_scatter_" ++ nidStr ++ "_" ++ show pIdx
+                                srcElem =
+                                  if isScalarLayout srcLay
+                                    then "src[" ++ show (layOffset srcLay) ++ "ULL]"
+                                    else "src[" ++ emitLayoutIndexC "i" srcLay ++ "]"
+                             in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
+                                  "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                                  "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                                  "  for (size_t i = idx; i < (size_t)" ++ show pSz ++ "ULL; i += stride) {",
+                                  "    dst[" ++ emitLayoutIndexC "i" dstLay ++ "] = " ++ srcElem ++ ";",
+                                  "  }",
+                                  "}",
+                                  ""
+                                ]
+               in fillKernel ++ pieceKernels
         _ -> []
 
 emitHostLaunch :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
@@ -605,7 +791,7 @@ emitHostLaunch mf dt ty nodePtr n =
         OpInput _ -> []
         OpConst _ -> []
         OpView (ViewRef src lay)
-          | sz == 0 || isIdentityLayout sz lay -> []
+          | sz == 0 || dst == nodePtr src -> []
           | isContiguousLayout sz lay ->
               [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
                   ++ dst
@@ -783,7 +969,14 @@ emitHostLaunch mf dt ty nodePtr n =
           | otherwise ->
               let inArgs = map (nodePtr . vrNode) xs ++ [dst]
                   useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlen <= 32
-                  blocks = if useSeqThread then cappedGrid1D sz else min 65535 sz
+                  useWarpPerOut = rop == RedSum && not useSeqThread && rlen <= 256
+                  blocks =
+                    if useSeqThread
+                      then cappedGrid1D sz
+                      else
+                        if useWarpPerOut
+                          then max 1 (min 65535 ((sz + 7) `div` 8))
+                          else min 65535 sz
                in [ "  htensor_reduce_axis_"
                       ++ nidStr
                       ++ "<<<"
@@ -795,6 +988,64 @@ emitHostLaunch mf dt ty nodePtr n =
                   ]
         OpContract cs ->
           emitContractCUDA dt ty nodePtr dst nidStr cs
+        OpScatter bg ps
+          | sz == 0 -> []
+          | otherwise ->
+              let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+                  bgLaunch
+                    | covered >= sz = []
+                    | isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg) =
+                        [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
+                            ++ dst
+                            ++ ", 0, (size_t)"
+                            ++ show sz
+                            ++ "ULL * sizeof("
+                            ++ ty
+                            ++ "), stream));"
+                        ]
+                    | otherwise =
+                        [ "  htensor_scatter_fill_"
+                            ++ nidStr
+                            ++ "<<<"
+                            ++ show (cappedGrid1D sz)
+                            ++ ", 256, 0, stream>>>("
+                            ++ dst
+                            ++ ");",
+                          checkLaunch
+                        ]
+                  pieceLaunches = concatMap emitPieceLaunch (zip [0 :: Int ..] ps)
+                  emitPieceLaunch (pIdx, ScatterPiece (ViewRef srcId srcLay) dstLay) =
+                    let pSz = layoutSize dstLay
+                     in if pSz == 0
+                          then []
+                          else
+                            if isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay
+                              then
+                                [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
+                                    ++ ptrWithOffset dst (layOffset dstLay)
+                                    ++ ", "
+                                    ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
+                                    ++ ", (size_t)"
+                                    ++ show pSz
+                                    ++ "ULL * sizeof("
+                                    ++ ty
+                                    ++ "), cudaMemcpyDeviceToDevice, stream));"
+                                ]
+                              else
+                                [ "  htensor_scatter_"
+                                    ++ nidStr
+                                    ++ "_"
+                                    ++ show pIdx
+                                    ++ "<<<"
+                                    ++ show (cappedGrid1D pSz)
+                                    ++ ", 256, 0, stream>>>("
+                                    ++ nodePtr srcId
+                                    ++ ", "
+                                    ++ dst
+                                    ++ ");",
+                                  checkLaunch
+                                ]
+               in bgLaunch ++ pieceLaunches
 
 emitContractCUDA ::
   DType ->

@@ -11,9 +11,7 @@
 
 module Neural where
 
-import Data.Tensor.Linear
-import Data.Tensor.Shape
-import Data.Tensor.Source.Storable
+import Data.Tensor
 import GHC.TypeLits (KnownNat)
 
 data Layer m n a = Layer
@@ -27,13 +25,13 @@ data Layer m n a = Layer
 -- Every plan's input shapes and output shape are checked at compile time.
 data CompiledLayer p m n a = CompiledLayer
   { clLayer :: !(Layer m n a),
-    clForwardZ :: !(CompiledPlan '[p >< m >< Z, n >< m >< Z, n >< Z] (p >< n >< Z) a),
-    clActivate :: !(CompiledPlan '[p >< n >< Z] (p >< n >< Z) a),
-    clForwardA :: !(CompiledPlan '[p >< m >< Z, n >< m >< Z, n >< Z] (p >< n >< Z) a),
-    clBackward :: !(CompiledPlan '[p >< n >< Z, n >< m >< Z, p >< m >< Z] (p >< m >< Z) a),
-    clBackwardEnd :: !(CompiledPlan '[p >< m >< Z, n >< m >< Z, n >< Z, p >< n >< Z] (p >< n >< Z) a),
-    clUpdateW :: !(CompiledPlan '[n >< m >< Z, p >< n >< Z, p >< m >< Z] (n >< m >< Z) a),
-    clUpdateB :: !(CompiledPlan '[n >< Z, p >< n >< Z] (n >< Z) a)
+    clForwardZ :: !(Plan CPU '[Sh '[p, m], Sh '[n, m], Sh '[n]] (Sh '[p, n]) a),
+    clActivate :: !(Plan CPU '[Sh '[p, n]] (Sh '[p, n]) a),
+    clForwardA :: !(Plan CPU '[Sh '[p, m], Sh '[n, m], Sh '[n]] (Sh '[p, n]) a),
+    clBackward :: !(Plan CPU '[Sh '[p, n], Sh '[n, m], Sh '[p, m]] (Sh '[p, m]) a),
+    clBackwardEnd :: !(Plan CPU '[Sh '[p, m], Sh '[n, m], Sh '[n], Sh '[p, n]] (Sh '[p, n]) a),
+    clUpdateW :: !(Plan CPU '[Sh '[n, m], Sh '[p, n], Sh '[p, m]] (Sh '[n, m]) a),
+    clUpdateB :: !(Plan CPU '[Sh '[n], Sh '[p, n]] (Sh '[n]) a)
   }
 
 infixr 5 :~:

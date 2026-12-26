@@ -3,13 +3,18 @@
 module Data.Tensor.Compiler.Layout
   ( Mode (..),
     IndexLayout (..),
+    LayoutMorphism (..),
     MatrixLayout (..),
     BatchedMatrixLayout (..),
     colMajorStrides,
     normalizeLayout,
     emptyLayout,
     idLayout,
+    constOffsetLayout,
     scalarLayout,
+    layoutMorphism,
+    isIdentityIso,
+    composeMorphism,
     transposeLayout,
     broadcastRowLayout,
     broadcastColLayout,
@@ -27,6 +32,7 @@ module Data.Tensor.Compiler.Layout
     isIdentityLayout,
     isScalarLayout,
     isContiguousLayout,
+    isInjectiveLayout,
     isBroadcastRow2D,
     isBroadcastCol2D,
     evalLayout,
@@ -38,7 +44,8 @@ module Data.Tensor.Compiler.Layout
   )
 where
 
-import Data.List (intercalate)
+import Data.List (intercalate, sortBy)
+import Data.Ord (comparing)
 
 -- | A single @(extent, stride)@ mode in a column-major hierarchical layout.
 data Mode = Mode
@@ -112,11 +119,14 @@ idLayout dims =
         then emptyLayout
         else normalizeLayout (IndexLayout 0 [Mode sz 1])
 
+constOffsetLayout :: Int -> Int -> IndexLayout
+constOffsetLayout off sz
+  | sz <= 0 = emptyLayout
+  | sz == 1 = IndexLayout off []
+  | otherwise = IndexLayout off [Mode sz 0]
+
 scalarLayout :: Int -> IndexLayout
-scalarLayout sz
-  | sz == 0 = emptyLayout
-  | sz == 1 = IndexLayout 0 []
-  | otherwise = IndexLayout 0 [Mode sz 0]
+scalarLayout = constOffsetLayout 0
 
 transposeLayout :: Int -> Int -> IndexLayout
 transposeLayout m n
@@ -231,6 +241,24 @@ isContiguousLayout sz lay =
   let IndexLayout _ ms = normalizeLayout lay
    in sz == 0 || (ms == [] && sz == 1) || ms == [Mode sz 1]
 
+-- | True when the layout maps every logical index @[0 .. layoutSize lay - 1]@
+-- injectively (with zero collisions) and strictly in-bounds into @[0 .. dstSz - 1]@.
+-- Guarantees scatter writes through this layout are race-free on CPU and GPU.
+isInjectiveLayout :: Int -> IndexLayout -> Bool
+isInjectiveLayout dstSz layRaw =
+  let lay@(IndexLayout off ms) = normalizeLayout layRaw
+   in if isZeroSizeLayout lay
+        then True
+        else
+          off >= 0
+            && all (\m -> modeExtent m > 0 && modeStride m > 0) ms
+            && checkNoOverlap 0 (sortBy (comparing modeStride) ms)
+  where
+    checkNoOverlap maxReach [] = layOffset (normalizeLayout layRaw) + maxReach < dstSz
+    checkNoOverlap maxReach (Mode d s : rest)
+      | s <= maxReach = False
+      | otherwise = checkNoOverlap (maxReach + (d - 1) * s) rest
+
 -- | Recognizes a 2D column-major row-broadcast @[Mode m 0, Mode n 1]@ (with optional offset).
 isBroadcastRow2D :: Int -> Int -> IndexLayout -> Maybe Int
 isBroadcastRow2D m n lay =
@@ -257,6 +285,34 @@ evalLayout (IndexLayout off ms) = go off ms
       let !c = remIdx `rem` d
           !q = remIdx `quot` d
        in go (acc + c * s) rest q
+
+-- | Bounded morphism @f : [0 .. lmDom - 1] -> [0 .. lmCod - 1]@ in the
+-- Category of Finite Index Spaces, pairing an 'IndexLayout' with its
+-- logical domain extent @lmDom@ and physical backing codomain extent @lmCod@.
+data LayoutMorphism = LayoutMorphism
+  { lmCod :: !Int,
+    lmDom :: !Int,
+    lmLayout :: !IndexLayout
+  }
+  deriving (Eq, Ord, Show)
+
+layoutMorphism :: Int -> Int -> IndexLayout -> LayoutMorphism
+layoutMorphism cod dom lay = LayoutMorphism cod dom (normalizeLayout lay)
+
+-- | True iff the morphism is an exact identity isomorphism (@lmDom == lmCod@ and @f(i) == i@).
+-- Strictly rejects proper prefix inclusions (@lmDom < lmCod@).
+isIdentityIso :: LayoutMorphism -> Bool
+isIdentityIso (LayoutMorphism cod dom lay) =
+  dom == cod && isIdentityLayout dom lay
+
+-- | Categorical composition @(g . f) : A -> C@ for @g : B -> C@ and @f : A -> B@,
+-- checking @lmCod f == lmDom g@ before affine layout composition.
+composeMorphism :: LayoutMorphism -> LayoutMorphism -> Maybe LayoutMorphism
+composeMorphism (LayoutMorphism codG domG g) (LayoutMorphism codF domF f)
+  | codF == domG,
+    Just gf <- composeLayout g f =
+      Just (LayoutMorphism codG domF gf)
+  | otherwise = Nothing
 
 -- | Exact algebraic composition @(inner . outer)@ in the Category of Layouts.
 -- Returns @Just composed@ iff for all @i in [0 .. layoutSize outer - 1]@,

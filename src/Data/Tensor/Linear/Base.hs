@@ -6,6 +6,8 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 
+-- | Type synonyms ('Scalar', 'Vector', 'Matrix', 'BatchedMatrix', 'RVector',
+-- 'CVector') over @sh :: [Nat]@, zero-copy vector-orientation views, and 2D row-list builders.
 module Data.Tensor.Linear.Base
   ( Scalar,
     Matrix,
@@ -28,13 +30,13 @@ import Data.Tensor.Shape
 import Data.Tensor.Source
 import GHC.TypeLits (KnownNat, natVal)
 
-type Scalar r e = Tensor r Z e
+type Scalar r e = Tensor r '[] e
 
-type Matrix r m n e = Tensor r (m >< n >< Z) e
+type Vector r m e = Tensor r '[m] e
 
-type BatchedMatrix r m n b e = Tensor r (m >< n >< b >< Z) e
+type Matrix r m n e = Tensor r '[m, n] e
 
-type Vector r m e = Tensor r (m >< Z) e
+type BatchedMatrix r m n b e = Tensor r '[m, n, b] e
 
 type RVector r m e = Matrix r 1 m e
 
@@ -74,7 +76,7 @@ fromLists ::
 fromLists rows =
   let m = fromIntegral (natVal (Proxy @m))
       n = fromIntegral (natVal (Proxy @n))
-      shStr = shapeToString (Proxy @(m >< n >< Z))
+      shStr = shapeToString (Proxy @'[m, n])
       exactRows = exactList "Data.Tensor.Linear.Base.fromLists (rows)" m shStr rows
       checkedRows = map (exactList "Data.Tensor.Linear.Base.fromLists (cols)" n shStr) exactRows
    in fromListWith RowMajor (concat checkedRows)

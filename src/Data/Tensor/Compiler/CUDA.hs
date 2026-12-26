@@ -4,12 +4,14 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.CUDA
   ( -- * CUDA Backend Tag & Queries
@@ -23,45 +25,27 @@ module Data.Tensor.Compiler.CUDA
     emitCUDAGraph,
     emitCUDAGraphWith,
 
-    -- * GPU-Resident Tensors (Symmetric with Tensor S / MTensor)
+    -- * GPU-Resident Tensors ('D' & 'Mut D' via 'MutableRepr')
     D,
     Tensor (..),
-    MDTensor,
-    MDMatrix,
-    MDVector,
-    SomeDeviceTensor (..),
-    newDeviceTensor,
-    freezeDevice,
-    unsafeFreezeDevice,
     toDevice,
     fromDevice,
     copyToDevice,
     copyFromDevice,
-    freeDevice,
-    freeMDevice,
+    toDeviceRecord,
+    fromDeviceRecord,
+    freeDeviceRecord,
 
-    -- * Zero-Copy GPU-Resident Execution
-    DeviceOutputs (..),
-    DeviceRunnable (..),
-    DeviceRunFn,
-    DeviceRunIntoFn,
-    runDevice,
-    runDeviceInto,
-    runDeviceIntoAsync,
-    runDeviceN,
-    runDeviceNInto,
-    runDeviceNIntoAsync,
-    runDeviceNMulti,
-    runDeviceNMultiInto,
-    runDeviceNMultiIntoAsync,
+    -- * Stream Synchronization
     syncPlan,
   )
 where
 
 import Control.Concurrent.MVar
 import Control.Monad (forM, forM_, unless, when)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
-import Data.Kind (Type)
+import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Backend
 import Data.Tensor.Compiler.CUDA.Codegen (emitCUDAGraphWith)
@@ -73,25 +57,29 @@ import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import Data.Tensor.Source.Storable
-import Data.Tensor.Symbolic (E)
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
+import Data.Word (Word64)
 import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca)
-import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable, peek, sizeOf)
-import GHC.TypeLits (KnownNat)
 
--- | Backend tag for CUDA JIT + cuBLAS execution (use with @compileOn \@CUDA@ / @computeOn \@CUDA@).
+-- | Backend tag for CUDA JIT + cuBLAS execution.
+-- With @NativeRepr CUDA = D@, 'run', 'runInto', and 'runIntoAsync' execute directly
+-- on VRAM-resident 'Tensor D' and @Tensor (Mut D)@ buffers with zero implicit PCIe copies;
+-- use 'runHost' / 'runHostInto' when executing a @Plan CUDA@ directly from host 'Tensor S' data.
 data CUDA
 
 -- ============================================================================
--- GPU-Resident Tensor Representation: Tensor D (Immutable) & MDTensor (Mutable)
+-- GPU-Resident Tensor Representation: Tensor D (Immutable) & Tensor (Mut D)
 -- ============================================================================
 
 -- | Immutable GPU-resident tensor representation tag.
--- Implements 'TensorRepr' (giving 'Matrix D', 'Vector D', 'Scalar D', 'extent', and zero-copy 'reshape')
--- while intentionally omitting 'Source' so accidental CPU per-element indexing is rejected at compile time.
+-- Implements 'TensorRepr' and 'MutableRepr' (giving @Matrix D@, @Matrix (Mut D)@,
+-- @Vector D@, 'extent', zero-copy 'reshape', 'newMut', 'freeze', 'unsafeFreeze',
+-- 'withMut', 'create', and 'iterateMut') while intentionally omitting 'Source'
+-- so accidental CPU per-element indexing is rejected at compile time.
 data D
 
 instance TensorRepr D where
@@ -106,47 +94,67 @@ instance TensorRepr D where
   unsafeReshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2) => Tensor D sh1 e -> Tensor D sh2 e
   unsafeReshape (TDevice rt buf) = TDevice rt buf
 
--- | Mutable GPU-resident output buffer (GPU counterpart of 'MTensor').
-data MDTensor sh e where
-  MDTensor :: (Shape sh) => !CUDARuntime -> !DeviceBuf -> MDTensor sh e
+instance TensorRepr (Mut D) where
+  data Tensor (Mut D) sh e where
+    TMDevice :: (Shape sh) => !CUDARuntime -> !DeviceBuf -> Tensor (Mut D) sh e
 
-type MDMatrix m n e = MDTensor (m >< n >< Z) e
+  {-# INLINE reshape #-}
+  reshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => Tensor (Mut D) sh1 e -> Tensor (Mut D) sh2 e
+  reshape (TMDevice rt buf) = TMDevice rt buf
 
-type MDVector m e = MDTensor (m >< Z) e
+  {-# INLINE unsafeReshape #-}
+  unsafeReshape :: forall sh1 sh2 e. (Shape sh1, Shape sh2) => Tensor (Mut D) sh1 e -> Tensor (Mut D) sh2 e
+  unsafeReshape (TMDevice rt buf) = TMDevice rt buf
 
-data SomeDeviceTensor e where
-  SomeDeviceTensor :: (Shape sh) => !(Tensor D sh e) -> SomeDeviceTensor e
+instance (TensorScalar e) => MutableRepr D e where
+  newMut :: forall sh. (Shape sh) => IO (Tensor (Mut D) sh e)
+  newMut = do
+    rt <- loadCUDARuntime
+    let n = size (Proxy @sh)
+        elemBytes = sizeOf (undefined :: e)
+    buf <- allocDeviceBuf rt n elemBytes
+    return (TMDevice rt buf)
 
-someDeviceTensorDeclaredSize :: SomeDeviceTensor e -> Int
-someDeviceTensorDeclaredSize (SomeDeviceTensor (_ :: Tensor D sh e)) = size (Proxy @sh)
+  freeze :: forall sh. (Shape sh) => Tensor (Mut D) sh e -> IO (Tensor D sh e)
+  freeze (TMDevice rt buf) = do
+    bufCopy <- cloneDeviceBuf "Data.Tensor.Compiler.CUDA.freeze" rt buf
+    return (TDevice rt bufCopy)
 
-someDeviceTensorBuf :: SomeDeviceTensor e -> DeviceBuf
-someDeviceTensorBuf (SomeDeviceTensor (TDevice _ buf)) = buf
+  unsafeFreeze :: forall sh. (Shape sh) => Tensor (Mut D) sh e -> IO (Tensor D sh e)
+  unsafeFreeze (TMDevice rt buf) = do
+    assertDeviceBufAlive "Data.Tensor.Compiler.CUDA.unsafeFreeze" buf
+    return (TDevice rt buf)
 
--- | Allocate an uninitialized mutable GPU buffer of shape @sh@.
-newDeviceTensor :: forall sh e. (Shape sh, TensorScalar e) => IO (MDTensor sh e)
-newDeviceTensor = do
-  rt <- loadCUDARuntime
-  let n = size (Proxy @sh)
-      elemBytes = sizeOf (undefined :: e)
-  buf <- allocDeviceBuf rt n elemBytes
-  return (MDTensor rt buf)
+  thaw :: forall sh. (Shape sh) => Tensor D sh e -> IO (Tensor (Mut D) sh e)
+  thaw (TDevice rt buf) = do
+    bufCopy <- cloneDeviceBuf "Data.Tensor.Compiler.CUDA.thaw" rt buf
+    return (TMDevice rt bufCopy)
 
--- | Safely freeze a mutable 'MDTensor' into an independent immutable 'Tensor D' via GPU D2D copy.
-freezeDevice :: MDTensor sh e -> IO (Tensor D sh e)
-freezeDevice (MDTensor rt buf) = do
-  bufCopy <- cloneDeviceBuf "Data.Tensor.Compiler.CUDA.freezeDevice" rt buf
-  return (TDevice rt bufCopy)
+  freeMut :: Tensor (Mut D) sh e -> IO ()
+  freeMut (TMDevice _ buf) = freeDeviceBuf buf
 
--- | Zero-copy freeze of a mutable 'MDTensor' into an immutable 'Tensor D' (caller must not mutate concurrently).
-unsafeFreezeDevice :: MDTensor sh e -> IO (Tensor D sh e)
-unsafeFreezeDevice (MDTensor rt buf) = do
-  assertDeviceBufAlive "Data.Tensor.Compiler.CUDA.unsafeFreezeDevice" buf
-  return (TDevice rt buf)
+  freeImm :: Tensor D sh e -> IO ()
+  freeImm (TDevice _ buf) = freeDeviceBuf buf
 
--- | Copy a host 'Tensor S' into an existing mutable 'MDTensor' (in-place H2D transfer, zero GPU allocation).
-copyToDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> MDTensor sh e -> IO ()
-copyToDevice t (MDTensor rt buf) = do
+instance TensorTree (Tensor D sh e) where
+  type AsTree (Tensor D sh e) = Tensor D sh e
+  toTree = id
+  fromTree = id
+
+instance TensorTree (Tensor (Mut D) sh e) where
+  type AsTree (Tensor (Mut D) sh e) = Tensor (Mut D) sh e
+  toTree = id
+  fromTree = id
+
+someDeviceTensorBuf :: SomeTensor D e -> DeviceBuf
+someDeviceTensorBuf (SomeTensor (TDevice _ buf)) = buf
+
+someMutDeviceTensorBuf :: SomeMutTensor D e -> DeviceBuf
+someMutDeviceTensorBuf (SomeMutTensor (TMDevice _ buf)) = buf
+
+-- | Copy a host 'Tensor S' into an existing mutable GPU @Tensor (Mut D)@ (in-place H2D transfer, zero GPU allocation).
+copyToDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> Tensor (Mut D) sh e -> IO ()
+copyToDevice t (TMDevice rt buf) = do
   let n = size (Proxy @sh)
       vec = toStorableVector t
   unless (VS.length vec == n) $
@@ -156,26 +164,27 @@ copyToDevice t (MDTensor rt buf) = do
         ++ ", got "
         ++ show (VS.length vec)
         ++ ")"
+  unless (dbElemCount buf == n) $
+    error $
+      "Data.Tensor.Compiler.CUDA.copyToDevice: mutable device tensor length mismatch (expected "
+        ++ show n
+        ++ ", got "
+        ++ show (dbElemCount buf)
+        ++ ")"
   when (dbBytes buf > 0) $
     withDeviceBuf "Data.Tensor.Compiler.CUDA.copyToDevice" buf $ \dPtr ->
       unsafeWithTensor t $ \hPtr -> do
         rc <- rtMemcpyH2D rt dPtr (castPtr hPtr) (fromIntegral (dbBytes buf))
         checkCUDA rt "copyToDevice" rc
 
--- | Upload a host 'Tensor S' to a newly allocated immutable GPU 'Tensor D'.
-toDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> IO (Tensor D sh e)
-toDevice t = do
-  md <- newDeviceTensor @sh @e
-  copyToDevice t md
-  unsafeFreezeDevice md
-
--- | Copy an immutable GPU 'Tensor D' into an existing host 'MTensor' (in-place D2H transfer, zero host allocation).
-copyFromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> MTensor sh e -> IO ()
-copyFromDevice (TDevice rt buf) (MTensor mv) = do
+-- | Copy an immutable GPU 'Tensor D' into an existing mutable host @Tensor (Mut S)@ (in-place D2H transfer, zero host allocation).
+copyFromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> Tensor (Mut S) sh e -> IO ()
+copyFromDevice (TDevice rt buf) mt = do
   let n = size (Proxy @sh)
+      mv = toMStorableVector mt
   unless (VSM.length mv == n) $
     error $
-      "Data.Tensor.Compiler.CUDA.copyFromDevice: output MTensor length mismatch (expected "
+      "Data.Tensor.Compiler.CUDA.copyFromDevice: output Tensor (Mut S) length mismatch (expected "
         ++ show n
         ++ ", got "
         ++ show (VSM.length mv)
@@ -189,33 +198,75 @@ copyFromDevice (TDevice rt buf) (MTensor mv) = do
         ++ ")"
   when (dbBytes buf > 0) $
     withDeviceBuf "Data.Tensor.Compiler.CUDA.copyFromDevice" buf $ \dPtr ->
-      VSM.unsafeWith mv $ \hPtr -> do
+      unsafeWithMutTensor mt $ \hPtr -> do
         rc <- rtMemcpyD2H rt (castPtr hPtr) dPtr (fromIntegral (dbBytes buf))
         checkCUDA rt "copyFromDevice" rc
 
--- | Download an immutable GPU 'Tensor D' back to a host 'Tensor S'.
-fromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> IO (Tensor S sh e)
-fromDevice dt = do
-  mv <- newTensor @sh @e
-  copyFromDevice dt mv
-  unsafeFreeze mv
+uploadSingleTensor :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> IO (Tensor D sh e)
+uploadSingleTensor t = create (copyToDevice t)
 
--- | Deterministically release the GPU memory backing an immutable 'Tensor D'. Idempotent.
-freeDevice :: Tensor D sh e -> IO ()
-freeDevice (TDevice _ buf) = freeDeviceBuf buf
+downloadSingleTensor :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> IO (Tensor S sh e)
+downloadSingleTensor dt = create (copyFromDevice dt)
 
--- | Deterministically release the GPU memory backing a mutable 'MDTensor'. Idempotent.
-freeMDevice :: MDTensor sh e -> IO ()
-freeMDevice (MDTensor _ buf) = freeDeviceBuf buf
+-- | Upload a host tensor or heterogeneous tensor tree ('Tensor S', tuple, or @(:&)@ tree)
+-- to newly allocated GPU 'Tensor D' buffers.
+toDevice ::
+  forall tree e.
+  (ShapeTree tree, TensorScalar e) =>
+  TreeVal S tree e ->
+  IO (TreeVal D tree e)
+toDevice = mapShapeTreeIO uploadSingleTensor (Proxy @tree)
+
+-- | Download a GPU-resident tensor or heterogeneous tensor tree ('Tensor D', tuple, or @(:&)@ tree)
+-- back to host 'Tensor S' buffers.
+fromDevice ::
+  forall tree e.
+  (ShapeTree tree, TensorScalar e) =>
+  TreeVal D tree e ->
+  IO (TreeVal S tree e)
+fromDevice = mapShapeTreeIO downloadSingleTensor (Proxy @tree)
+
+-- | Upload a host HKD tensor record (@S@) to GPU device memory, returning the matching @D@ record.
+toDeviceRecord ::
+  ( TensorTree recS,
+    TensorTree recD,
+    ShapeTree tree,
+    AsTree recS ~ TreeVal S tree e,
+    AsTree recD ~ TreeVal D tree e,
+    TensorScalar e
+  ) =>
+  recS ->
+  IO recD
+toDeviceRecord = fmap fromTree . toDevice . toTree
+
+-- | Download a GPU-resident HKD tensor record (@D@) back to host memory, returning the matching @S@ record.
+fromDeviceRecord ::
+  ( TensorTree recD,
+    TensorTree recS,
+    ShapeTree tree,
+    AsTree recD ~ TreeVal D tree e,
+    AsTree recS ~ TreeVal S tree e,
+    TensorScalar e
+  ) =>
+  recD ->
+  IO recS
+fromDeviceRecord = fmap fromTree . fromDevice . toTree
+
+-- | Deterministically release all GPU buffers in a device HKD tensor record (@D@).
+freeDeviceRecord ::
+  (TensorTree recD, ShapeTree tree, AsTree recD ~ TreeVal D tree e, TensorScalar e) =>
+  recD ->
+  IO ()
+freeDeviceRecord = freeTree . toTree
 
 -- ============================================================================
 -- CUDA Code Generation Facade
 -- ============================================================================
 
-emitCUDA :: (TensorScalar e, Shape sh) => Tensor E sh e -> String
+emitCUDA :: (Compilable f, TensorScalar (CompiledElem f)) => f -> String
 emitCUDA = emitOn @CUDA
 
-emitCUDAWith :: (TensorScalar e, Shape sh) => CompileConfig -> Tensor E sh e -> String
+emitCUDAWith :: (Compilable f, TensorScalar (CompiledElem f)) => CompileConfig -> f -> String
 emitCUDAWith = emitOnWith @CUDA
 
 emitCUDAGraph :: Graph -> MemoryPlan -> String
@@ -225,12 +276,25 @@ emitCUDAGraph = emitCUDAGraphWith defaultConfig
 -- Backend CUDA Instance
 -- ============================================================================
 
+data GraphCacheEntry
+  = GraphWarming
+  | GraphCaptured !(ForeignPtr ())
+  | GraphDisabled
+
 data CUDAExecState = CUDAExecState
   { cesCtx :: !(ForeignPtr ()),
     cesInputBufs :: !(IM.IntMap DeviceBuf),
     cesScratchBufs :: ![DeviceBuf],
-    cesOutputBufs :: ![DeviceBuf]
+    cesOutputBufs :: ![DeviceBuf],
+    cesGraphEligible :: !Bool,
+    cesGraphCache :: !(IORef (Map.Map ([Word64], [Word64]) GraphCacheEntry))
   }
+
+isComputeNode :: IRNode -> Bool
+isComputeNode n = case nodeOp n of
+  OpInput _ -> False
+  OpConst _ -> False
+  _ -> nodeSize n > 0
 
 allocExecState :: CUDARuntime -> Graph -> MemoryPlan -> [Int] -> Int -> IO CUDAExecState
 allocExecState rt g mp outSzs elemBytes = do
@@ -244,12 +308,16 @@ allocExecState rt g mp outSzs elemBytes = do
     return (slot, buf)
   scratches <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) (mpSlotSizes mp)
   outBufs <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) outSzs
+  gCache <- newIORef Map.empty
+  let nCompute = length (filter isComputeNode (gNodes g))
   return
     CUDAExecState
       { cesCtx = ctxFp,
         cesInputBufs = IM.fromList inPairs,
         cesScratchBufs = scratches,
-        cesOutputBufs = outBufs
+        cesOutputBufs = outBufs,
+        cesGraphEligible = nCompute >= 4,
+        cesGraphCache = gCache
       }
 
 uploadConstVec :: CUDARuntime -> ConstVec -> IO DeviceBuf
@@ -271,8 +339,10 @@ uploadConstVec rt cv = case cv of
       return buf
 
 instance Backend CUDA where
+  type NativeRepr CUDA = D
   data BackendState CUDA e = CUDABackendState
-    { cbsEntry :: !RawCUDAEntryFn,
+    { cbsEntryPtr :: !(FunPtr RawCUDAEntryFn),
+      cbsEntry :: !RawCUDAEntryFn,
       cbsRuntime :: !CUDARuntime,
       cbsState :: !(MVar CUDAExecState),
       cbsConstBufs :: ![DeviceBuf],
@@ -299,14 +369,15 @@ instance Backend CUDA where
     let srcCu = emitCUDAGraphWith compileCfg optG mp
         elemBytes = sizeOf (undefined :: e)
     rt <- loadCUDARuntime
-    entryFn <- compileAndLoadCUDA jitCfg srcCu
+    (entryPtr, entryFn) <- compileAndLoadCUDAWithPtr jitCfg srcCu
     constBufs <- mapM (uploadConstVec rt) (gConsts optG)
     execSt <- allocExecState rt optG mp outSzs elemBytes
     stVar <- newMVar execSt
     return
       ( srcCu,
         CUDABackendState
-          { cbsEntry = entryFn,
+          { cbsEntryPtr = entryPtr,
+            cbsEntry = entryFn,
             cbsRuntime = rt,
             cbsState = stVar,
             cbsConstBufs = constBufs,
@@ -319,15 +390,20 @@ instance Backend CUDA where
     stVar <- newMVar execSt
     return st {cbsState = stVar}
 
-  backendRunNIntoPtrs _ g outSzs cbs inputs outPtrs = do
+  backendCreateNative _ = create
+
+  backendRunNativeInto _ doSync plan inputs mutOuts =
+    runDeviceNIntoBufsWithSync doSync plan inputs (map someMutDeviceTensorBuf mutOuts)
+
+  backendRunHostIntoPtrs _ g outSzs cbs inputs outPtrs = do
     let rt = cbsRuntime cbs
         elemBytes = cbsElemBytes cbs
         outBytesList = map (* elemBytes) outSzs
         outRaws = map castPtr outPtrs
-    validateHostInputs "Data.Tensor.Compiler.CUDA.runNIntoPtrs" g inputs
+    validateHostInputs "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs" g inputs
     unless (length outPtrs == length outSzs) $
       error $
-        "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output pointer count mismatch (expected "
+        "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs: output pointer count mismatch (expected "
           ++ show (length outSzs)
           ++ ", got "
           ++ show (length outPtrs)
@@ -339,15 +415,15 @@ instance Backend CUDA where
             let inBytes = someTensorActualSize inp * elemBytes
              in when (rangesOverlap outRaw outBytes inPtr inBytes) $
                   error $
-                    "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output buffer "
+                    "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs: output buffer "
                       ++ show outIdx
                       ++ " overlaps input slot "
                       ++ show slot
-                      ++ " (in-place aliasing is disallowed; use a separate MTensor buffer)"
+                      ++ " (in-place aliasing is disallowed; use a separate mutable output buffer)"
           forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(otherIdx, otherRaw, otherBytes) ->
             when (outIdx < otherIdx && rangesOverlap outRaw outBytes otherRaw otherBytes) $
               error $
-                "Data.Tensor.Compiler.CUDA.runNIntoPtrs: output buffer "
+                "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs: output buffer "
                   ++ show outIdx
                   ++ " overlaps output buffer "
                   ++ show otherIdx
@@ -359,18 +435,25 @@ instance Backend CUDA where
               let nBytes = product dims * elemBytes
               when (nBytes > 0) $ do
                 rc <- rtMemcpyH2DAsync rt (inDevPtrs !! slot) (hostInPtrs !! slot) (fromIntegral nBytes) streamPtr
-                checkCUDA rt "runNIntoPtrs.H2D" rc
+                checkCUDA rt "runHostNIntoPtrs.H2D" rc
             withDeviceBufList "CUDAPlan.outputs" (cesOutputBufs execSt) $ \outDevPtrs -> do
               launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs False
               forM_ (zip3 outRaws outDevPtrs outBytesList) $ \(outRaw, outDevPtr, outBytes) ->
                 when (outBytes > 0) $ do
                   rcD2H <- rtMemcpyD2HAsync rt outRaw outDevPtr (fromIntegral outBytes) streamPtr
-                  checkCUDA rt "runNIntoPtrs.D2H" rcD2H
+                  checkCUDA rt "runHostNIntoPtrs.D2H" rcD2H
               rcSync <- rtCtxSync rt ctxPtr
-              checkCUDA rt "runNIntoPtrs.sync" rcSync
+              checkCUDA rt "runHostNIntoPtrs.sync" rcSync
+
+  backendSync plan = do
+    let cbs = planBackendState plan
+    withMVar (cbsState cbs) $ \execSt ->
+      withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+        rc <- rtCtxSync (cbsRuntime cbs) ctxPtr
+        checkCUDA (cbsRuntime cbs) "syncPlan" rc
 
 -- ============================================================================
--- Zero-Copy GPU-Resident Execution
+-- Zero-Copy GPU-Resident Execution & CUDA Graph Capture Cache
 -- ============================================================================
 
 withSlotDevicePtrs :: String -> Int -> IM.IntMap DeviceBuf -> ([Ptr ()] -> IO a) -> IO a
@@ -384,7 +467,7 @@ withSlotDevicePtrs caller numSlots slotMap cont = go 0 []
             withDeviceBuf caller buf $ \p ->
               go (idx + 1) (p : acc)
 
-validateDeviceInputs :: String -> Graph -> [SomeDeviceTensor e] -> IO ()
+validateDeviceInputs :: String -> Graph -> [SomeTensor D e] -> IO ()
 validateDeviceInputs caller g inputs = do
   let expected = gNumInputs g
   unless (length inputs >= expected) $
@@ -397,7 +480,7 @@ validateDeviceInputs caller g inputs = do
   forM_ (IM.toList (gInputShapes g)) $ \(slot, reqDims) ->
     let reqSz = product reqDims
         inp = inputs !! slot
-        declaredSz = someDeviceTensorDeclaredSize inp
+        declaredSz = someTensorDeclaredSize inp
         actualSz = dbElemCount (someDeviceTensorBuf inp)
      in unless (declaredSz == reqSz && actualSz == reqSz) $
           error $
@@ -439,20 +522,80 @@ launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync = do
                   rcSync <- rtCtxSync rt ctxPtr
                   checkCUDA rt "streamSynchronize" rcSync
 
+-- | Execute GPU-resident plan using cached CUDA Graph replay when eligible
+-- (call #1 warms up cuBLAS workspaces; call #2 captures & launches; calls #3+ replay in 1 API call).
+launchDeviceWithGraphCache ::
+  BackendState CUDA e ->
+  CUDAExecState ->
+  ([Word64], [Word64]) ->
+  [Ptr ()] ->
+  [Ptr ()] ->
+  Bool ->
+  IO ()
+launchDeviceWithGraphCache cbs execSt key inDevPtrs outDevPtrs doSync
+  | not (cesGraphEligible execSt) =
+      launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
+  | otherwise = do
+      let rt = cbsRuntime cbs
+      cache <- readIORef (cesGraphCache execSt)
+      case Map.lookup key cache of
+        Just (GraphCaptured graphFp) ->
+          withForeignPtr (cesCtx execSt) $ \ctxPtr ->
+            withForeignPtr graphFp $ \gPtr -> do
+              rc <- rtGraphLaunch rt ctxPtr gPtr
+              checkCUDA rt "graphLaunch" rc
+              when doSync $ do
+                rcSync <- rtCtxSync rt ctxPtr
+                checkCUDA rt "streamSynchronize" rcSync
+        Just GraphDisabled ->
+          launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
+        Just GraphWarming ->
+          -- cuBLAS/runtime warmed on previous call; capture & instantiate atomically in one C FFI frame
+          withForeignPtr (cesCtx execSt) $ \ctxPtr ->
+            alloca $ \pExec -> do
+              rcCap <-
+                withDeviceBufList "CUDAPlan.consts" (cbsConstBufs cbs) $ \constPtrs ->
+                  withDeviceBufList "CUDAPlan.scratch" (cesScratchBufs execSt) $ \scratchPtrs ->
+                    withPtrArrayOrNull inDevPtrs $ \inArr ->
+                      withPtrArrayOrNull constPtrs $ \cArr ->
+                        withPtrArrayOrNull scratchPtrs $ \sArr ->
+                          withPtrArrayOrNull outDevPtrs $ \outArr ->
+                            rtGraphCapture rt ctxPtr (cbsEntryPtr cbs) inArr cArr sArr outArr pExec
+              if rcCap == 0
+                then do
+                  execPtr <- peek pExec
+                  graphFp <- newForeignPtr (rtGraphDestroyFinalizer rt) execPtr
+                  writeIORef (cesGraphCache execSt) (Map.insert key (GraphCaptured graphFp) (trimGraphCache cache))
+                  withForeignPtr graphFp $ \gPtr -> do
+                    rcLaunch <- rtGraphLaunch rt ctxPtr gPtr
+                    checkCUDA rt "graphLaunch" rcLaunch
+                  when doSync $ do
+                    rcSync <- rtCtxSync rt ctxPtr
+                    checkCUDA rt "streamSynchronize" rcSync
+                else do
+                  writeIORef (cesGraphCache execSt) (Map.insert key GraphDisabled (trimGraphCache cache))
+                  launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
+        Nothing -> do
+          -- First invocation for this buffer binding: run directly to warm cuBLAS workspaces
+          launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
+          writeIORef (cesGraphCache execSt) (Map.insert key GraphWarming (trimGraphCache cache))
+  where
+    trimGraphCache m = if Map.size m >= 8 then Map.deleteMin m else m
+
 runDeviceNIntoBufsWithSync ::
   Bool ->
   Plan CUDA ins out e ->
-  [SomeDeviceTensor e] ->
+  [SomeTensor D e] ->
   [DeviceBuf] ->
   IO ()
 runDeviceNIntoBufsWithSync doSync plan inputs outBufs = do
   let g = planGraph plan
       expectedSzs = planOutputSizes plan
       cbs = planBackendState plan
-  validateDeviceInputs "Data.Tensor.Compiler.CUDA.runDeviceNInto" g inputs
+  validateDeviceInputs "Data.Tensor.Compiler.CUDA.runInto" g inputs
   unless (length outBufs == length expectedSzs) $
     error $
-      "Data.Tensor.Compiler.CUDA.runDeviceNInto: output buffer count mismatch (expected "
+      "Data.Tensor.Compiler.CUDA.runInto: output buffer count mismatch (expected "
         ++ show (length expectedSzs)
         ++ ", got "
         ++ show (length outBufs)
@@ -460,208 +603,33 @@ runDeviceNIntoBufsWithSync doSync plan inputs outBufs = do
   forM_ (zip3 [0 :: Int ..] expectedSzs outBufs) $ \(outIdx, expected, outBuf) ->
     unless (dbElemCount outBuf == expected) $
       error $
-        "Data.Tensor.Compiler.CUDA.runDeviceNInto: output "
+        "Data.Tensor.Compiler.CUDA.runInto: output "
           ++ show outIdx
-          ++ " MDTensor length mismatch (expected "
+          ++ " Tensor (Mut D) length mismatch (expected "
           ++ show expected
           ++ ", got "
           ++ show (dbElemCount outBuf)
           ++ ")"
   let inBufs = map someDeviceTensorBuf inputs
   withMVar (cbsState cbs) $ \execSt ->
-    withDeviceBufList "Data.Tensor.Compiler.CUDA.runDeviceNInto.input" inBufs $ \inDevPtrs ->
-      withDeviceBufList "Data.Tensor.Compiler.CUDA.runDeviceNInto.output" outBufs $ \outDevPtrs -> do
+    withDeviceBufList "Data.Tensor.Compiler.CUDA.runInto.input" inBufs $ \inDevPtrs ->
+      withDeviceBufList "Data.Tensor.Compiler.CUDA.runInto.output" outBufs $ \outDevPtrs -> do
         forM_ (zip3 [0 :: Int ..] outDevPtrs outBufs) $ \(outIdx, outDevPtr, outBuf) -> do
           forM_ (zip [0 :: Int ..] (zip inDevPtrs inBufs)) $ \(slot, (inPtr, inBuf)) ->
             when (rangesOverlap outDevPtr (dbBytes outBuf) inPtr (dbBytes inBuf)) $
               error $
-                "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor "
+                "Data.Tensor.Compiler.CUDA.runInto: output Tensor (Mut D) "
                   ++ show outIdx
                   ++ " aliases input slot "
                   ++ show slot
-                  ++ " (in-place aliasing is disallowed; use a separate output MDTensor)"
+                  ++ " (in-place aliasing is disallowed; use a separate mutable output buffer)"
           forM_ (zip3 [0 :: Int ..] outDevPtrs outBufs) $ \(otherIdx, otherPtr, otherBuf) ->
             when (outIdx < otherIdx && rangesOverlap outDevPtr (dbBytes outBuf) otherPtr (dbBytes otherBuf)) $
               error $
-                "Data.Tensor.Compiler.CUDA.runDeviceNInto: output MDTensor "
+                "Data.Tensor.Compiler.CUDA.runInto: output Tensor (Mut D) "
                   ++ show outIdx
-                  ++ " aliases output MDTensor "
+                  ++ " aliases output Tensor (Mut D) "
                   ++ show otherIdx
                   ++ " (aliasing between distinct outputs is disallowed)"
-        launchWithDevicePtrs cbs execSt inDevPtrs outDevPtrs doSync
-
-runDeviceNInto :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
-runDeviceNInto plan inputs (MDTensor _ outBuf) = runDeviceNIntoBufsWithSync True plan inputs [outBuf]
-
-runDeviceNIntoAsync :: Plan CUDA ins sh e -> [SomeDeviceTensor e] -> MDTensor sh e -> IO ()
-runDeviceNIntoAsync plan inputs (MDTensor _ outBuf) = runDeviceNIntoBufsWithSync False plan inputs [outBuf]
-
-runDeviceN ::
-  forall ins sh e.
-  (Shape sh, TensorScalar e) =>
-  Plan CUDA ins sh e ->
-  [SomeDeviceTensor e] ->
-  IO (Tensor D sh e)
-runDeviceN plan inputs = do
-  outMut <- newDeviceTensor @sh @e
-  runDeviceNInto plan inputs outMut
-  unsafeFreezeDevice outMut
-
--- | GPU-resident output tree marshalling for single shapes and nested tuples.
-class DeviceOutputs out where
-  type DeviceOut out e :: Type
-  type MDeviceOut out e :: Type
-  allocDeviceOutputs :: (TensorScalar e) => Proxy out -> Proxy e -> IO (MDeviceOut out e)
-  freezeDeviceOutputsUnsafe :: Proxy out -> Proxy e -> MDeviceOut out e -> IO (DeviceOut out e)
-  mDeviceOutputBufs :: Proxy out -> Proxy e -> MDeviceOut out e -> [DeviceBuf]
-
-instance DeviceOutputs Z where
-  type DeviceOut Z e = Tensor D Z e
-  type MDeviceOut Z e = MDTensor Z e
-  allocDeviceOutputs _ _ = newDeviceTensor @Z
-  freezeDeviceOutputsUnsafe _ _ = unsafeFreezeDevice
-  mDeviceOutputBufs _ _ (MDTensor _ buf) = [buf]
-
-instance (KnownNat d, Shape sh) => DeviceOutputs (d >< sh) where
-  type DeviceOut (d >< sh) e = Tensor D (d >< sh) e
-  type MDeviceOut (d >< sh) e = MDTensor (d >< sh) e
-  allocDeviceOutputs _ _ = newDeviceTensor @(d >< sh)
-  freezeDeviceOutputsUnsafe _ _ = unsafeFreezeDevice
-  mDeviceOutputBufs _ _ (MDTensor _ buf) = [buf]
-
-instance (DeviceOutputs a, DeviceOutputs b) => DeviceOutputs (a, b) where
-  type DeviceOut (a, b) e = (DeviceOut a e, DeviceOut b e)
-  type MDeviceOut (a, b) e = (MDeviceOut a e, MDeviceOut b e)
-  allocDeviceOutputs _ pe = (,) <$> allocDeviceOutputs (Proxy @a) pe <*> allocDeviceOutputs (Proxy @b) pe
-  freezeDeviceOutputsUnsafe _ pe (ma, mb) =
-    (,) <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
-  mDeviceOutputBufs _ pe (ma, mb) =
-    mDeviceOutputBufs (Proxy @a) pe ma ++ mDeviceOutputBufs (Proxy @b) pe mb
-
-instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c) => DeviceOutputs (a, b, c) where
-  type DeviceOut (a, b, c) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e)
-  type MDeviceOut (a, b, c) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e)
-  allocDeviceOutputs _ pe =
-    (,,) <$> allocDeviceOutputs (Proxy @a) pe <*> allocDeviceOutputs (Proxy @b) pe <*> allocDeviceOutputs (Proxy @c) pe
-  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc) =
-    (,,)
-      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
-      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
-      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
-  mDeviceOutputBufs _ pe (ma, mb, mc) =
-    mDeviceOutputBufs (Proxy @a) pe ma ++ mDeviceOutputBufs (Proxy @b) pe mb ++ mDeviceOutputBufs (Proxy @c) pe mc
-
-instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c, DeviceOutputs d) => DeviceOutputs (a, b, c, d) where
-  type DeviceOut (a, b, c, d) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e, DeviceOut d e)
-  type MDeviceOut (a, b, c, d) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e, MDeviceOut d e)
-  allocDeviceOutputs _ pe =
-    (,,,)
-      <$> allocDeviceOutputs (Proxy @a) pe
-      <*> allocDeviceOutputs (Proxy @b) pe
-      <*> allocDeviceOutputs (Proxy @c) pe
-      <*> allocDeviceOutputs (Proxy @d) pe
-  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc, md) =
-    (,,,)
-      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
-      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
-      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
-      <*> freezeDeviceOutputsUnsafe (Proxy @d) pe md
-  mDeviceOutputBufs _ pe (ma, mb, mc, md) =
-    mDeviceOutputBufs (Proxy @a) pe ma
-      ++ mDeviceOutputBufs (Proxy @b) pe mb
-      ++ mDeviceOutputBufs (Proxy @c) pe mc
-      ++ mDeviceOutputBufs (Proxy @d) pe md
-
-instance (DeviceOutputs a, DeviceOutputs b, DeviceOutputs c, DeviceOutputs d, DeviceOutputs g) => DeviceOutputs (a, b, c, d, g) where
-  type DeviceOut (a, b, c, d, g) e = (DeviceOut a e, DeviceOut b e, DeviceOut c e, DeviceOut d e, DeviceOut g e)
-  type MDeviceOut (a, b, c, d, g) e = (MDeviceOut a e, MDeviceOut b e, MDeviceOut c e, MDeviceOut d e, MDeviceOut g e)
-  allocDeviceOutputs _ pe =
-    (,,,,)
-      <$> allocDeviceOutputs (Proxy @a) pe
-      <*> allocDeviceOutputs (Proxy @b) pe
-      <*> allocDeviceOutputs (Proxy @c) pe
-      <*> allocDeviceOutputs (Proxy @d) pe
-      <*> allocDeviceOutputs (Proxy @g) pe
-  freezeDeviceOutputsUnsafe _ pe (ma, mb, mc, md, mg) =
-    (,,,,)
-      <$> freezeDeviceOutputsUnsafe (Proxy @a) pe ma
-      <*> freezeDeviceOutputsUnsafe (Proxy @b) pe mb
-      <*> freezeDeviceOutputsUnsafe (Proxy @c) pe mc
-      <*> freezeDeviceOutputsUnsafe (Proxy @d) pe md
-      <*> freezeDeviceOutputsUnsafe (Proxy @g) pe mg
-  mDeviceOutputBufs _ pe (ma, mb, mc, md, mg) =
-    mDeviceOutputBufs (Proxy @a) pe ma
-      ++ mDeviceOutputBufs (Proxy @b) pe mb
-      ++ mDeviceOutputBufs (Proxy @c) pe mc
-      ++ mDeviceOutputBufs (Proxy @d) pe md
-      ++ mDeviceOutputBufs (Proxy @g) pe mg
-
-runDeviceNMulti ::
-  forall ins out e.
-  (DeviceOutputs out, TensorScalar e) =>
-  Plan CUDA ins out e ->
-  [SomeDeviceTensor e] ->
-  IO (DeviceOut out e)
-runDeviceNMulti plan inputs = do
-  outMut <- allocDeviceOutputs (Proxy @out) (Proxy @e)
-  runDeviceNIntoBufsWithSync True plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
-  freezeDeviceOutputsUnsafe (Proxy @out) (Proxy @e) outMut
-
-runDeviceNMultiInto ::
-  forall ins out e.
-  (DeviceOutputs out) =>
-  Plan CUDA ins out e ->
-  [SomeDeviceTensor e] ->
-  MDeviceOut out e ->
-  IO ()
-runDeviceNMultiInto plan inputs outMut =
-  runDeviceNIntoBufsWithSync True plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
-
-runDeviceNMultiIntoAsync ::
-  forall ins out e.
-  (DeviceOutputs out) =>
-  Plan CUDA ins out e ->
-  [SomeDeviceTensor e] ->
-  MDeviceOut out e ->
-  IO ()
-runDeviceNMultiIntoAsync plan inputs outMut =
-  runDeviceNIntoBufsWithSync False plan inputs (mDeviceOutputBufs (Proxy @out) (Proxy @e) outMut)
-
--- | Synchronize the CUDA stream owned by this 'Plan CUDA' (used after 'runDeviceIntoAsync').
-syncPlan :: Plan CUDA ins out e -> IO ()
-syncPlan plan = do
-  let cbs = planBackendState plan
-  withMVar (cbsState cbs) $ \execSt ->
-    withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
-      rc <- rtCtxSync (cbsRuntime cbs) ctxPtr
-      checkCUDA (cbsRuntime cbs) "syncPlan" rc
-
-type family DeviceRunFn (ins :: [Type]) out e :: Type where
-  DeviceRunFn '[] out e = IO (DeviceOut out e)
-  DeviceRunFn (s ': ss) out e = Tensor D s e -> DeviceRunFn ss out e
-
-type family DeviceRunIntoFn (ins :: [Type]) out e :: Type where
-  DeviceRunIntoFn '[] out e = MDeviceOut out e -> IO ()
-  DeviceRunIntoFn (s ': ss) out e = Tensor D s e -> DeviceRunIntoFn ss out e
-
-class DeviceRunnable (ins :: [Type]) where
-  runDeviceGo :: (DeviceOutputs out, TensorScalar e) => Proxy ins -> Plan CUDA anyIns out e -> [SomeDeviceTensor e] -> DeviceRunFn ins out e
-  runDeviceIntoGo :: (DeviceOutputs out) => Bool -> Proxy ins -> Plan CUDA anyIns out e -> [SomeDeviceTensor e] -> DeviceRunIntoFn ins out e
-
-instance DeviceRunnable '[] where
-  runDeviceGo _ p acc = runDeviceNMulti p (reverse acc)
-  runDeviceIntoGo True _ p acc = runDeviceNMultiInto p (reverse acc)
-  runDeviceIntoGo False _ p acc = runDeviceNMultiIntoAsync p (reverse acc)
-
-instance (Shape s, DeviceRunnable ss) => DeviceRunnable (s ': ss) where
-  runDeviceGo _ p acc x = runDeviceGo (Proxy @ss) p (SomeDeviceTensor x : acc)
-  runDeviceIntoGo doSync _ p acc x = runDeviceIntoGo doSync (Proxy @ss) p (SomeDeviceTensor x : acc)
-
-runDevice :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out, TensorScalar e) => Plan CUDA ins out e -> DeviceRunFn ins out e
-runDevice p = runDeviceGo (Proxy @ins) p []
-
-runDeviceInto :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out) => Plan CUDA ins out e -> DeviceRunIntoFn ins out e
-runDeviceInto p = runDeviceIntoGo True (Proxy @ins) p []
-
-runDeviceIntoAsync :: forall ins out e. (DeviceRunnable ins, DeviceOutputs out) => Plan CUDA ins out e -> DeviceRunIntoFn ins out e
-runDeviceIntoAsync p = runDeviceIntoGo False (Proxy @ins) p []
+        let key = (map dbId inBufs, map dbId outBufs)
+        launchDeviceWithGraphCache cbs execSt key inDevPtrs outDevPtrs doSync

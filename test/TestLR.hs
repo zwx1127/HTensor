@@ -6,10 +6,7 @@
 
 module TestLR (testLR) where
 
-import Data.Tensor.Linear
-import Data.Tensor.Shape
-import Data.Tensor.Source
-import Data.Tensor.Source.Storable
+import Data.Tensor
 import GHC.TypeLits (KnownNat)
 import Test.Hspec
 

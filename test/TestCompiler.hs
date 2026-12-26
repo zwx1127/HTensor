@@ -16,10 +16,8 @@ import Control.Monad (forM, forM_, replicateM, unless)
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
 import Data.Proxy (Proxy (..))
+import Data.Tensor
 import Data.Tensor.Compiler
-import Data.Tensor.Linear.Base
-import Data.Tensor.Shape
-import Data.Tensor.Source
 import qualified Data.Tensor.Source.Unbox as UT
 import qualified Data.Tensor.Source.Vector as VT
 import qualified Data.Vector.Storable as VS
@@ -27,6 +25,15 @@ import qualified Data.Vector.Storable.Mutable as VSM
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
 import GHC.TypeLits (KnownNat, natVal)
 import Test.Hspec
+
+input :: (Shape sh) => Int -> Tensor E sh e
+input k = fst (mkSymbolicInputs k)
+
+input0, input1, input2, input3 :: (Shape sh) => Tensor E sh e
+input0 = input 0
+input1 = input 1
+input2 = input 2
+input3 = input 3
 
 refMatMul ::
   forall m p n e.
@@ -160,7 +167,7 @@ testCompiler = do
           (optStrict, _, _) = optimizeGraphWith strictConfig (lowerTensor exprFloat)
           (optFast, _, _) = optimizeGraphWith fastConfig (lowerTensor exprFloat)
           -- Orthogonal MathFlags: enabling only ignoreSignedZeros folds x + 0 but NOT 0 * x
-          noSzCfg = withMath strictMath {ignoreSignedZeros = True}
+          noSzCfg = setMath strictMath {ignoreSignedZeros = True} strictConfig
           (optNoSz, _, _) = optimizeGraphWith noSzCfg (lowerTensor exprFloat)
       -- Both defaultConfig (balancedMath) and strictConfig preserve float 0 * x (NaN/Inf/-0.0)
       length (gConsts optDefault) `shouldBe` 1
@@ -417,7 +424,7 @@ testCompiler = do
       VS.toList (toStorableVector cm) `shouldBe` VS.toList (toStorableVector rm)
 
       -- N-dimensional RowMajor support (3D: 2 x 3 x 4)
-      let rm3d :: Tensor S (2 >< 3 >< 4 >< Z) Int
+      let rm3d :: Tensor S '[2, 3, 4] Int
           rm3d = fromListWith RowMajor [0 .. 23]
       (rm3d ! (0 :. 0 :. 0 :. Z)) `shouldBe` 0
       (rm3d ! (0 :. 1 :. 2 :. Z)) `shouldBe` 6
@@ -441,7 +448,7 @@ testCompiler = do
       let vs :: Vector S 3 Double
           vs = fromList [-2.5, 0.0, 3.5]
       planSig <- compile $ \x -> mapTensor (\a -> signum (exp a - 1)) x
-      countSubstr "exp(" (cpSourceC planSig) `shouldBe` 1
+      countSubstr "exp(" (planSource planSig) `shouldBe` 1
       gotSig <- run planSig vs
       shouldMatchS 1e-12 gotSig (fromList [-1.0, 0.0, 1.0])
 
@@ -485,7 +492,7 @@ testCompiler = do
 
       -- fastConfig explicitly enables algebraic zero folding
       planMulZeroFast <- compileWith fastConfig (\x -> mapTensor (\a -> a * lit 0) (x :: Vector E 5 Float))
-      length (gNodes (cpGraph planMulZeroFast)) `shouldBe` 1
+      length (gNodes (planGraph planMulZeroFast)) `shouldBe` 1
       gotFast <- run planMulZeroFast specialIn
       VS.toList (toStorableVector gotFast) `shouldBe` [0, 0, 0, 0, 0]
 
@@ -519,7 +526,7 @@ testCompiler = do
       -- Balanced default uses deterministic fixed-block + fixed-8-way + pairwise tree:
       -- preserves NaN, handles odd sizes (> BLK = 1024), and handles large parallel arrays (>= 16 blocks)
       planSumOdd <- compileWith balancedConfig (\(x :: Vector E 2053 Float) -> sumAll x)
-      cpSourceC planSumOdd `shouldSatisfy` ("htensor_sum_det_f32" `isInfixOf`)
+      planSource planSumOdd `shouldSatisfy` ("htensor_sum_det_f32" `isInfixOf`)
       let oddVec :: Vector S 2053 Float
           oddVec = generate (\(i :. Z) -> fromIntegral ((i `mod` 7) + 1) * 0.25)
           oddRef :: Float
@@ -575,7 +582,7 @@ testCompiler = do
 
       -- Constant-folded signum must match runtime signum for NaN and -0.0
       gotFoldNanSig <- compute (mapTensor (\_ -> signum (lit (0 / 0 :: Float))) (zeroTensor :: Vector E 1 Float))
-      isNaN (head (VS.toList (toStorableVector gotFoldNanSig))) `shouldBe` True
+      isNaN (gotFoldNanSig ! (0 :. Z)) `shouldBe` True
       gotFoldNegZeroSig <- compute (mapTensor (\_ -> signum (lit (-0.0 :: Float))) (zeroTensor :: Vector E 1 Float))
       let fnz = case VS.toList (toStorableVector gotFoldNegZeroSig) of
             [v] -> v
@@ -593,8 +600,8 @@ testCompiler = do
       gotMinRt <- run planMinRt mmA mmB
       gotFoldMaxZ <- compute (mapTensor (\_ -> maxScalar (lit (-0.0 :: Float)) (lit 0.0)) (zeroTensor :: Vector E 1 Float))
       gotFoldMinZ <- compute (mapTensor (\_ -> minScalar (lit (-0.0 :: Float)) (lit 0.0)) (zeroTensor :: Vector E 1 Float))
-      isNegativeZero (head (VS.toList (toStorableVector gotFoldMaxZ))) `shouldBe` False
-      isNegativeZero (head (VS.toList (toStorableVector gotFoldMinZ))) `shouldBe` True
+      isNegativeZero (gotFoldMaxZ ! (0 :. Z)) `shouldBe` False
+      isNegativeZero (gotFoldMinZ ! (0 :. Z)) `shouldBe` True
       case VS.toList (toStorableVector gotMaxRt) of
         [m0, m1, m2, m3] -> do
           m0 `shouldBe` 1.0
@@ -618,16 +625,16 @@ testCompiler = do
           (optBothZ, _, _) = optimizeGraph (lowerTensor bothZeroExpr)
       length (gConsts optBothZ) `shouldBe` 2
       gotNegSum <- computeWith balancedConfig (constTensor negZVec |+| constTensor negZVec)
-      isNegativeZero (head (VS.toList (toStorableVector gotNegSum))) `shouldBe` True
+      isNegativeZero (gotNegSum ! (0 :. Z)) `shouldBe` True
       gotPosSum <- computeWith balancedConfig (constTensor posZVec |+| constTensor negZVec)
-      isNegativeZero (head (VS.toList (toStorableVector gotPosSum))) `shouldBe` False
+      isNegativeZero (gotPosSum ! (0 :. Z)) `shouldBe` False
 
       -- ScalarLit CSE must NOT merge -0.0 and +0.0, and must handle NaN literals safely
       planLitSign <- compileWith balancedConfig $ \(x :: Vector E 1 Float) ->
         mapTensor (\a -> (lit 1 / (a + lit (-0.0))) + (lit 1 / (a + lit 0.0))) x
       gotLitSign <- run planLitSign negZVec
       -- (-0.0) + (-0.0) = -0.0 -> 1/(-0.0) = -Inf; (-0.0) + (+0.0) = +0.0 -> 1/(+0.0) = +Inf; -Inf + Inf = NaN
-      isNaN (head (VS.toList (toStorableVector gotLitSign))) `shouldBe` True
+      isNaN (gotLitSign ! (0 :. Z)) `shouldBe` True
 
       let nanLitExpr :: Vector E 2 Float
           nanLitExpr = mapTensor (\x -> (x + lit (0 / 0)) * (x + lit (0 / 0))) (input0 :: Vector E 2 Float)
@@ -764,15 +771,15 @@ testCompiler = do
 
       -- Direct copy-out plans (id, const, reshape input, reshape transpose)
       pId <- compile (\(x :: Vector E 4 Float) -> x)
-      mpOutputNeedsCopy (cpMemoryPlan pId) `shouldBe` True
+      mpOutputNeedsCopy (planMemoryPlan pId) `shouldBe` True
       run pId v4 >>= \g -> VS.toList (toStorableVector g) `shouldBe` [1, 2, 3, 4]
 
       pConst <- compile (constTensor v4)
-      mpOutputNeedsCopy (cpMemoryPlan pConst) `shouldBe` True
+      mpOutputNeedsCopy (planMemoryPlan pConst) `shouldBe` True
       run pConst >>= \g -> VS.toList (toStorableVector g) `shouldBe` [1, 2, 3, 4]
 
       pReshapeIn <- compile (\(x :: Vector E 4 Float) -> reshape x :: Matrix E 2 2 Float)
-      mpOutputNeedsCopy (cpMemoryPlan pReshapeIn) `shouldBe` True
+      mpOutputNeedsCopy (planMemoryPlan pReshapeIn) `shouldBe` True
       run pReshapeIn v4 >>= \g -> VS.toList (toStorableVector g) `shouldBe` [1, 2, 3, 4]
 
       -- All 4 AccessModes fused simultaneously in a single non-square 2D kernel
@@ -801,15 +808,15 @@ testCompiler = do
       run plan150 vSmall >>= \g -> shouldMatchS 1e-12 g ref150
 
       -- 3D tensor support + toIndex/fromIndex round-trip + reshape + sumAll
-      let t3d :: Tensor S (2 >< 3 >< 4 >< Z) Double
+      let t3d :: Tensor S '[2, 3, 4] Double
           t3d = generate (\(i :. j :. k :. Z) -> fromIntegral (i * 100 + j * 10 + k))
       forM_ [0 .. 23] $ \lin ->
-        toIndex (Proxy @(2 >< 3 >< 4 >< Z)) (fromIndex (Proxy @(2 >< 3 >< 4 >< Z)) lin) `shouldBe` lin
-      inShape (Proxy @(2 >< 3 >< 4 >< Z)) (1 :. 2 :. 3 :. Z) `shouldBe` True
-      inShape (Proxy @(2 >< 3 >< 4 >< Z)) (2 :. 0 :. 0 :. Z) `shouldBe` False
-      inShape (Proxy @(2 >< 3 >< 4 >< Z)) (-1 :. 0 :. 0 :. Z) `shouldBe` False
+        toIndex (Proxy @'[2, 3, 4]) (fromIndex (Proxy @'[2, 3, 4]) lin) `shouldBe` lin
+      inShape (Proxy @'[2, 3, 4]) (1 :. 2 :. 3 :. Z) `shouldBe` True
+      inShape (Proxy @'[2, 3, 4]) (2 :. 0 :. 0 :. Z) `shouldBe` False
+      inShape (Proxy @'[2, 3, 4]) (-1 :. 0 :. 0 :. Z) `shouldBe` False
       got3d <- compute (mapTensor (\x -> x * 2 + 1) (constTensor t3d))
-      let ref3d :: Tensor S (2 >< 3 >< 4 >< Z) Double
+      let ref3d :: Tensor S '[2, 3, 4] Double
           ref3d = generate (\ix -> (t3d ! ix) * 2 + 1)
       shouldMatchS 1e-12 got3d ref3d
 
@@ -836,12 +843,12 @@ testCompiler = do
       -- Non-contiguous InputId slots (input1 + input3 without input0/input2)
       let sparseExpr :: Vector E 4 Float
           sparseExpr = (input 1 :: Vector E 4 Float) |+| (input 3 :: Vector E 4 Float)
-      planSparse <- compileRaw sparseExpr :: IO (CompiledPlan '[4 >< Z, 4 >< Z, 4 >< Z, 4 >< Z] (4 >< Z) Float)
+      planSparse <- compileRaw sparseExpr :: IO (Plan CPU '[Sh '[4], Sh '[4], Sh '[4], Sh '[4]] (Sh '[4]) Float)
       let d0 = repeatTensor 0 :: Vector S 1 Float -- dummy unused slot 0
           d1 = fromList [1, 2, 3, 4] :: Vector S 4 Float
           d2 = repeatTensor 0 :: Vector S 1 Float -- dummy unused slot 2
           d3 = fromList [10, 20, 30, 40] :: Vector S 4 Float
-      gotSparse <- runN planSparse [SomeTensorS d0, SomeTensorS d1, SomeTensorS d2, SomeTensorS d3]
+      gotSparse <- runN planSparse [SomeTensor d0, SomeTensor d1, SomeTensor d2, SomeTensor d3]
       VS.toList (toStorableVector gotSparse) `shouldBe` [11, 22, 33, 44]
 
       -- Int64 minBound / maxBound literals
@@ -890,7 +897,7 @@ testCompiler = do
           refOut = generate (\(i :. j :. Z) -> sigmoid ((xw ! (i :. j :. Z)) + (b ! (j :. Z))))
       plan <- compile $ \xE wE bE ->
         mapTensor sigmoid ((xE |*| transpose wE) |+| broadcastRow bE)
-      outMut <- newTensor :: IO (MMatrix 17 12 Float)
+      outMut <- newMut :: IO (Matrix (Mut S) 17 12 Float)
       runInto plan x w b outMut
       gotMut <- freeze outMut
       gotAlloc <- run plan x w b
@@ -1008,11 +1015,11 @@ testCompiler = do
       compute (minAxis @1 (constTensor mSq)) >>= \g -> shouldMatchS 1e-12 g refMin1
 
       -- 3D sumAxis @1 + permute
-      let t3 :: Tensor S (2 >< 4 >< 3 >< Z) Int
+      let t3 :: Tensor S '[2, 4, 3] Int
           t3 = generate (\(i :. j :. k :. Z) -> i * 100 + j * 10 + k)
           refT3Sum1 :: Matrix S 2 3 Int
           refT3Sum1 = generate (\(i :. k :. Z) -> sum [t3 ! (i :. j :. k :. Z) | j <- [0 .. 3]])
-          refT3Perm :: Tensor S (3 >< 2 >< 4 >< Z) Int
+          refT3Perm :: Tensor S '[3, 2, 4] Int
           refT3Perm = generate (\(k :. i :. j :. Z) -> t3 ! (i :. j :. k :. Z))
       compute (sumAxis @1 (constTensor t3)) >>= \g -> shouldMatchS 0 g refT3Sum1
       compute (permute @'[2, 0, 1] (constTensor t3)) >>= \g -> shouldMatchS 0 g refT3Perm
@@ -1059,7 +1066,7 @@ testCompiler = do
             generate $ \(i :. j :. b :. Z) ->
               sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
       planBmm <- compile $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
-        batchedMatmul x (permute @'[1, 0, 2] y)
+        x |*| permute @'[1, 0, 2] y
       run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
 
     it "supports multi-output tuple Plans (run & runInto) sharing forward intermediates with zero redundant work (CPU)" $ do
@@ -1079,14 +1086,14 @@ testCompiler = do
       planZA <- compile $ \(xE :: Matrix E 17 8 Float) (wE :: Matrix E 12 8 Float) (bE :: Vector E 12 Float) ->
         let z = (xE |*| transpose wE) |+| broadcastRow bE
          in (z, mapTensor sigmoid z)
-      length [n | n <- gNodes (cpGraph planZA), case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 1
+      length [n | n <- gNodes (planGraph planZA), case nodeOp n of OpContract {} -> True; _ -> False] `shouldBe` 1
       (gotZ, gotA) <- run planZA x w b
       shouldMatchS 1e-5 gotZ refZ
       shouldMatchS 1e-5 gotA refA
 
-      -- Multi-output runInto with pre-allocated MTensors + aliasing check between outputs
-      mZ <- newTensor :: IO (MMatrix 17 12 Float)
-      mA <- newTensor :: IO (MMatrix 17 12 Float)
+      -- Multi-output runInto with pre-allocated Tensor (Mut S) + aliasing check between outputs
+      mZ <- newMut :: IO (Matrix (Mut S) 17 12 Float)
+      mA <- newMut :: IO (Matrix (Mut S) 17 12 Float)
       runInto planZA x w b (mZ, mA)
       freeze mZ >>= \z' -> shouldMatchS 1e-5 z' refZ
       freeze mA >>= \a' -> shouldMatchS 1e-5 a' refA
@@ -1161,7 +1168,7 @@ testCompiler = do
 
       pLoss <- compile lossExpr
       pVG3 <- compile $ \xE wE bE yE ->
-        valAndGrad3 (\x' w' b' -> lossExpr x' w' b' yE) xE wE bE
+        valAndGrad (\(x', w', b') -> lossExpr x' w' b' yE) (xE, wE, bE)
       (gotLoss, (gotDX, gotDW, gotDB)) <- run pVG3 xIn wIn bIn yIn
       refLoss <- run pLoss xIn wIn bIn yIn
       abs ((gotLoss ! Z) - (refLoss ! Z)) `shouldSatisfy` (<= 1e-12)
@@ -1171,11 +1178,11 @@ testCompiler = do
 
       -- Verify (A*B)^T = B^T*A^T pushdown eliminates transpose kernel in backward dw = (x^T * e)^T -> e^T * x!
       pSimpleGrad <- compile $ \(xE :: Matrix E 8 6 Double) (wE :: Matrix E 4 6 Double) (yE :: Matrix E 8 4 Double) ->
-        let (l, (dw, _)) = valAndGrad2 (\w' x' -> 0.5 .*| sumAll ((x' |*| transpose w' |-| yE) |⊙| (x' |*| transpose w' |-| yE))) wE xE
+        let (l, (dw, _)) = valAndGrad (\(w', x') -> 0.5 .*| sumAll ((x' |*| transpose w' |-| yE) |⊙| (x' |*| transpose w' |-| yE))) (wE, xE)
          in (l, wE |-| (0.1 .*| dw))
-      any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes (cpGraph pSimpleGrad)) `shouldBe` False
+      any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes (planGraph pSimpleGrad)) `shouldBe` False
 
-      -- 4. VJP + Batched MatMul (batchedMatmul) + permute + expandAxis AD
+      -- 4. VJP + Batched MatMul (|*| on 3D) + permute + expandAxis AD
       let ba :: BatchedMatrix S 4 3 2 Double
           ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 2 + b * 5 + 1)) * 0.5)
           bb :: BatchedMatrix S 5 3 2 Double
@@ -1183,7 +1190,7 @@ testCompiler = do
           cot :: BatchedMatrix S 4 5 2 Double
           cot = generate (\(i :. j :. b :. Z) -> fromIntegral (i - j + b + 1) * 0.1)
           bmmFn :: BatchedMatrix E 4 3 2 Double -> BatchedMatrix E 5 3 2 Double -> BatchedMatrix E 4 5 2 Double
-          bmmFn aE bE = batchedMatmul aE (permute @'[1, 0, 2] bE)
+          bmmFn aE bE = aE |*| permute @'[1, 0, 2] bE
       pVjp <- compile $ \aE bE dE -> vjp (\a' -> bmmFn a' bE) aE dE
       pBmmScalar <- compile $ \aE bE dE -> sumAll (bmmFn aE bE |⊙| dE)
       (bmmOut, bmmDA) <- run pVjp ba bb cot
@@ -1218,12 +1225,12 @@ testCompiler = do
           b2Init = repeatTensor 0.0
           mlpStepPlanExpr xE yE w1E b1E w2E b2E =
             let lr = 1.0 :: Double
-                mlpLoss w1' b1' w2' b2' =
+                mlpLoss (w1', b1', w2', b2') =
                   let h = mapTensor sigmoid ((xE |*| transpose w1') |+| broadcastRow b1')
                       out = mapTensor sigmoid ((h |*| transpose w2') |+| broadcastRow b2')
                       diff = out |-| yE
                    in 0.5 .*| sumAll (diff |⊙| diff)
-                (lVal, (dw1, db1, dw2, db2)) = valAndGrad4 mlpLoss w1E b1E w2E b2E
+                (lVal, (dw1, db1, dw2, db2)) = valAndGrad mlpLoss (w1E, b1E, w2E, b2E)
              in ( lVal,
                   w1E |-| (lr .*| dw1),
                   b1E |-| (lr .*| db1),
@@ -1287,30 +1294,25 @@ testCompiler = do
       forM_ (zip gotConcurrent expected) $ \(g, e) -> shouldMatchS 1e-5 g e
 
       plan2 <- clonePlan plan
-      let (a0, b0) = head inputs
+      let (a0, b0) = inputs !! 0
       rClone <- run plan2 a0 b0
-      shouldMatchS 1e-5 rClone (head expected)
+      shouldMatchS 1e-5 rClone (expected !! 0)
 
-    it "rejects out-of-bounds row/col, input shape conflicts, backing-length mismatch, and output aliasing" $ do
-      let m :: Matrix S 4 4 Float
-          m = repeatTensor 1
-      evaluate (lowerTensor (row (constTensor m) 4)) `shouldThrow` anyErrorCall
-      evaluate (lowerTensor (column (constTensor m) (-1))) `shouldThrow` anyErrorCall
-
+    it "rejects input shape conflicts, backing-length mismatch, and output aliasing" $ do
       -- Same InputId slot with equal size (24) but conflicting dims ([4,6] vs [6,4])
       let conflictExpr :: Matrix E 6 4 Float
           conflictExpr = (input0 :: Matrix E 6 4 Float) |+| transpose (input0 :: Matrix E 4 6 Float)
       evaluate (lowerTensor conflictExpr) `shouldThrow` anyErrorCall
 
-      rawPlan <- compileRaw ((input0 :: Matrix E 8 8 Float) |+| oneTensor) :: IO (CompiledPlan '[8 >< 8 >< Z] (8 >< 8 >< Z) Float)
+      rawPlan <- compileRaw ((input0 :: Matrix E 8 8 Float) |+| oneTensor) :: IO (Plan CPU '[Sh '[8, 8]] (Sh '[8, 8]) Float)
       let wrongInput :: Matrix S 2 2 Float
           wrongInput = repeatTensor 1
-      runN rawPlan [SomeTensorS wrongInput] `shouldThrow` anyErrorCall
+      runN rawPlan [SomeTensor wrongInput] `shouldThrow` anyErrorCall
 
       -- Unsafe-reshaped undersized buffer must be rejected at FFI boundary
       let badBuf :: Matrix S 8 8 Float
           badBuf = unsafeReshape wrongInput
-      runN rawPlan [SomeTensorS badBuf] `shouldThrow` anyErrorCall
+      runN rawPlan [SomeTensor badBuf] `shouldThrow` anyErrorCall
 
       -- EView (unsafeReshape on Tensor E) with mismatched element count must be rejected
       let badViewGrow :: Vector E 100 Float
@@ -1323,16 +1325,16 @@ testCompiler = do
       -- constTensor with unsafeReshape-mismatched Tensor S must be rejected
       evaluate (lowerTensor (constTensor badBuf)) `shouldThrow` anyErrorCall
 
-      -- Undersized MTensor output buffer must be rejected in runNInto
+      -- Undersized Tensor (Mut S) output buffer must be rejected in runInto
       badMutVec <- VSM.new 2
-      let badMutOut :: MVector 8 Float
-          badMutOut = MTensor badMutVec
+      let badMutOut :: Vector (Mut S) 8 Float
+          badMutOut = TMStorable badMutVec
       planVec8 <- compile (\(x :: Vector E 8 Float) -> mapTensor (+ 1) x)
       runInto planVec8 (repeatTensor 1) badMutOut `shouldThrow` anyErrorCall
 
-      -- Aliasing output MTensor with an input via unsafeFreeze must be rejected
+      -- Aliasing output Tensor (Mut S) with an input via unsafeFreeze must be rejected
       planId <- compile (\(x :: Matrix E 4 4 Float) -> transpose x)
-      buf <- newTensor :: IO (MMatrix 4 4 Float)
+      buf <- newMut :: IO (Matrix (Mut S) 4 4 Float)
       aliased <- unsafeFreeze buf
       runInto planId aliased buf `shouldThrow` anyErrorCall
 
@@ -1366,7 +1368,7 @@ testCompiler = do
       let (_, mp, _) = optimizeGraph (lowerTensor expr)
       IM.size (mpNodeLoc mp) `shouldSatisfy` (> 0)
       length (mpSlotSizes mp) `shouldBe` 1
-      size (Proxy @(64 >< 32 >< Z)) `shouldBe` 2048
+      size (Proxy @'[64, 32]) `shouldBe` 2048
 
     it "emits exact 64-bit integer helpers for I64 CUDA max/min" $ do
       let expr :: Vector E 16 Int
@@ -1482,10 +1484,10 @@ testCompiler = do
         cpNT <- compileOn @CUDA (\x y -> x |*| transpose y)
         cpTN <- compileOn @CUDA (\x y -> transpose x |*| y)
         cpTT <- compileOn @CUDA (\x y -> transpose x |*| transpose y)
-        run cpNN laNN lbNN >>= \g -> shouldMatchS 1e-4 g refLF
-        run cpNT laNN lbNT >>= \g -> shouldMatchS 1e-4 g refLF
-        run cpTN laTN lbNN >>= \g -> shouldMatchS 1e-4 g refLF
-        run cpTT laTN lbNT >>= \g -> shouldMatchS 1e-4 g refLF
+        runHost cpNN laNN lbNN >>= \g -> shouldMatchS 1e-4 g refLF
+        runHost cpNT laNN lbNT >>= \g -> shouldMatchS 1e-4 g refLF
+        runHost cpTN laTN lbNN >>= \g -> shouldMatchS 1e-4 g refLF
+        runHost cpTT laTN lbNT >>= \g -> shouldMatchS 1e-4 g refLF
 
         let daNN :: Matrix S 18 22 Double
             daNN = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j)) * 0.5)
@@ -1495,7 +1497,7 @@ testCompiler = do
             dbNT = refTranspose dbNN
             refLD = refMatMul daNN dbNN
         dpTT <- compileOn @CUDA (\x y -> transpose x |*| transpose y)
-        run dpTT daTN dbNT >>= \g -> shouldMatchS 1e-10 g refLD
+        runHost dpTT daTN dbNT >>= \g -> shouldMatchS 1e-10 g refLD
 
         let iaNN :: Matrix S 23 37 Int
             iaNN = generate (\(i :. j :. Z) -> i * 7 - j * 3 + 2)
@@ -1508,19 +1510,19 @@ testCompiler = do
         ipNT <- compileOn @CUDA (\x y -> x |*| transpose y)
         ipTN <- compileOn @CUDA (\x y -> transpose x |*| y)
         ipTT <- compileOn @CUDA (\x y -> transpose x |*| transpose y)
-        run ipNN iaNN ibNN >>= \g -> shouldMatchS 0 g refI
-        run ipNT iaNN ibNT >>= \g -> shouldMatchS 0 g refI
-        run ipTN iaTN ibNN >>= \g -> shouldMatchS 0 g refI
-        run ipTT iaTN ibNT >>= \g -> shouldMatchS 0 g refI
+        runHost ipNN iaNN ibNN >>= \g -> shouldMatchS 0 g refI
+        runHost ipNT iaNN ibNT >>= \g -> shouldMatchS 0 g refI
+        runHost ipTN iaTN ibNN >>= \g -> shouldMatchS 0 g refI
+        runHost ipTT iaTN ibNT >>= \g -> shouldMatchS 0 g refI
 
         let zA :: Matrix S 4 0 Float
             zA = fromList []
             zB :: Matrix S 0 3 Float
             zB = fromList []
         planZeroK <- compileOn @CUDA (\x y -> x |*| y)
-        run planZeroK zA zB >>= \g -> shouldMatchS 0 g (zeroTensor :: Matrix S 4 3 Float)
+        runHost planZeroK zA zB >>= \g -> shouldMatchS 0 g (zeroTensor :: Matrix S 4 3 Float)
 
-    it "matches oracle on neural forward pass, 4-mode fused broadcast, transpose, rowAt/columnAt, diagonal, copy-out, and backend-polymorphic run" $
+    it "matches oracle on neural forward pass, 4-mode fused broadcast, transpose, rowAt/columnAt, diagonal, copy-out, and backend-polymorphic runHost" $
       requireCUDA $ do
         let x :: Matrix S 17 8 Float
             x = generate (\(i :. j :. Z) -> fromIntegral ((i * 7 + j * 3) `mod` 13) * 0.1 - 0.5)
@@ -1531,20 +1533,20 @@ testCompiler = do
             xw = refMatMul x (refTranspose w)
             refOut :: Matrix S 17 12 Float
             refOut = generate (\(i :. j :. Z) -> sigmoid ((xw ! (i :. j :. Z)) + (b ! (j :. Z))))
-            -- Backend-polymorphic execution helper working identically on Plan CPU and Plan CUDA
+            -- Backend-polymorphic host execution helper working identically on Plan CPU and Plan CUDA
             evalLayer ::
               (Backend bk) =>
-              Plan bk '[17 >< 8 >< Z, 12 >< 8 >< Z, 12 >< Z] (17 >< 12 >< Z) Float ->
+              Plan bk '[Sh '[17, 8], Sh '[12, 8], Sh '[12]] (Sh '[17, 12]) Float ->
               IO (Matrix S 17 12 Float)
-            evalLayer p = run p x w b
+            evalLayer p = runHost p x w b
         cpuPlan <- compileOn @CPU $ \xE wE bE ->
           mapTensor sigmoid ((xE |*| transpose wE) |+| broadcastRow bE)
         gpuPlan <- compileOn @CUDA $ \xE wE bE ->
           mapTensor sigmoid ((xE |*| transpose wE) |+| broadcastRow bE)
         gotCpu <- evalLayer cpuPlan
         gotGpu <- evalLayer gpuPlan
-        outMut <- newTensor :: IO (MMatrix 17 12 Float)
-        runInto gpuPlan x w b outMut
+        outMut <- newMut :: IO (Matrix (Mut S) 17 12 Float)
+        runHostInto gpuPlan x w b outMut
         gotMut <- freeze outMut
         shouldMatchS 1e-5 gotCpu refOut
         shouldMatchS 1e-5 gotGpu refOut
@@ -1562,7 +1564,7 @@ testCompiler = do
 
         -- Direct copy-out plan
         pId <- compileOn @CUDA (\(vE :: Vector E 4 Float) -> vE)
-        run pId (fromList [1, 2, 3, 4]) >>= \g -> VS.toList (toStorableVector g) `shouldBe` [1, 2, 3, 4]
+        runHost pId (fromList [1, 2, 3, 4]) >>= \g -> VS.toList (toStorableVector g) `shouldBe` [1, 2, 3, 4]
 
     it "enforces strictConfig IEEE-754 (no FMA contraction, strict sumAll, NaN/-0.0) and deterministic multi-block sumAll" $
       requireCUDA $ do
@@ -1572,20 +1574,20 @@ testCompiler = do
         planFma32 <-
           compileOnWith @CUDA strictConfig $ \(x :: Vector E 4 Float) y z ->
             (x |⊙| y) |+| z
-        gotFma32 <- run planFma32 (repeatTensor a32) (repeatTensor a32) (repeatTensor c32)
+        gotFma32 <- runHost planFma32 (repeatTensor a32) (repeatTensor a32) (repeatTensor c32)
         VS.toList (toStorableVector gotFma32) `shouldBe` replicate 4 0.0
 
         let cancelVec :: Vector S 9 Float
             cancelVec = fromList [16777216, 1, 1, 1, 1, 1, 1, 1, -16777216]
         planSumStrict <- compileOnWith @CUDA strictConfig (\(x :: Vector E 9 Float) -> sumAll x)
-        gotSumStrict <- run planSumStrict cancelVec
+        gotSumStrict <- runHost planSumStrict cancelVec
         VS.toList (toStorableVector gotSumStrict) `shouldBe` [0.0 :: Float]
 
         planSumBig <- compileOnWith @CUDA balancedConfig (\(x :: Vector E 65536 Float) -> sumAll x)
         let bigVec :: Vector S 65536 Float
             bigVec = repeatTensor 0.1
-        gotBig1 <- run planSumBig bigVec
-        gotBig2 <- run planSumBig bigVec
+        gotBig1 <- runHost planSumBig bigVec
+        gotBig2 <- runHost planSumBig bigVec
         castFloatToWord32 (gotBig1 ! Z) `shouldBe` castFloatToWord32 (gotBig2 ! Z)
         abs (realToFrac (gotBig1 ! Z) - (6553.6 :: Double)) `shouldSatisfy` (<= 1e-2)
 
@@ -1593,10 +1595,10 @@ testCompiler = do
         let nanVec :: Vector S 2053 Float
             nanVec = generate (\(i :. Z) -> if i == 1500 then 0 / 0 else 1.0)
         planSumOdd <- compileOnWith @CUDA balancedConfig (\(x :: Vector E 2053 Float) -> sumAll x)
-        gotNanSum <- run planSumOdd nanVec
+        gotNanSum <- runHost planSumOdd nanVec
         isNaN (gotNanSum ! Z) `shouldBe` True
 
-    it "supports Tensor D / MDTensor GPU-resident execution, zero-copy reshape, freezeDevice, async+sync, aliasing & use-after-free checks" $
+    it "supports Tensor D / Tensor (Mut D) native GPU execution via run/runInto/runIntoAsync, zero-copy reshape, freeze, aliasing & use-after-free checks" $
       requireCUDA $ do
         let a :: Matrix S 16 12 Float
             a = generate (\(i :. j :. Z) -> fromIntegral (i + j) * 0.05)
@@ -1606,7 +1608,7 @@ testCompiler = do
         plan <- compileOn @CUDA (\x y -> x |*| y)
         da <- toDevice a
         db <- toDevice b
-        dc <- runDevice plan da db
+        dc <- run plan da db
         got1 <- fromDevice dc
         shouldMatchS 1e-4 got1 ref
 
@@ -1618,31 +1620,31 @@ testCompiler = do
         gotReshaped <- fromDevice dcMat
         shouldMatchS 1e-4 gotReshaped ref
 
-        -- Mutable MDTensor + async launch + syncPlan + independent freezeDevice snapshot
-        dcMut <- newDeviceTensor :: IO (MDMatrix 16 10 Float)
-        runDeviceIntoAsync plan da db dcMut
+        -- Mutable Tensor (Mut D) + async launch + syncPlan + independent freeze snapshot
+        dcMut <- newMut :: IO (Matrix (Mut D) 16 10 Float)
+        runIntoAsync plan da db dcMut
         syncPlan plan
-        dcFrozen <- freezeDevice dcMut
-        -- Overwriting dcMut must NOT mutate the freezeDevice snapshot
+        dcFrozen <- freeze dcMut
+        -- Overwriting dcMut must NOT mutate the freeze snapshot
         copyToDevice (zeroTensor :: Matrix S 16 10 Float) dcMut
         gotFrozen <- fromDevice dcFrozen
         shouldMatchS 1e-4 gotFrozen ref
 
-        -- Reject device input/output aliasing via unsafeFreezeDevice
+        -- Reject device input/output aliasing via unsafeFreeze
         planT <- compileOn @CUDA (\(x :: Matrix E 4 4 Float) -> transpose x)
-        dmMut <- newDeviceTensor :: IO (MDMatrix 4 4 Float)
+        dmMut <- newMut :: IO (Matrix (Mut D) 4 4 Float)
         copyToDevice (repeatTensor 1 :: Matrix S 4 4 Float) dmMut
-        dmAliased <- unsafeFreezeDevice dmMut
-        runDeviceInto planT dmAliased dmMut `shouldThrow` anyErrorCall
+        dmAliased <- unsafeFreeze dmMut
+        runInto planT dmAliased dmMut `shouldThrow` anyErrorCall
 
-        -- Reject use after explicit freeDevice / freeMDevice
-        freeMDevice dmMut
+        -- Reject use after explicit freeImm / freeMut
+        freeMut dmMut
         fromDevice dmAliased `shouldThrow` anyErrorCall
-        freeDevice da
-        freeDevice db
-        freeDevice dc
-        freeDevice dcFrozen
-        freeMDevice dcMut
+        freeImm da
+        freeImm db
+        freeImm dc
+        freeImm dcFrozen
+        freeMut dcMut
 
     it "is thread-safe across concurrent threads and supports clonePlan on CUDA" $
       requireCUDA $ do
@@ -1654,21 +1656,21 @@ testCompiler = do
                 )
               | k <- [1 :: Int .. 8]
               ]
-        expected <- forM inputs $ \(a, b) -> run plan a b
+        expected <- forM inputs $ \(a, b) -> runHost plan a b
         dones <- replicateM 8 newEmptyMVar
         forM_ (zip inputs dones) $ \((a, b), mv) ->
           forkIO $ do
-            r <- run plan a b
+            r <- runHost plan a b
             putMVar mv r
         gotConcurrent <- mapM takeMVar dones
         forM_ (zip gotConcurrent expected) $ \(g, e) -> shouldMatchS 1e-5 g e
 
         plan2 <- clonePlan plan
-        let (a0, b0) = head inputs
-        rClone <- run plan2 a0 b0
-        shouldMatchS 1e-5 rClone (head expected)
+        let (a0, b0) = inputs !! 0
+        rClone <- runHost plan2 a0 b0
+        shouldMatchS 1e-5 rClone (expected !! 0)
 
-    it "matches oracle on unified IndexLayout views, Map-View-Reduce, axis reductions, epilogue GEMM, slice2D GEMM, and batchedMatmul on CUDA" $
+    it "matches oracle on unified IndexLayout views, Map-View-Reduce, axis reductions, epilogue GEMM, slice2D GEMM, and batched matmul on CUDA" $
       requireCUDA $ do
         -- Zero-copy slice2D directly into cuBLAS GEMM
         let bigA :: Matrix S 28 24 Double
@@ -1682,7 +1684,7 @@ testCompiler = do
             refSubGemm = refMatMul subA subB
         planSubGemm <- compileOn @CUDA $ \(x :: Matrix E 28 24 Double) (y :: Matrix E 26 22 Double) ->
           slice2D @3 @18 @2 @16 x |*| slice2D @4 @16 @5 @14 y
-        run planSubGemm bigA bigB >>= \g -> shouldMatchS 1e-10 g refSubGemm
+        runHost planSubGemm bigA bigB >>= \g -> shouldMatchS 1e-10 g refSubGemm
 
         -- Fused trace, normSq, dot, sumAxis (small & large block-reduce), maxAxis, minAxis
         let mBig :: Matrix S 64 40 Float
@@ -1715,7 +1717,7 @@ testCompiler = do
             refUpdW = generate (\ix -> (w0 ! ix) - 0.15 * (eTa ! ix))
         planUpdW <- compileOn @CUDA $ \(wE :: Matrix E 18 16 Double) (eE :: Matrix E 20 18 Double) (aE :: Matrix E 20 16 Double) ->
           wE |-| (0.15 .*| (transpose eE |*| aE))
-        run planUpdW w0 e0 a0 >>= \g -> shouldMatchS 1e-10 g refUpdW
+        runHost planUpdW w0 e0 a0 >>= \g -> shouldMatchS 1e-10 g refUpdW
 
         let refSumGemm :: Matrix S 18 14 Double
             refSumGemm =
@@ -1723,9 +1725,9 @@ testCompiler = do
                in generate (\ix -> 2 * (m1 ! ix))
         planSumGemm <- compileOn @CUDA $ \(x1 :: Matrix E 18 16 Double) (y1 :: Matrix E 16 14 Double) (x2 :: Matrix E 18 16 Double) (y2 :: Matrix E 16 14 Double) ->
           (x1 |*| y1) |+| (x2 |*| y2)
-        run planSumGemm subA subB subA subB >>= \g -> shouldMatchS 1e-10 g refSumGemm
+        runHost planSumGemm subA subB subA subB >>= \g -> shouldMatchS 1e-10 g refSumGemm
 
-        -- Strided-batched cuBLAS batchedMatmul (Double & Int64) with per-batch transpose via permute @[1, 0, 2]
+        -- Strided-batched cuBLAS matmul (Double & Int64) with per-batch transpose via permute @[1, 0, 2]
         let ba :: BatchedMatrix S 16 12 4 Double
             ba = generate (\(i :. j :. b :. Z) -> sin (fromIntegral (i + j * 3 + b * 7)) * 0.4)
             bbT :: BatchedMatrix S 14 12 4 Double
@@ -1735,8 +1737,8 @@ testCompiler = do
               generate $ \(i :. j :. b :. Z) ->
                 sum [(ba ! (i :. k :. b :. Z)) * (bbT ! (j :. k :. b :. Z)) | k <- [0 .. 11]]
         planBmm <- compileOn @CUDA $ \(x :: BatchedMatrix E 16 12 4 Double) (y :: BatchedMatrix E 14 12 4 Double) ->
-          batchedMatmul x (permute @'[1, 0, 2] y)
-        run planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
+          x |*| permute @'[1, 0, 2] y
+        runHost planBmm ba bbT >>= \g -> shouldMatchS 1e-10 g refBmm
 
         let baI :: BatchedMatrix S 12 10 3 Int
             baI = generate (\(i :. j :. b :. Z) -> i * 3 - j * 2 + b * 5)
@@ -1747,8 +1749,8 @@ testCompiler = do
               generate $ \(i :. j :. b :. Z) ->
                 sum [(baI ! (i :. k :. b :. Z)) * (bbI ! (k :. j :. b :. Z)) | k <- [0 .. 9]]
         planBmmI <- compileOn @CUDA $ \(x :: BatchedMatrix E 12 10 3 Int) (y :: BatchedMatrix E 10 8 3 Int) ->
-          batchedMatmul x y
-        run planBmmI baI bbI >>= \g -> shouldMatchS 0 g refBmmI
+          x |*| y
+        runHost planBmmI baI bbI >>= \g -> shouldMatchS 0 g refBmmI
 
     it "supports multi-output Plans (host & GPU-resident Tensor D) and fused whole-step Symbolic AD on CUDA" $
       requireCUDA $ do
@@ -1767,23 +1769,23 @@ testCompiler = do
         gpuZA <- compileOn @CUDA $ \(xE :: Matrix E 17 8 Float) (wE :: Matrix E 12 8 Float) (bE :: Vector E 12 Float) ->
           let z = (xE |*| transpose wE) |+| broadcastRow bE
            in (z, mapTensor sigmoid z)
-        -- Host multi-output run
-        (gotZ, gotA) <- run gpuZA x w b
+        -- Explicit cross-bus host multi-output runHost
+        (gotZ, gotA) <- runHost gpuZA x w b
         shouldMatchS 1e-4 gotZ refZ
         shouldMatchS 1e-4 gotA refA
 
-        -- Zero-copy GPU-resident multi-output runDevice
+        -- Native zero-copy GPU-resident multi-output run
         dx <- toDevice x
         dw <- toDevice w
         db <- toDevice b
-        (dz, da) <- runDevice gpuZA dx dw db
+        (dz, da) <- run gpuZA dx dw db
         fromDevice dz >>= \z' -> shouldMatchS 1e-4 z' refZ
         fromDevice da >>= \a' -> shouldMatchS 1e-4 a' refA
-        freeDevice dx
-        freeDevice dw
-        freeDevice db
-        freeDevice dz
-        freeDevice da
+        freeImm dx
+        freeImm dw
+        freeImm db
+        freeImm dz
+        freeImm da
 
         -- Single-Plan Symbolic AD training step on CUDA matching CPU oracle bit-accurately
         let mlpX :: Matrix S 8 2 Double
@@ -1800,12 +1802,12 @@ testCompiler = do
             b2Init = repeatTensor 0.0
             stepExpr xE yE w1E b1E w2E b2E =
               let lr = 0.5 :: Double
-                  mlpLoss w1' b1' w2' b2' =
+                  mlpLoss (w1', b1', w2', b2') =
                     let h = mapTensor sigmoid ((xE |*| transpose w1') |+| broadcastRow b1')
                         out = mapTensor sigmoid ((h |*| transpose w2') |+| broadcastRow b2')
                         diff = out |-| yE
                      in 0.5 .*| sumAll (diff |⊙| diff)
-                  (lVal, (dw1, db1, dw2, db2)) = valAndGrad4 mlpLoss w1E b1E w2E b2E
+                  (lVal, (dw1, db1, dw2, db2)) = valAndGrad mlpLoss (w1E, b1E, w2E, b2E)
                in ( lVal,
                     w1E |-| (lr .*| dw1),
                     b1E |-| (lr .*| db1),
@@ -1815,7 +1817,7 @@ testCompiler = do
         cpuStep <- compileOn @CPU stepExpr
         gpuStep <- compileOn @CUDA stepExpr
         (cl, cw1, cb1, cw2, cb2) <- run cpuStep mlpX mlpY w1Init b1Init w2Init b2Init
-        (gl, gw1, gb1, gw2, gb2) <- run gpuStep mlpX mlpY w1Init b1Init w2Init b2Init
+        (gl, gw1, gb1, gw2, gb2) <- runHost gpuStep mlpX mlpY w1Init b1Init w2Init b2Init
         shouldMatchS 1e-10 gl cl
         shouldMatchS 1e-10 gw1 cw1
         shouldMatchS 1e-10 gb1 cb1
@@ -1845,9 +1847,9 @@ testCompiler = do
           (mA |*| mB) |+| (mA |*| mC)
         gpAttn <- compileOn @CUDA $ \(q :: Matrix E 24 24 Double) (k :: Matrix E 24 24 Double) ->
           (0.125 .*| q) |*| transpose k
-        run gpChain egA egB egC >>= \g -> shouldMatchS 1e-10 g refChain
-        run gpDist egA egB egCSq >>= \g -> shouldMatchS 1e-10 g refDist
-        run gpAttn egA egB >>= \g -> shouldMatchS 1e-10 g refAttn
+        runHost gpChain egA egB egC >>= \g -> shouldMatchS 1e-10 g refChain
+        runHost gpDist egA egB egCSq >>= \g -> shouldMatchS 1e-10 g refDist
+        runHost gpAttn egA egB >>= \g -> shouldMatchS 1e-10 g refAttn
 
         let smIn :: Vector S 64 Double
             smIn = generate (\(i :. Z) -> fromIntegral i * 0.05 - 1.5)
@@ -1859,4 +1861,4 @@ testCompiler = do
         gpSm <- compileOn @CUDA $ \(v :: Vector E 64 Double) ->
           letTensor (mapTensor exp v) $ \ex -> ex |/| broadcastScalar (sumAll ex)
         maximum (0 : mpSlotSizes (planMemoryPlan gpSm)) `shouldBe` 1
-        run gpSm smIn >>= \g -> shouldMatchS 1e-12 g smRef
+        runHost gpSm smIn >>= \g -> shouldMatchS 1e-12 g smRef
