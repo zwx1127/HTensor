@@ -123,7 +123,7 @@ timeOnce act = do
   return (t1 - t0, r)
 
 forceS :: Tensor S sh e -> IO ()
-forceS (TStorable v) = v `seq` return ()
+forceS (TStorable d v) = d `seq` v `seq` return ()
 
 -- ============================================================================
 -- Correctness & Formatting Helpers

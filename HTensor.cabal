@@ -8,9 +8,10 @@ description:
   .
   Key features:
   .
-  * Compile-time N-D shape verification via @DataKinds@ @sh :: [Nat]@ lists
-    and @OverloadedLabels@ named axes (@#seqK@), including @reshape@, @permute@,
-    @sliceAxis@, @slice2D@, @padAxis@, @concatAxis@, @conv2d@, and reductions.
+  * Poly-kinded Algebraic Dimension System supporting both pure static
+    @sh :: [Nat]@ literals and mixed symbolic shapes @sh :: [Dim]@ (@Fix@, @Sym@,
+    @Sym0@, @DimAdd@, @DimMul@) for compile-once, run-any-shape execution with
+    @OverloadedLabels@ named axes (@#seqK@).
   * Unified reverse-mode automatic differentiation (@DiffTree@, @vjp@, @grad@,
     @valAndGrad@, @shareTree@) and neural building blocks (@Data.Tensor.NN@)
     compiled into a single fused native execution plan.
@@ -75,6 +76,7 @@ library
     , Data.Tensor.Linear
     , Data.Tensor.Linear.Base
     , Data.Tensor.Compiler
+    , Data.Tensor.Compiler.SymDim
     , Data.Tensor.Compiler.Layout
     , Data.Tensor.Compiler.IR
     , Data.Tensor.Compiler.EGraph

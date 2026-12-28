@@ -10,6 +10,8 @@ module Data.Tensor.Symbolic
     Tensor,
     Exp,
     lit,
+    dimExp,
+    sizeExp,
     maxScalar,
     minScalar,
     selectGt,
@@ -19,8 +21,6 @@ module Data.Tensor.Symbolic
     -- * Constants, Let-Sharing & N-ary Applicative Pointwise Fusion
     constTensor,
     letTensor,
-    zeroETensor,
-    oneETensor,
     Pointwise,
     pw,
     runPointwise,
@@ -47,7 +47,7 @@ module Data.Tensor.Symbolic
     expandAxis,
     scaleTensor,
     rowAt,
-    columnAt,
+    colAt,
     diagonal,
     fromDiagonal,
 
@@ -78,6 +78,9 @@ module Data.Tensor.Symbolic
     hadamard,
     divTensor,
     matmul,
+    matVec,
+    vecMat,
+    outer,
     dot,
     trace,
     normSq,
@@ -91,13 +94,13 @@ import Data.Tensor.Source
 import Data.Tensor.Source.Storable (S)
 import Data.Tensor.Symbolic.Internal
 import Foreign.Storable (Storable)
-import GHC.TypeLits (CmpNat, KnownNat, Nat, type (*), type (+), type (<=))
+import GHC.TypeLits (KnownNat, type (*), type (+), type (<=))
 
 -- ============================================================================
--- Standard Num / Fractional / Floating Instances on Fixed-Shape Tensor E
+-- Standard Num / Fractional / Floating Instances on Static & Algebraic Tensor E
 -- ============================================================================
 
-instance (Shape sh, Num e) => Num (Tensor E sh e) where
+instance (TensorShape sh, Num e) => Num (Tensor E sh e) where
   {-# INLINE (+) #-}
   (+) = zipWithTensor (+)
   {-# INLINE (-) #-}
@@ -113,13 +116,13 @@ instance (Shape sh, Num e) => Num (Tensor E sh e) where
   {-# INLINE fromInteger #-}
   fromInteger n = EPointwise (ELit (fromInteger n)) []
 
-instance (Shape sh, Fractional e) => Fractional (Tensor E sh e) where
+instance (TensorShape sh, Fractional e) => Fractional (Tensor E sh e) where
   {-# INLINE (/) #-}
   (/) = zipWithTensor (/)
   {-# INLINE fromRational #-}
   fromRational r = EPointwise (ELit (fromRational r)) []
 
-instance (Shape sh, Floating e) => Floating (Tensor E sh e) where
+instance (TensorShape sh, Floating e) => Floating (Tensor E sh e) where
   {-# INLINE pi #-}
   pi = EPointwise (ELit pi) []
   {-# INLINE exp #-}
@@ -161,6 +164,30 @@ instance (Shape sh, Floating e) => Floating (Tensor E sh e) where
 lit :: e -> Exp e
 lit = ELit
 
+specToExp :: (Num e) => DimSpec -> Exp e
+specToExp = \case
+  SpecFix n -> ELit (fromIntegral n)
+  SpecSym nm minV -> EDimVar nm minV
+  SpecAdd a b -> specToExp a + specToExp b
+  SpecMul a b -> specToExp a * specToExp b
+  SpecDiv a b ->
+    case (specAsStatic a, specAsStatic b) of
+      (Just na, Just nb) | nb /= 0 -> ELit (fromIntegral (na `div` nb))
+      _ -> error "Data.Tensor.Symbolic.dimExp: symbolic floor-division in scalar Exp"
+
+-- | Lift a static or symbolic dimension (@Nat@ or 'Dim') into a scalar 'Exp'.
+{-# INLINE dimExp #-}
+dimExp :: forall d e. (KnownDim d, Num e) => Exp e
+dimExp = specToExp (dimSpec @d)
+
+-- | Lift the total element count of a static or symbolic shape @sh@ into a scalar 'Exp'.
+{-# INLINE sizeExp #-}
+sizeExp :: forall sh e. (TensorShape sh, Num e) => Exp e
+sizeExp =
+  case traverse specAsStatic (shapeSpecs @sh) of
+    Just ds -> ELit (fromIntegral (product ds))
+    Nothing -> foldl' (*) (ELit 1) (map specToExp (shapeSpecs @sh))
+
 {-# INLINE maxScalar #-}
 maxScalar :: Exp e -> Exp e -> Exp e
 maxScalar = EMax
@@ -189,25 +216,11 @@ constTensor :: (Shape sh, Storable e) => Tensor S sh e -> Tensor E sh e
 constTensor = EConst
 
 {-# INLINE letTensor #-}
-letTensor :: (Shape sh1, Shape sh2) => Tensor E sh1 e -> (Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
+letTensor :: (TensorShape sh1, TensorShape sh2) => Tensor E sh1 e -> (Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
 letTensor = ELet
 
-{-# INLINE zeroETensor #-}
-zeroETensor :: (Num e, Shape sh) => Tensor E sh e
-zeroETensor = repeatTensor 0
-
-{-# INLINE oneETensor #-}
-oneETensor :: (Num e, Shape sh) => Tensor E sh e
-oneETensor = repeatTensor 1
-
--- | Applicative functor for arbitrary-arity fused pointwise kernels over 'Tensor E sh e':
---
--- @
--- runPointwise ((\a b c d g -> a * b + c - d / g) \<$\> pw t1 \<*\> pw t2 \<*\> pw t3 \<*\> pw t4 \<*\> pw t5)
--- @
---
--- lowers directly into a single 5-input 'EPointwise' IR node with zero intermediate tensors.
-newtype Pointwise (sh :: [Nat]) e a
+-- | Applicative functor for arbitrary-arity fused pointwise kernels over 'Tensor E sh e'.
+newtype Pointwise (sh :: [k]) e a
   = Pointwise (Int -> ([Tensor E sh e] -> [Tensor E sh e], a, Int))
 
 instance Functor (Pointwise sh e) where
@@ -232,26 +245,26 @@ pw t = Pointwise $ \k -> ((t :), EVar k, k + 1)
 
 -- | Materialize an arbitrary-arity 'Pointwise' expression into a single fused 'Tensor E'.
 {-# INLINE runPointwise #-}
-runPointwise :: (Shape sh) => Pointwise sh e (Exp e) -> Tensor E sh e
+runPointwise :: (TensorShape sh) => Pointwise sh e (Exp e) -> Tensor E sh e
 runPointwise (Pointwise g) =
   let (dl, expr, _) = g 0
    in EPointwise expr (dl [])
 
 {-# INLINE fillTensor #-}
-fillTensor :: (Shape sh) => Exp e -> Tensor E sh e
+fillTensor :: (TensorShape sh) => Exp e -> Tensor E sh e
 fillTensor s = EPointwise s []
 
 {-# INLINE mapTensor #-}
-mapTensor :: (Shape sh) => (Exp e -> Exp e) -> Tensor E sh e -> Tensor E sh e
+mapTensor :: (TensorShape sh) => (Exp e -> Exp e) -> Tensor E sh e -> Tensor E sh e
 mapTensor f a = EPointwise (f (EVar 0)) [a]
 
 {-# INLINE zipWithTensor #-}
-zipWithTensor :: (Shape sh) => (Exp e -> Exp e -> Exp e) -> Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+zipWithTensor :: (TensorShape sh) => (Exp e -> Exp e -> Exp e) -> Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 zipWithTensor f a b = EPointwise (f (EVar 0) (EVar 1)) [a, b]
 
 {-# INLINE zipWith3Tensor #-}
 zipWith3Tensor ::
-  (Shape sh) =>
+  (TensorShape sh) =>
   (Exp e -> Exp e -> Exp e -> Exp e) ->
   Tensor E sh e ->
   Tensor E sh e ->
@@ -261,7 +274,7 @@ zipWith3Tensor f a b c = EPointwise (f (EVar 0) (EVar 1) (EVar 2)) [a, b, c]
 
 {-# INLINE zipWith4Tensor #-}
 zipWith4Tensor ::
-  (Shape sh) =>
+  (TensorShape sh) =>
   (Exp e -> Exp e -> Exp e -> Exp e -> Exp e) ->
   Tensor E sh e ->
   Tensor E sh e ->
@@ -273,7 +286,7 @@ zipWith4Tensor f a b c d = EPointwise (f (EVar 0) (EVar 1) (EVar 2) (EVar 3)) [a
 -- | Elementwise branchless order selector: @whereGt a b t f@ picks @t@ where @a > b@, else @f@.
 {-# INLINE whereGt #-}
 whereGt ::
-  (Shape sh) =>
+  (TensorShape sh) =>
   Tensor E sh e ->
   Tensor E sh e ->
   Tensor E sh e ->
@@ -283,7 +296,7 @@ whereGt = zipWith4Tensor ESelectGt
 
 -- | Elementwise branchless positive selector: @wherePos cond t f@ picks @t@ where @cond > 0@, else @f@.
 {-# INLINE wherePos #-}
-wherePos :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+wherePos :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 wherePos = zipWith3Tensor selectPos
 
 -- ============================================================================
@@ -291,14 +304,14 @@ wherePos = zipWith3Tensor selectPos
 -- ============================================================================
 
 {-# INLINE transpose #-}
-transpose :: (KnownNat m, KnownNat n) => Matrix E m n e -> Matrix E n m e
+transpose :: (KnownDim m, KnownDim n) => Matrix E m n e -> Matrix E n m e
 transpose = ETranspose
 
 -- | Zero-copy N-dimensional axis permutation checked at compile time via 'ValidPerm'.
 {-# INLINE permute #-}
 permute ::
   forall perm sh e.
-  (Shape sh, Shape (PermuteShape perm sh), ValidPerm perm sh) =>
+  (TensorShape sh, TensorShape (PermuteShape perm sh), ValidPerm perm sh) =>
   Tensor E sh e ->
   Tensor E (PermuteShape perm sh) e
 permute = EPermute (natValsOf perm)
@@ -306,46 +319,48 @@ permute = EPermute (natValsOf perm)
 -- | Zero-copy N-dimensional slice along axis @ax@ of @[start .. start + len - 1]@.
 {-# INLINE sliceAxis #-}
 sliceAxis ::
-  forall ax start len sh e.
-  ( Shape sh,
-    Shape (ReplaceAxis ax len sh),
+  forall ax start len {k} (sh :: [k]) e.
+  ( TensorShape sh,
+    TensorShape (ReplaceAxis ax (DimFromNat @k len) sh),
     KnownNat ax,
     KnownNat start,
     KnownNat len,
-    CmpNat ax (Rank sh) ~ 'LT,
-    (start + len) <= AxisDim ax sh
+    CheckAxisInBounds ax sh,
+    CheckSliceBounds ax start len sh
   ) =>
   Tensor E sh e ->
-  Tensor E (ReplaceAxis ax len sh) e
+  Tensor E (ReplaceAxis ax (DimFromNat @k len) sh) e
 sliceAxis = ESliceAxis (natInt ax) (natInt start) (natInt len)
 
 -- | Zero-copy 2D submatrix slice @[r0 .. r0 + rLen - 1, c0 .. c0 + cLen - 1]@.
 {-# INLINE slice2D #-}
 slice2D ::
-  forall r0 rLen c0 cLen m n e.
+  forall r0 rLen c0 cLen {k} (m :: k) (n :: k) e.
   ( KnownNat r0,
     KnownNat rLen,
     KnownNat c0,
     KnownNat cLen,
-    KnownNat m,
-    KnownNat n,
-    (r0 + rLen) <= m,
-    (c0 + cLen) <= n
+    KnownDim m,
+    KnownDim n,
+    KnownDim (DimFromNat @k rLen),
+    KnownDim (DimFromNat @k cLen),
+    CheckSliceBounds 0 r0 rLen '[m, n],
+    CheckSliceBounds 1 c0 cLen '[DimFromNat @k rLen, n]
   ) =>
   Matrix E m n e ->
-  Matrix E rLen cLen e
+  Matrix E (DimFromNat @k rLen) (DimFromNat @k cLen) e
 slice2D = sliceAxis @1 @c0 @cLen . sliceAxis @0 @r0 @rLen
 
 -- | Constant-value padding along axis @ax@ with @before@ elements before and @after@ elements after.
 {-# INLINE padAxis #-}
 padAxis ::
   forall ax before after sh e.
-  ( Shape sh,
-    Shape (PadAxisShape ax before after sh),
+  ( TensorShape sh,
+    TensorShape (PadAxisShape ax before after sh),
     KnownNat ax,
     KnownNat before,
     KnownNat after,
-    CmpNat ax (Rank sh) ~ 'LT
+    CheckAxisInBounds ax sh
   ) =>
   e ->
   Tensor E sh e ->
@@ -374,12 +389,12 @@ pad2D fillVal = padAxis @1 @cBefore @cAfter fillVal . padAxis @0 @rBefore @rAfte
 {-# INLINE concatAxis #-}
 concatAxis ::
   forall ax sh1 sh2 e.
-  ( Shape sh1,
-    Shape sh2,
-    Shape (ConcatAxisShape ax sh1 sh2),
+  ( TensorShape sh1,
+    TensorShape sh2,
+    TensorShape (ConcatAxisShape ax sh1 sh2),
     KnownNat ax,
     Rank sh1 ~ Rank sh2,
-    CmpNat ax (Rank sh1) ~ 'LT,
+    CheckAxisInBounds ax sh1,
     RemoveAxis ax sh1 ~ RemoveAxis ax sh2
   ) =>
   Tensor E sh1 e ->
@@ -398,61 +413,61 @@ im2col ::
 im2col = EIm2Col (natInt kH) (natInt kW) (natInt sH) (natInt sW) (natInt outH) (natInt outW)
 
 {-# INLINE broadcastRow #-}
-broadcastRow :: (KnownNat m, KnownNat n) => Vector E n e -> Matrix E m n e
+broadcastRow :: (KnownDim m, KnownDim n) => Vector E n e -> Matrix E m n e
 broadcastRow = EBroadcastRow
 
 {-# INLINE broadcastCol #-}
-broadcastCol :: (KnownNat m, KnownNat n) => Vector E m e -> Matrix E m n e
+broadcastCol :: (KnownDim m, KnownDim n) => Vector E m e -> Matrix E m n e
 broadcastCol = EBroadcastCol
 
 {-# INLINE broadcastScalar #-}
-broadcastScalar :: (Shape sh) => Scalar E e -> Tensor E sh e
+broadcastScalar :: (TensorShape sh) => Scalar E e -> Tensor E sh e
 broadcastScalar = EBroadcastScalar
 
 -- | Zero-copy N-dimensional broadcast inserting an axis of extent @newD@ at position @ax@
--- (exact algebraic adjoint of 'sumAxis').
+-- (exact algebraic adjoint of 'sumAxis'; supports both static @Nat@ and symbolic @Sym "seq"@!).
 {-# INLINE expandAxis #-}
 expandAxis ::
   forall ax newD sh e.
-  ( Shape sh,
-    Shape (InsertAxis ax newD sh),
+  ( TensorShape sh,
+    TensorShape (InsertAxis ax newD sh),
     KnownNat ax,
-    KnownNat newD,
+    KnownDim newD,
     ax <= Rank sh
   ) =>
   Tensor E sh e ->
   Tensor E (InsertAxis ax newD sh) e
-expandAxis = EExpandAxis (natInt ax) (natInt newD)
+expandAxis = EExpandAxis (natInt ax) (dimSpec @newD)
 
 {-# INLINE scaleTensor #-}
-scaleTensor :: (Shape sh, Num e) => Scalar E e -> Tensor E sh e -> Tensor E sh e
+scaleTensor :: (TensorShape sh, Num e) => Scalar E e -> Tensor E sh e -> Tensor E sh e
 scaleTensor s arr = broadcastScalar s * arr
 
--- | Compile-time bounds-checked row extraction (@0 <= i < m@).
+-- | Compile-time (or runtime for symbolic extents) bounds-checked row extraction (@0 <= i < m@).
 {-# INLINE rowAt #-}
 rowAt ::
   forall i m n e.
-  (KnownNat i, KnownNat m, KnownNat n, CmpNat i m ~ 'LT) =>
+  (KnownNat i, KnownDim m, KnownDim n, CheckIndexBounds "Row" i m) =>
   Matrix E m n e ->
   Vector E n e
 rowAt = ERow (natInt i)
 
--- | Compile-time bounds-checked column extraction (@0 <= j < n@).
-{-# INLINE columnAt #-}
-columnAt ::
+-- | Compile-time (or runtime for symbolic extents) bounds-checked column extraction (@0 <= j < n@).
+{-# INLINE colAt #-}
+colAt ::
   forall j m n e.
-  (KnownNat j, KnownNat m, KnownNat n, CmpNat j n ~ 'LT) =>
+  (KnownNat j, KnownDim m, KnownDim n, CheckIndexBounds "Column" j n) =>
   Matrix E m n e ->
   Vector E m e
-columnAt = ECol (natInt j)
+colAt = ECol (natInt j)
 
 {-# INLINE diagonal #-}
-diagonal :: (KnownNat n) => Matrix E n n e -> Vector E n e
+diagonal :: (KnownDim n) => Matrix E n n e -> Vector E n e
 diagonal = EDiag
 
 -- | Embed a length-@n@ vector onto the main diagonal of a zero-initialized @n x n@ matrix.
 {-# INLINE fromDiagonal #-}
-fromDiagonal :: (KnownNat n) => Vector E n e -> Matrix E n n e
+fromDiagonal :: (KnownDim n) => Vector E n e -> Matrix E n n e
 fromDiagonal = EDiagMat
 
 -- ============================================================================
@@ -460,15 +475,15 @@ fromDiagonal = EDiagMat
 -- ============================================================================
 
 {-# INLINE sumAll #-}
-sumAll :: (Shape sh) => Tensor E sh e -> Scalar E e
+sumAll :: (TensorShape sh) => Tensor E sh e -> Scalar E e
 sumAll = ESumAll
 
 {-# INLINE maxAll #-}
-maxAll :: (Shape sh, CmpNat 0 (Size sh) ~ 'LT) => Tensor E sh e -> Scalar E e
+maxAll :: (TensorShape sh, CheckNonEmptyShape sh) => Tensor E sh e -> Scalar E e
 maxAll = EReduceAll SymMax
 
 {-# INLINE minAll #-}
-minAll :: (Shape sh, CmpNat 0 (Size sh) ~ 'LT) => Tensor E sh e -> Scalar E e
+minAll :: (TensorShape sh, CheckNonEmptyShape sh) => Tensor E sh e -> Scalar E e
 minAll = EReduceAll SymMin
 
 {-# INLINE sumAxis #-}
@@ -534,61 +549,57 @@ infixl 6 |+|, |-|
 infixl 7 |*|, |⊙|, |/|, .*|, |*., |⋅|
 
 {-# INLINE (|+|) #-}
-(|+|) :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+(|+|) :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 (|+|) = addTensor
 
 {-# INLINE addTensor #-}
-addTensor :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+addTensor :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 addTensor = zipWithTensor (+)
 
 {-# INLINE (|-|) #-}
-(|-|) :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+(|-|) :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 (|-|) = subTensor
 
 {-# INLINE subTensor #-}
-subTensor :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+subTensor :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 subTensor = zipWithTensor (-)
 
 {-# INLINE (|⊙|) #-}
-(|⊙|) :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+(|⊙|) :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 (|⊙|) = hadamard
 
 {-# INLINE hadamard #-}
-hadamard :: (Shape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+hadamard :: (TensorShape sh, Num e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 hadamard = zipWithTensor (*)
 
 {-# INLINE (|/|) #-}
-(|/|) :: (Shape sh, Fractional e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+(|/|) :: (TensorShape sh, Fractional e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 (|/|) = divTensor
 
 {-# INLINE divTensor #-}
-divTensor :: (Shape sh, Fractional e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
+divTensor :: (TensorShape sh, Fractional e) => Tensor E sh e -> Tensor E sh e -> Tensor E sh e
 divTensor = zipWithTensor (/)
 
 {-# INLINE (.*|) #-}
-(.*|) :: (Shape sh, Num e) => e -> Tensor E sh e -> Tensor E sh e
+(.*|) :: (TensorShape sh, Num e) => e -> Tensor E sh e -> Tensor E sh e
 (.*|) = scalarMul
 
 {-# INLINE scalarMul #-}
-scalarMul :: (Shape sh, Num e) => e -> Tensor E sh e -> Tensor E sh e
+scalarMul :: (TensorShape sh, Num e) => e -> Tensor E sh e -> Tensor E sh e
 scalarMul c = mapTensor (ELit c *)
 
 {-# INLINE (|*.) #-}
-(|*.) :: (Shape sh, Num e) => Tensor E sh e -> e -> Tensor E sh e
+(|*.) :: (TensorShape sh, Num e) => Tensor E sh e -> e -> Tensor E sh e
 (|*.) = mulScalar
 
 {-# INLINE mulScalar #-}
-mulScalar :: (Shape sh, Num e) => Tensor E sh e -> e -> Tensor E sh e
+mulScalar :: (TensorShape sh, Num e) => Tensor E sh e -> e -> Tensor E sh e
 mulScalar arr c = mapTensor (* ELit c) arr
 
--- | Unified rank-polymorphic matrix multiplication over any trailing batch shape @batchSh :: [Nat]@:
---
---   * @batchSh ~ '[]@: standard 2D matrix multiply @Matrix E m p e -> Matrix E p n e -> Matrix E m n e@
---   * @batchSh ~ '[b]@: 3D strided-batched matrix multiply @BatchedMatrix E m p b e -> BatchedMatrix E p n b e -> BatchedMatrix E m n b e@
---   * @batchSh ~ '[heads, batch]@: 4D multi-head attention contraction @'[m, p, heads, batch]@
+-- | Unified rank-polymorphic matrix multiplication over any static or symbolic @m, p, n@ and @batchSh@.
 {-# INLINE (|*|) #-}
 (|*|) ::
-  (KnownNat m, KnownNat p, KnownNat n, Shape batchSh) =>
+  (KnownDim m, KnownDim p, KnownDim n, TensorShape batchSh) =>
   Tensor E (m ': p ': batchSh) e ->
   Tensor E (p ': n ': batchSh) e ->
   Tensor E (m ': n ': batchSh) e
@@ -596,28 +607,45 @@ mulScalar arr c = mapTensor (* ELit c) arr
 
 {-# INLINE matmul #-}
 matmul ::
-  (KnownNat m, KnownNat p, KnownNat n, Shape batchSh) =>
+  (KnownDim m, KnownDim p, KnownDim n, TensorShape batchSh) =>
   Tensor E (m ': p ': batchSh) e ->
   Tensor E (p ': n ': batchSh) e ->
   Tensor E (m ': n ': batchSh) e
 matmul = EMatMul
 
+-- | Matrix-vector product @M * v@ over static or symbolic dimensions.
+{-# INLINE matVec #-}
+matVec :: (KnownVecDim m, KnownVecDim n) => Matrix E m n e -> Vector E n e -> Vector E m e
+matVec m v = fromCol (m |*| asCol v)
+
+-- | Vector-matrix product @v^T * M@ over static or symbolic dimensions.
+{-# INLINE vecMat #-}
+vecMat :: (KnownVecDim m, KnownVecDim n) => Vector E m e -> Matrix E m n e -> Vector E n e
+vecMat v m = fromRow (asRow v |*| m)
+
+-- | Vector outer product @u * v^T@ (lowered to a zero-scratch fused 'Data.Tensor.Compiler.IR.OpMapReduce').
+{-# INLINE outer #-}
+outer :: (KnownVecDim m, KnownVecDim n) => Vector E m e -> Vector E n e -> Matrix E m n e
+outer u v = asCol u |*| asRow v
+
+-- | Inner (dot) product of two 1D 'Vector's over static or symbolic dimension @m@.
 {-# INLINE (|⋅|) #-}
-(|⋅|) :: (KnownNat m, Num e) => RVector E m e -> CVector E m e -> Scalar E e
+(|⋅|) :: (KnownDim m, Num e) => Vector E m e -> Vector E m e -> Scalar E e
 (|⋅|) = dot
 
+-- | Inner (dot) product of two 1D 'Vector's over static or symbolic dimension @m@.
 {-# INLINE dot #-}
-dot :: (KnownNat m, Num e) => RVector E m e -> CVector E m e -> Scalar E e
-dot x y = sumAll (rv2v x * cv2v y)
+dot :: (KnownDim m, Num e) => Vector E m e -> Vector E m e -> Scalar E e
+dot u v = sumAll (u * v)
 
 {-# INLINE trace #-}
-trace :: (KnownNat n, Num e) => Matrix E n n e -> Scalar E e
+trace :: (KnownDim n, Num e) => Matrix E n n e -> Scalar E e
 trace = sumAll . diagonal
 
 {-# INLINE normSq #-}
-normSq :: (Shape sh, Num e) => Tensor E sh e -> Scalar E e
+normSq :: (TensorShape sh, Num e) => Tensor E sh e -> Scalar E e
 normSq x = sumAll (x * x)
 
 {-# INLINE norm #-}
-norm :: (Shape sh, Floating e) => Tensor E sh e -> Scalar E e
+norm :: (TensorShape sh, Floating e) => Tensor E sh e -> Scalar E e
 norm = sqrt . normSq

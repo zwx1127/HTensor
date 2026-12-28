@@ -58,22 +58,25 @@ import Data.Tensor.Linear.Base (BatchedMatrix, Matrix, Scalar, Vector)
 import Data.Tensor.Shape
 import Data.Tensor.Source (unsafeReshape)
 import Data.Tensor.Symbolic
-import GHC.TypeLits (CmpNat, KnownNat, type (*))
+import GHC.TypeLits ( type (*) )
 
 -- ============================================================================
 -- Reductions & Statistics
 -- ============================================================================
 
--- | Arithmetic mean of all elements in a non-empty tensor.
+-- | Arithmetic mean of all elements in a non-empty static or symbolic tensor.
 {-# INLINE meanAll #-}
 meanAll ::
   forall sh e.
-  (Shape sh, Fractional e, CmpNat 0 (Size sh) ~ 'LT) =>
+  (TensorShape sh, CheckNonEmptyShape sh, Fractional e) =>
   Tensor E sh e ->
   Scalar E e
-meanAll x = (1 / fromIntegral (shapeSize sh)) .*| sumAll x
+meanAll x =
+  case traverse specAsStatic (shapeSpecs @sh) of
+    Just ds -> (1 / fromIntegral (product ds)) .*| sumAll x
+    Nothing -> mapTensor (/ sizeExp @sh) (sumAll x)
 
--- | Arithmetic mean along compile-time verified non-empty axis @ax@.
+-- | Arithmetic mean along compile-time verified non-empty static or symbolic axis @ax@.
 {-# INLINE meanAxis #-}
 meanAxis ::
   forall ax sh e.
@@ -81,8 +84,9 @@ meanAxis ::
   Tensor E sh e ->
   Tensor E (RemoveAxis ax sh) e
 meanAxis x =
-  let invN = 1 / fromIntegral (natInt (AxisDim ax sh))
-   in invN .*| sumAxis @ax x
+  case specAsStatic (dimSpec @(AxisDim ax sh)) of
+    Just n -> (1 / fromIntegral n) .*| sumAxis @ax x
+    Nothing -> mapTensor (/ dimExp @(AxisDim ax sh)) (sumAxis @ax x)
 
 -- | Arithmetic mean along a compile-time named axis label (e.g. @meanNamed \@'[\"feat\", \"batch\"] #batch x@).
 {-# INLINE meanNamed #-}
@@ -257,7 +261,7 @@ rmsNormNamed _ = rmsNormAxis @(LookupAxis name names)
 {-# INLINE mseLoss #-}
 mseLoss ::
   forall sh e.
-  (Shape sh, Fractional e, CmpNat 0 (Size sh) ~ 'LT) =>
+  (TensorShape sh, CheckNonEmptyShape sh, Fractional e) =>
   Tensor E sh e ->
   Tensor E sh e ->
   Scalar E e
@@ -270,7 +274,7 @@ mseLoss preds targets =
 {-# INLINE binaryCrossEntropyWithLogits #-}
 binaryCrossEntropyWithLogits ::
   forall sh e.
-  (Shape sh, Floating e, CmpNat 0 (Size sh) ~ 'LT) =>
+  (TensorShape sh, CheckNonEmptyShape sh, Floating e) =>
   Tensor E sh e ->
   Tensor E sh e ->
   Scalar E e
@@ -282,7 +286,7 @@ binaryCrossEntropyWithLogits logits targets =
 {-# INLINE crossEntropyWithLogitsAxis #-}
 crossEntropyWithLogitsAxis ::
   forall ax sh e.
-  (ValidNormAxis ax sh, CmpNat 0 (Size (RemoveAxis ax sh)) ~ 'LT, Floating e) =>
+  (ValidNormAxis ax sh, CheckNonEmptyShape (RemoveAxis ax sh), Floating e) =>
   Tensor E sh e ->
   Tensor E sh e ->
   Scalar E e
@@ -296,7 +300,7 @@ crossEntropyWithLogitsAxis logits targets =
 crossEntropyWithLogitsNamed ::
   forall names name sh e.
   ( ValidNamedNormAxis names name sh,
-    CmpNat 0 (Size (RemoveAxis (LookupAxis name names) sh)) ~ 'LT,
+    CheckNonEmptyShape (RemoveAxis (LookupAxis name names) sh),
     Floating e
   ) =>
   Axis name ->
@@ -310,30 +314,29 @@ crossEntropyWithLogitsNamed _ = crossEntropyWithLogitsAxis @(LookupAxis name nam
 -- ============================================================================
 
 -- | Fully connected affine projection: @x * transpose(w) + broadcastRow(b)@.
+-- Supports both static @[Nat]@ and dynamic batch @[Dim]@ matrices!
 {-# INLINE linear #-}
 linear ::
-  (KnownNat b, KnownNat inD, KnownNat outD, Num e) =>
+  (KnownDim b, KnownDim inD, KnownDim outD, Num e) =>
   Matrix E b inD e ->
   Matrix E outD inD e ->
   Vector E outD e ->
   Matrix E b outD e
 linear x w b = (x |*| transpose w) + broadcastRow b
 
--- | 4D Scaled Dot-Product Multi-Head Attention:
+-- | 4D Scaled Dot-Product Multi-Head Attention (supports dynamic @seqQ@, @seqK@, @heads@, @batch@!):
 -- @softmax_#seqK((Q * K^T) / sqrt(dK)) * V@.
--- Zero-copy @permute \@'[1, 0, 2, 3]@ folds directly into strided-batched GEMM,
--- and E-Graph hoists @1/sqrt(dK)@ into @alpha@ with zero extra kernels.
 {-# INLINE scaledDotProductAttention #-}
 scaledDotProductAttention ::
   forall seqQ seqK dK dV heads batch e.
-  ( KnownNat seqQ,
-    KnownNat seqK,
-    KnownNat dK,
-    KnownNat dV,
-    KnownNat heads,
-    KnownNat batch,
-    CmpNat 0 seqK ~ 'LT,
-    CmpNat 0 dK ~ 'LT,
+  ( KnownDim seqQ,
+    KnownDim seqK,
+    KnownDim dK,
+    KnownDim dV,
+    KnownDim heads,
+    KnownDim batch,
+    CheckAxisNonEmpty 1 '[seqQ, seqK, heads, batch],
+    CheckDimPositive "dK" dK,
     Floating e
   ) =>
   Tensor E '[seqQ, dK, heads, batch] e ->
@@ -341,9 +344,11 @@ scaledDotProductAttention ::
   Tensor E '[seqK, dV, heads, batch] e ->
   Tensor E '[seqQ, dV, heads, batch] e
 scaledDotProductAttention q k v =
-  let scale = 1 / sqrt (fromIntegral (natInt dK))
-      kT = permute @'[1, 0, 2, 3] k
-      scores = scale .*| (q |*| kT)
+  let kT = permute @'[1, 0, 2, 3] k
+      qk = q |*| kT
+      scores = case specAsStatic (dimSpec @dK) of
+        Just dKVal -> (1 / sqrt (fromIntegral dKVal)) .*| qk
+        Nothing -> mapTensor (/ sqrt (dimExp @dK)) qk
       attn = softmaxNamed @'["seqQ", "seqK", "heads", "batch"] #seqK scores
    in attn |*| v
 

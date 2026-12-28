@@ -84,6 +84,7 @@ type RawCUDACtxSyncFn = Ptr () -> IO CInt
 type RawCUDAGraphCaptureFn =
   Ptr () ->
   FunPtr RawCUDAEntryFn ->
+  Ptr CSize ->
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
@@ -98,6 +99,7 @@ type RawCUDAErrStrFn = CInt -> IO CString
 type RawCUDAEntryFn =
   Ptr () ->
   Ptr () ->
+  Ptr CSize ->
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
   Ptr (Ptr ()) ->
@@ -390,6 +392,7 @@ cudaRuntimeSource =
              typedef int (*HTensorCudaEntryFn)(
                  void*,
                  void*,
+                 const size_t*,
                  const void* const*,
                  const void* const*,
                  void* const*,
@@ -399,6 +402,7 @@ cudaRuntimeSource =
              extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_capture(
                  void* raw_ctx,
                  HTensorCudaEntryFn entry_fn,
+                 const size_t* raw_dims,
                  const void* const* raw_inputs,
                  const void* const* raw_consts,
                  void* const* raw_scratch,
@@ -411,6 +415,7 @@ cudaRuntimeSource =
                int rc = entry_fn(
                    (void*)ctx->handle,
                    (void*)ctx->stream,
+                   raw_dims,
                    raw_inputs,
                    raw_consts,
                    raw_scratch,

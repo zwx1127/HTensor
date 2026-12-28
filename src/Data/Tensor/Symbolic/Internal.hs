@@ -1,3 +1,4 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Data.Tensor.Symbolic.Internal
@@ -22,6 +23,7 @@ import GHC.TypeLits (KnownNat)
 data Exp e
   = ELit !e
   | EVar !Int
+  | EDimVar !String !Int
   | ENeg !(Exp e)
   | EAbs !(Exp e)
   | ESignum !(Exp e)
@@ -83,7 +85,7 @@ newtype InputId = InputId {unInputId :: Int}
 
 -- | Low-level positional input slot constructor (used internally by 'Compilable' HOAS lowering).
 {-# INLINE input #-}
-input :: (Shape sh) => Int -> Tensor E sh e
+input :: (TensorShape sh) => Int -> Tensor E sh e
 input = EInput . InputId
 
 data SymReduceOp
@@ -94,25 +96,25 @@ data SymReduceOp
 
 instance TensorRepr E where
   data Tensor E sh e where
-    EInput :: (Shape sh) => !InputId -> Tensor E sh e
+    EInput :: (TensorShape sh) => !InputId -> Tensor E sh e
     EConst :: (Shape sh, Storable e) => !(Tensor S sh e) -> Tensor E sh e
     -- | Unified N-ary pointwise expression (@N >= 0@), subsuming fill, map, and N-way zipWith.
-    EPointwise :: (Shape sh) => !(Exp e) -> ![Tensor E sh e] -> Tensor E sh e
-    ETranspose :: (KnownNat m, KnownNat n) => !(Matrix E m n e) -> Matrix E n m e
-    EPermute :: (Shape sh, Shape shOut) => ![Int] -> !(Tensor E sh e) -> Tensor E shOut e
-    ESliceAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
-    EPadAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !Int -> !e -> !(Tensor E sh e) -> Tensor E shOut e
-    EConcatAxis :: (Shape sh1, Shape sh2, Shape shOut) => !Int -> !(Tensor E sh1 e) -> !(Tensor E sh2 e) -> Tensor E shOut e
-    EDiagMat :: (KnownNat n) => !(Vector E n e) -> Matrix E n n e
-    EBroadcastRow :: (KnownNat m, KnownNat n) => !(Vector E n e) -> Matrix E m n e
-    EBroadcastCol :: (KnownNat m, KnownNat n) => !(Vector E m e) -> Matrix E m n e
-    EBroadcastScalar :: (Shape sh) => !(Scalar E e) -> Tensor E sh e
-    EExpandAxis :: (Shape sh, Shape shOut) => !Int -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
-    EReshape :: (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
-    EView :: (Shape sh1, Shape sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
-    -- | Unified 2D, 3D batched, and N-D strided-batched matrix contraction over any @batchSh :: [Nat]@.
+    EPointwise :: (TensorShape sh) => !(Exp e) -> ![Tensor E sh e] -> Tensor E sh e
+    ETranspose :: (KnownDim m, KnownDim n) => !(Matrix E m n e) -> Matrix E n m e
+    EPermute :: (TensorShape sh, TensorShape shOut) => ![Int] -> !(Tensor E sh e) -> Tensor E shOut e
+    ESliceAxis :: (TensorShape sh, TensorShape shOut) => !Int -> !Int -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
+    EPadAxis :: (TensorShape sh, TensorShape shOut) => !Int -> !Int -> !Int -> !e -> !(Tensor E sh e) -> Tensor E shOut e
+    EConcatAxis :: (TensorShape sh1, TensorShape sh2, TensorShape shOut) => !Int -> !(Tensor E sh1 e) -> !(Tensor E sh2 e) -> Tensor E shOut e
+    EDiagMat :: (KnownDim n) => !(Vector E n e) -> Matrix E n n e
+    EBroadcastRow :: (KnownDim m, KnownDim n) => !(Vector E n e) -> Matrix E m n e
+    EBroadcastCol :: (KnownDim m, KnownDim n) => !(Vector E m e) -> Matrix E m n e
+    EBroadcastScalar :: (TensorShape sh) => !(Scalar E e) -> Tensor E sh e
+    EExpandAxis :: (TensorShape sh, TensorShape shOut) => !Int -> !DimSpec -> !(Tensor E sh e) -> Tensor E shOut e
+    EReshape :: (TensorShape sh1, TensorShape sh2, Size sh1 ~ Size sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
+    EView :: (TensorShape sh1, TensorShape sh2) => !(Tensor E sh1 e) -> Tensor E sh2 e
+    -- | Unified 2D, 3D batched, and N-D strided-batched matrix contraction over any static or symbolic @batchSh@.
     EMatMul ::
-      (KnownNat m, KnownNat p, KnownNat n, Shape batchSh) =>
+      (KnownDim m, KnownDim p, KnownDim n, TensorShape batchSh) =>
       !(Tensor E (m ': p ': batchSh) e) ->
       !(Tensor E (p ': n ': batchSh) e) ->
       Tensor E (m ': n ': batchSh) e
@@ -126,16 +128,27 @@ instance TensorRepr E where
       !Int ->
       !(Tensor E '[h, w, cIn, b] e) ->
       Tensor E outSh e
-    ERow :: (KnownNat m, KnownNat n) => !Int -> !(Matrix E m n e) -> Vector E n e
-    ECol :: (KnownNat m, KnownNat n) => !Int -> !(Matrix E m n e) -> Vector E m e
-    EDiag :: (KnownNat n) => !(Matrix E n n e) -> Vector E n e
-    ESumAll :: (Shape sh) => !(Tensor E sh e) -> Scalar E e
-    EReduceAll :: (Shape sh) => !SymReduceOp -> !(Tensor E sh e) -> Scalar E e
-    EReduceAxis :: (Shape sh, Shape shOut) => !SymReduceOp -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
-    ELet :: (Shape sh1, Shape sh2) => !(Tensor E sh1 e) -> !(Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
-    ERef :: (Shape sh) => !Int -> Tensor E sh e
-    EAdParam :: (Shape sh) => !Int -> Tensor E sh e
-    ESubGraph :: (Shape sh, Typeable subG) => ![SomeTensorE e] -> !subG -> !Int -> Tensor E sh e
+    ERow :: (KnownDim m, KnownDim n) => !Int -> !(Matrix E m n e) -> Vector E n e
+    ECol :: (KnownDim m, KnownDim n) => !Int -> !(Matrix E m n e) -> Vector E m e
+    EDiag :: (KnownDim n) => !(Matrix E n n e) -> Vector E n e
+    ESumAll :: (TensorShape sh) => !(Tensor E sh e) -> Scalar E e
+    EReduceAll :: (TensorShape sh) => !SymReduceOp -> !(Tensor E sh e) -> Scalar E e
+    EReduceAxis :: (TensorShape sh, TensorShape shOut) => !SymReduceOp -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
+    ELet :: (TensorShape sh1, TensorShape sh2) => !(Tensor E sh1 e) -> !(Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
+    ERef :: (TensorShape sh) => !Int -> Tensor E sh e
+    EAdParam :: (TensorShape sh) => !Int -> Tensor E sh e
+    ESubGraph :: (TensorShape sh, Typeable subG) => ![SomeTensorE e] -> !subG -> !Int -> Tensor E sh e
+
+  {-# INLINE tensorDims #-}
+  tensorDims :: forall sh e. (TensorShape sh) => Tensor E sh e -> [Int]
+  tensorDims _ =
+    case traverse specAsStatic (shapeSpecs @sh) of
+      Just ds -> ds
+      Nothing ->
+        error $
+          "Data.Tensor.Symbolic.tensorDims: symbolic shape "
+            ++ formatSpecs (shapeSpecs @sh)
+            ++ " depends on runtime dimensions (use shapeSpecsOf instead)"
 
   {-# INLINE reshape #-}
   reshape = EReshape
@@ -143,10 +156,17 @@ instance TensorRepr E where
   {-# INLINE unsafeReshape #-}
   unsafeReshape = EView
 
+  {-# INLINE unsafeCoerceShape #-}
+  unsafeCoerceShape _ = EView
+
 instance Fillable E e where
   {-# INLINE repeatTensor #-}
   repeatTensor x = EPointwise (ELit x) []
+  {-# INLINE repeatTensorWithDims #-}
+  repeatTensorWithDims _ x = EPointwise (ELit x) []
+  {-# INLINE repeatTensorAuto #-}
+  repeatTensorAuto x = EPointwise (ELit x) []
 
--- | Existential wrapper for heterogeneous-shape symbolic tensors (used by multi-output & AD).
+-- | Poly-kinded existential wrapper for heterogeneous-shape symbolic tensors (used by multi-output & AD).
 data SomeTensorE e where
-  SomeTensorE :: (Shape sh) => !(Tensor E sh e) -> SomeTensorE e
+  SomeTensorE :: forall k (sh :: [k]) e. (TensorShape sh) => !(Tensor E sh e) -> SomeTensorE e

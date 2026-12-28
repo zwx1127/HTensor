@@ -13,6 +13,7 @@ import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
 import Data.Tensor
 import Data.Tensor.Compiler
+import Data.Tensor.Shape (staticDimsU)
 import qualified Data.Tensor.Source.Unbox as UT
 import qualified Data.Tensor.Source.Vector as VT
 import qualified Data.Vector.Storable as VS
@@ -245,12 +246,12 @@ testCompiler = do
       let _srcOrder :: Layout
           _srcOrder = RowMajor
           checkCompose :: String -> IndexLayout -> IndexLayout -> Expectation
-          checkCompose label inner outer =
-            case composeLayout inner outer of
+          checkCompose label innerLay outerLay =
+            case composeLayout innerLay outerLay of
               Nothing -> expectationFailure (label ++ ": expected Just composition")
               Just comp ->
-                forM_ [0 .. layoutSize outer - 1] $ \i ->
-                  evalLayout comp i `shouldBe` evalLayout inner (evalLayout outer i)
+                forM_ [0 .. layoutSize outerLay - 1] $ \i ->
+                  evalLayout comp i `shouldBe` evalLayout innerLay (evalLayout outerLay i)
       checkCompose "transpose.transpose" (transposeLayout 5 7) (transposeLayout 7 5)
       checkCompose "row.transpose" (transposeLayout 5 7) (rowLayout 3 7 5)
       checkCompose "col.transpose" (transposeLayout 5 7) (colLayout 2 7 5)
@@ -286,7 +287,7 @@ testCompiler = do
       -- Map-View-Reduce fusion: trace, normSq, dot, and sumAxis(map) all need 0 scratch!
       let (optTr, planTr, _) = optimizeGraph (lowerTensor (trace (input0 :: Matrix E 8 8 Float)))
           (optNs, planNs, _) = optimizeGraph (lowerTensor (normSq (input0 :: Vector E 16 Float)))
-          (optDt, planDt, _) = optimizeGraph (lowerTensor (rv (input0 :: Vector E 16 Float) |⋅| cv (input1 :: Vector E 16 Float)))
+          (optDt, planDt, _) = optimizeGraph (lowerTensor ((input0 :: Vector E 16 Float) |⋅| (input1 :: Vector E 16 Float)))
           (optAx, planAx, _) = optimizeGraph (lowerTensor (sumAxis @0 (mapTensor (\x -> x * x) (input0 :: Matrix E 8 6 Float))))
       length (gNodes optTr) `shouldBe` 2
       mpSlotSizes planTr `shouldBe` []
@@ -312,7 +313,7 @@ testCompiler = do
 
       -- Outer product (K == 1) degenerates to fused OpMapReduce with 0 scratch and 0 OpContract!
       let outerAdd :: Matrix E 8 6 Float
-          outerAdd = (cv (input0 :: Vector E 8 Float) |*| rv (input1 :: Vector E 6 Float)) |+| (input2 :: Matrix E 8 6 Float)
+          outerAdd = outer (input0 :: Vector E 8 Float) (input1 :: Vector E 6 Float) |+| (input2 :: Matrix E 8 6 Float)
           (optOA, planOA, _) = optimizeGraph (lowerTensor outerAdd)
       length (gNodes optOA) `shouldBe` 4
       mpSlotSizes planOA `shouldBe` []
@@ -755,7 +756,7 @@ testCompiler = do
       compute (diagonal (constTensor zMat00)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
       compute (sumAll (constTensor zVec0)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` [0.0]
       compute (rowAt @0 (constTensor zMat40)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
-      compute (columnAt @0 (constTensor zMat04)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
+      compute (colAt @0 (constTensor zMat04)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
       compute (constTensor zMat04 |*| constTensor (repeatTensor 1 :: Matrix S 4 3 Float)) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
       compute (constTensor (repeatTensor 1 :: Matrix S 3 4 Float) |*| constTensor zMat40) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
       compute (constTensor zMat00 |*| constTensor zMat00) >>= \g -> VS.toList (toStorableVector g) `shouldBe` []
@@ -910,7 +911,7 @@ testCompiler = do
       gotComb <- run planComb b cVec sc
       shouldMatchS 1e-5 gotComb refComb
 
-    it "matches oracle on reshape, rv, cv, rv2v, cv2v, rowAt/columnAt, broadcastCol, diagonal, sumAll, dot" $ do
+    it "matches oracle on reshape, asRow, asCol, fromRow, fromCol, rowAt/colAt, broadcastCol, diagonal, sumAll, dot, matVec, vecMat" $ do
       let m :: Matrix S 6 6 Double
           m = generate (\(i :. j :. Z) -> fromIntegral (i * 6 + j + 1) * 0.1)
           v :: Vector S 6 Double
@@ -929,7 +930,7 @@ testCompiler = do
           refRow = generate (\(j :. Z) -> m ! (3 :. j :. Z))
       shouldMatchS 1e-12 gotRow refRow
 
-      gotCol <- compute (columnAt @4 (constTensor m))
+      gotCol <- compute (colAt @4 (constTensor m))
       let refCol :: Vector S 6 Double
           refCol = generate (\(i :. Z) -> m ! (i :. 4 :. Z))
       shouldMatchS 1e-12 gotCol refCol
@@ -946,7 +947,7 @@ testCompiler = do
       gotReshaped <- compute reshapedE
       VS.toList (toStorableVector gotReshaped) `shouldBe` VS.toList (toStorableVector reshapedS)
 
-      gotRoundTrip <- compute (rv2v (rv (constTensor v)) |+| cv2v (cv (constTensor v)))
+      gotRoundTrip <- compute (fromRow (asRow (constTensor v)) |+| fromCol (asCol (constTensor v)))
       shouldMatchS 1e-12 gotRoundTrip (generate (\(i :. Z) -> 2 * (v ! (i :. Z))))
 
       gotSum <- compute (sumAll (constTensor m))
@@ -955,8 +956,15 @@ testCompiler = do
       let v2 :: Vector S 6 Double
           v2 = generate (\(i :. Z) -> fromIntegral (6 - i) * 0.25)
           refDot = sum [(v ! (i :. Z)) * (v2 ! (i :. Z)) | i <- [0 .. 5]]
-      gotDot <- compute (rv (constTensor v) |⋅| cv (constTensor v2))
+      gotDot <- compute (constTensor v |⋅| constTensor v2)
       abs (gotDot ! Z - refDot) `shouldSatisfy` (<= 1e-10)
+
+      let refMv :: Vector S 6 Double
+          refMv = generate (\(i :. Z) -> sum [(m ! (i :. j :. Z)) * (v ! (j :. Z)) | j <- [0 .. 5]])
+          refVm :: Vector S 6 Double
+          refVm = generate (\(j :. Z) -> sum [(v ! (i :. Z)) * (m ! (i :. j :. Z)) | i <- [0 .. 5]])
+      compute (matVec (constTensor m) (constTensor v)) >>= \g -> shouldMatchS 1e-12 g refMv
+      compute (vecMat (constTensor v) (constTensor m)) >>= \g -> shouldMatchS 1e-12 g refVm
 
     it "matches oracle on unified IndexLayout views, Map-View-Reduce, axis reductions, epilogue GEMM, outer products, slice2D GEMM, and batchedMatmul (CPU)" $ do
       -- Fused transpose + elementwise + slice2D + permute
@@ -1048,7 +1056,7 @@ testCompiler = do
           v4 = fromList [2, -1, 3, 0.5]
           refOuter :: Matrix S 6 4 Double
           refOuter = generate (\(i :. j :. Z) -> (u6 ! (i :. Z)) * (v4 ! (j :. Z)) + (b64 ! (i :. j :. Z)))
-      compute ((cv (constTensor u6) |*| rv (constTensor v4)) |+| constTensor b64) >>= \g ->
+      compute (outer (constTensor u6) (constTensor v4) |+| constTensor b64) >>= \g ->
         shouldMatchS 1e-12 g refOuter
 
       -- Strided-batched MatMul (batchedMatmul) including per-batch transpose via permute @[1, 0, 2]
@@ -1323,7 +1331,7 @@ testCompiler = do
       -- Undersized Tensor (Mut S) output buffer must be rejected in runInto
       badMutVec <- VSM.new 2
       let badMutOut :: Vector (Mut S) 8 Float
-          badMutOut = TMStorable badMutVec
+          badMutOut = TMStorable (staticDimsU @'[8]) badMutVec
       planVec8 <- compile (\(x :: Vector E 8 Float) -> mapTensor (+ 1) x)
       runInto planVec8 (repeatTensor 1) badMutOut `shouldThrow` anyErrorCall
 
@@ -1517,7 +1525,7 @@ testCompiler = do
         planZeroK <- compileOn @CUDA (\x y -> x |*| y)
         runHost planZeroK zA zB >>= \g -> shouldMatchS 0 g (zeroTensor :: Matrix S 4 3 Float)
 
-    it "matches oracle on neural forward pass, 4-mode fused broadcast, transpose, rowAt/columnAt, diagonal, copy-out, and backend-polymorphic runHost" $
+    it "matches oracle on neural forward pass, 4-mode fused broadcast, transpose, rowAt/colAt, diagonal, copy-out, and backend-polymorphic runHost" $
       requireCUDA $ do
         let x :: Matrix S 17 8 Float
             x = generate (\(i :. j :. Z) -> fromIntegral ((i * 7 + j * 3) `mod` 13) * 0.1 - 0.5)
@@ -1552,7 +1560,7 @@ testCompiler = do
         computeOn @CUDA (transpose (constTensor m)) >>= \g -> shouldMatchS 1e-12 g (refTranspose m)
         computeOn @CUDA (rowAt @3 (constTensor m)) >>= \g ->
           shouldMatchS 1e-12 g (generate (\(j :. Z) -> m ! (3 :. j :. Z)))
-        computeOn @CUDA (columnAt @4 (constTensor m)) >>= \g ->
+        computeOn @CUDA (colAt @4 (constTensor m)) >>= \g ->
           shouldMatchS 1e-12 g (generate (\(i :. Z) -> m ! (i :. 4 :. Z)))
         computeOn @CUDA (diagonal (constTensor m)) >>= \g ->
           shouldMatchS 1e-12 g (generate (\(i :. Z) -> m ! (i :. i :. Z)))

@@ -1,63 +1,70 @@
+{-# LANGUAGE NoStarIsType #-}
 {-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeAbstractions #-}
 
--- | Type synonyms ('Scalar', 'Vector', 'Matrix', 'BatchedMatrix', 'RVector',
--- 'CVector') over @sh :: [Nat]@, zero-copy vector-orientation views, and 2D row-list builders.
+-- | Poly-kinded type synonyms ('Scalar', 'Vector', 'Matrix', 'BatchedMatrix',
+-- 'RowVector', 'ColVector') over @sh :: [Nat]@ and @sh :: [Dim]@, zero-copy
+-- vector-orientation views ('asRow', 'asCol', 'fromRow', 'fromCol'), and 2D row-list builders.
 module Data.Tensor.Linear.Base
   ( Scalar,
     Matrix,
     BatchedMatrix,
     Vector,
-    RVector,
-    CVector,
-    rv,
-    cv,
-    rv2cv,
-    cv2rv,
-    rv2v,
-    cv2v,
+    RowVector,
+    ColVector,
+    KnownVecDim,
+    asRow,
+    asCol,
+    fromRow,
+    fromCol,
     fromLists,
   )
 where
 
+import Data.Kind (Constraint)
 import Data.Tensor.Shape
 import Data.Tensor.Source
-import GHC.TypeLits (KnownNat)
+import GHC.TypeLits (KnownNat, Nat)
 
-type Scalar r e = Tensor r '[] e
+-- | Zero-dimensional scalar tensor (pinned to concrete kind @[Nat]@ to avoid kind ambiguity).
+type Scalar r e = Tensor r ('[] :: [Nat]) e
 
-type Vector r m e = Tensor r '[m] e
+type Vector r (m :: k) e = Tensor r '[m] e
 
-type Matrix r m n e = Tensor r '[m, n] e
+type Matrix r (m :: k) (n :: k) e = Tensor r '[m, n] e
 
-type BatchedMatrix r m n b e = Tensor r '[m, n, b] e
+type BatchedMatrix r (m :: k) (n :: k) (b :: k) e = Tensor r '[m, n, b] e
 
-type RVector r m e = Matrix r 1 m e
+-- | 1-by-@m@ row-matrix view of a length-@m@ vector.
+type RowVector r (m :: k) e = Matrix r (DimFromNat @k 1) m e
 
-type CVector r m e = Matrix r m 1 e
+-- | @m@-by-1 column-matrix view of a length-@m@ vector.
+type ColVector r (m :: k) e = Matrix r m (DimFromNat @k 1) e
 
-{-# INLINE rv #-}
-rv :: (TensorRepr r, KnownNat m) => Vector r m e -> RVector r m e
-rv = unsafeReshape
+-- | Poly-kinded constraint witnessing a valid vector extent (@m :: Nat@ or @m :: Dim@)
+-- along with its unit row/column companion @DimFromNat 1@.
+type KnownVecDim :: forall {k}. k -> Constraint
+type KnownVecDim (m :: k) = (KnownDim m, KnownDim (DimFromNat @k 1))
 
-{-# INLINE cv #-}
-cv :: (TensorRepr r, KnownNat m) => Vector r m e -> CVector r m e
-cv = unsafeReshape
+-- | View a 1D 'Vector' as a @1 x m@ 'RowVector' (zero-copy).
+{-# INLINE asRow #-}
+asRow :: (TensorRepr r, KnownVecDim m) => Vector r m e -> RowVector r m e
+asRow = unsafeReshape
 
-{-# INLINE rv2cv #-}
-rv2cv :: (TensorRepr r, KnownNat m) => RVector r m e -> CVector r m e
-rv2cv = unsafeReshape
+-- | View a 1D 'Vector' as an @m x 1@ 'ColVector' (zero-copy).
+{-# INLINE asCol #-}
+asCol :: (TensorRepr r, KnownVecDim m) => Vector r m e -> ColVector r m e
+asCol = unsafeReshape
 
-{-# INLINE cv2rv #-}
-cv2rv :: (TensorRepr r, KnownNat m) => CVector r m e -> RVector r m e
-cv2rv = unsafeReshape
+-- | Unwrap a @1 x m@ 'RowVector' back to a 1D 'Vector' (zero-copy).
+{-# INLINE fromRow #-}
+fromRow :: (TensorRepr r, KnownVecDim m) => RowVector r m e -> Vector r m e
+fromRow = unsafeReshape
 
-{-# INLINE rv2v #-}
-rv2v :: (TensorRepr r, KnownNat m) => RVector r m e -> Vector r m e
-rv2v = unsafeReshape
-
-{-# INLINE cv2v #-}
-cv2v :: (TensorRepr r, KnownNat m) => CVector r m e -> Vector r m e
-cv2v = unsafeReshape
+-- | Unwrap an @m x 1@ 'ColVector' back to a 1D 'Vector' (zero-copy).
+{-# INLINE fromCol #-}
+fromCol :: (TensorRepr r, KnownVecDim m) => ColVector r m e -> Vector r m e
+fromCol = unsafeReshape
 
 -- | Construct a column-major 'Matrix' from a list of @m@ row lists, each of length @n@.
 {-# INLINE fromLists #-}

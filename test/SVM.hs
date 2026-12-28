@@ -72,7 +72,7 @@ svm gamma xTest xTrain yTrain alpha bVal = do
   let kCross = computeCrossKernel gamma xTest xTrain
       bScalar = repeatTensor bVal :: Scalar S a
   plan <- compile $ \alphaE yE kE bE ->
-    let scores = cv2v (kE |*| cv (alphaE |⊙| yE))
+    let scores = matVec kE (alphaE |⊙| yE)
      in scores |+| broadcastScalar bE
   run plan alpha yTrain kCross bScalar
 
@@ -93,7 +93,7 @@ smo g0 steps trainX trainY gamma c = do
       mLen = natInt m
   -- Compile decision-score vector: scores = K * (a ⊙ y)
   scorePlan <- compile $ \kE aE yE ->
-    cv2v (kE |*| cv (aE |⊙| yE))
+    matVec kE (aE |⊙| yE)
   go steps mLen kMat scorePlan g0 (SMOST a0 0)
   where
     clip l h v

@@ -42,7 +42,8 @@ where
 import Control.Concurrent (myThreadId)
 import Control.Concurrent.MVar
 import Control.Exception (onException)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -53,9 +54,11 @@ import Data.Tensor.Compiler.EGraph (cpuCostModel)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
+import Data.Tensor.Compiler.SymDim
 import Data.Tensor.Source.Storable (S)
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
+import Foreign.C.Types (CSize (..))
 import Foreign.Ptr (FunPtr, Ptr, castPtr)
 import Foreign.Storable (Storable)
 import System.Directory
@@ -72,7 +75,7 @@ import System.Process (readProcessWithExitCode)
 -- | Backend tag for CPU C99 + OpenMP/SIMD + OpenBLAS JIT execution.
 data CPU
 
-type RawKernelFn = Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> IO ()
+type RawKernelFn = Ptr CSize -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> IO ()
 
 foreign import ccall safe "dynamic"
   mkKernelFn :: FunPtr RawKernelFn -> RawKernelFn
@@ -248,7 +251,7 @@ emitCGraph = emitCGraphWith defaultConfig
 isDirectContigSumAll :: IRNode -> Bool
 isDirectContigSumAll n = case nodeOp n of
   OpMapReduce [ViewRef _ lay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum len))
-    | nodeSize n == 1 && len > 0 && isIdentityLayout len lay -> True
+    | sdIsOne (nodeSize n) && sdIsPos len && isIdentityLayout len lay -> True
   _ -> False
 
 detSumHelperC :: DType -> [String]
@@ -321,9 +324,39 @@ detSumHelperC dt =
         """
         ++ [""]
 
+cSz :: SymDim -> String
+cSz = emitSymDimDefaultC
+
+cCastSz :: SymDim -> String
+cCastSz s = "(size_t)" ++ cSz s
+
+cBlasInt :: SymDim -> String
+cBlasInt s = case sdAsConst s of
+  Just c -> show c
+  Nothing -> "(int)(" ++ cSz s ++ ")"
+
+ompParFor :: String -> String -> SymDim -> Int -> String
+ompParFor indent extra sz thresh = case sdAsConst sz of
+  Just c ->
+    if c >= thresh
+      then indent ++ "#pragma omp parallel for" ++ extra ++ " schedule(static)"
+      else ""
+  Nothing ->
+    indent ++ "#pragma omp parallel for" ++ extra ++ " schedule(static) if(" ++ cSz sz ++ " >= " ++ show thresh ++ "ULL)"
+
+ompParForSimd :: String -> SymDim -> Int -> String
+ompParForSimd indent sz thresh = case sdAsConst sz of
+  Just c ->
+    if c >= thresh
+      then indent ++ "#pragma omp parallel for simd schedule(static)"
+      else indent ++ "#pragma omp simd"
+  Nothing ->
+    indent ++ "#pragma omp parallel for simd schedule(static) if(" ++ cSz sz ++ " >= " ++ show thresh ++ "ULL)"
+
 emitCGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
 emitCGraphWith cfg g mp =
   let mf = mathFlags cfg
+      hints = graphHintMap cfg g
       dt = gDType g
       ty = cTypeName dt
       locOf nid = mpNodeLoc mp IM.! nid
@@ -334,21 +367,35 @@ emitCGraphWith cfg g mp =
         LocOutput k -> "outputs[" ++ show k ++ "]"
       nodePtr nid = ptrExpr (locOf nid)
       outNodes = findOutputNodes g
-      bodyStmts = concatMap (emitNodeC mf dt ty nodePtr) (gNodes g)
+      dimUnpacks =
+        [ "  const size_t d"
+            ++ show (unDimId (dpId dp))
+            ++ " = raw_dims["
+            ++ show (unDimId (dpId dp))
+            ++ "]; (void)d"
+            ++ show (unDimId (dpId dp))
+            ++ ";"
+        | dp <- gDimParams g
+        ]
+      bodyStmts = concatMap (emitNodeC hints mf dt ty nodePtr) (gNodes g)
       copyOutStmts =
         concat
-          [ if needsCopy && nodeSize outNode > 0
+          [ if needsCopy && not (sdIsZero (nodeSize outNode))
               then
-                [ "  memcpy(outputs["
-                    ++ show outIdx
-                    ++ "], "
-                    ++ nodePtr (nodeId outNode)
-                    ++ ", (size_t)"
-                    ++ show (nodeSize outNode)
-                    ++ "ULL * sizeof("
-                    ++ ty
-                    ++ "));"
-                ]
+                let outSzExpr = cCastSz (nodeSize outNode)
+                    mcpy =
+                      "memcpy(outputs["
+                        ++ show outIdx
+                        ++ "], "
+                        ++ nodePtr (nodeId outNode)
+                        ++ ", "
+                        ++ outSzExpr
+                        ++ " * sizeof("
+                        ++ ty
+                        ++ "));"
+                 in if sdIsPos (nodeSize outNode)
+                      then ["  " ++ mcpy]
+                      else ["  if (" ++ cSz (nodeSize outNode) ++ " > 0ULL) { " ++ mcpy ++ " }"]
               else []
           | (outIdx, outNode, needsCopy) <- zip3 [0 :: Int ..] outNodes (mpOutputsNeedsCopy mp)
           ]
@@ -384,7 +431,8 @@ emitCGraphWith cfg g mp =
           """
         ]
           ++ typeHelpers
-          ++ [ "HTENSOR_CPU_EXPORT void htensor_kernel(const void* const* raw_inputs,",
+          ++ [ "HTENSOR_CPU_EXPORT void htensor_kernel(const size_t* restrict raw_dims,",
+               "                    const void* const* raw_inputs,",
                "                    const void* const* raw_consts,",
                "                    void* const* raw_scratch,",
                "                    void* const* raw_outputs) {",
@@ -392,8 +440,9 @@ emitCGraphWith cfg g mp =
                "  const " ++ ty ++ "* const* consts = (const " ++ ty ++ "* const*)raw_consts;",
                "  " ++ ty ++ "* const* scratch = (" ++ ty ++ "* const*)raw_scratch;",
                "  " ++ ty ++ "* const* outputs = (" ++ ty ++ "* const*)raw_outputs;",
-               "  (void)inputs; (void)consts; (void)scratch; (void)outputs;"
+               "  (void)raw_dims; (void)inputs; (void)consts; (void)scratch; (void)outputs;"
              ]
+          ++ dimUnpacks
           ++ bodyStmts
           ++ copyOutStmts
           ++ ["}"]
@@ -426,7 +475,7 @@ emitReduceCombineC mf dt rop a b =
           F32 -> (if fastMinMax then "fminf" else "htensor_fmin_f32") ++ "(" ++ a ++ ", " ++ b ++ ")"
           F64 -> (if fastMinMax then "fmin" else "htensor_fmin_f64") ++ "(" ++ a ++ ", " ++ b ++ ")"
 
-canUse2DFastPath :: Int -> Int -> [ViewRef] -> Bool
+canUse2DFastPath :: SymDim -> SymDim -> [ViewRef] -> Bool
 canUse2DFastPath m n' xs =
   let sz = m * n'
       hasBcast = any (\vr -> isBroadcastRow2D m n' (vrLayout vr) /= Nothing || isBroadcastCol2D m n' (vrLayout vr) /= Nothing) xs
@@ -439,51 +488,53 @@ canUse2DFastPath m n' xs =
         || isBroadcastRow2D m n' lay /= Nothing
         || isBroadcastCol2D m n' lay /= Nothing
 
-ptrWithOffset :: String -> Int -> String
-ptrWithOffset base 0 = base
-ptrWithOffset base off = "(" ++ base ++ " + (size_t)" ++ show off ++ "ULL)"
+ptrWithOffset :: String -> SymDim -> String
+ptrWithOffset base off
+  | sdIsZero off = base
+  | otherwise = "(" ++ base ++ " + " ++ cCastSz off ++ ")"
 
-emitNodeC :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
-emitNodeC mf dt ty nodePtr n =
+emitNodeC :: IM.IntMap Int -> MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
+emitNodeC hints mf dt ty nodePtr n =
   let dst = nodePtr (nodeId n)
       sz = nodeSize n
       nidStr = show (nodeId n)
    in case nodeOp n of
         (OpInput _; OpConst _) -> []
         OpView (ViewRef src lay)
-          | sz == 0 || dst == nodePtr src -> []
+          | sdIsZero sz || dst == nodePtr src -> []
           | isContiguousLayout sz lay ->
-              [ "  { /* %" ++ nidStr ++ " contiguous view copy */",
-                "    memcpy("
-                  ++ dst
-                  ++ ", "
-                  ++ ptrWithOffset (nodePtr src) (layOffset lay)
-                  ++ ", (size_t)"
-                  ++ show sz
-                  ++ "ULL * sizeof("
-                  ++ ty
-                  ++ "));",
-                "  }"
-              ]
+              let cpy =
+                    "memcpy("
+                      ++ dst
+                      ++ ", "
+                      ++ ptrWithOffset (nodePtr src) (layOffset lay)
+                      ++ ", "
+                      ++ cCastSz sz
+                      ++ " * sizeof("
+                      ++ ty
+                      ++ "));"
+               in [ "  { /* %" ++ nidStr ++ " contiguous view copy */",
+                    if sdIsPos sz then "    " ++ cpy else "    if (" ++ cSz sz ++ " > 0ULL) { " ++ cpy ++ " }",
+                    "  }"
+                  ]
           | [outR, outC] <- nodeDims n,
             Just (origM, origN) <- matchTransposeLayout outR outC lay ->
               let srcPtr = nodePtr src
-                  ompLine =
-                    if origM * origN >= 65536
-                      then "    #pragma omp parallel for collapse(2) schedule(static)"
-                      else ""
+                  ompLine = ompParFor "    " " collapse(2)" (origM * origN) 65536
+                  mE = cCastSz origM
+                  nE = cCastSz origN
                in [ "  { /* %" ++ nidStr ++ " transpose */",
                     "    const " ++ ty ++ "* restrict src = " ++ srcPtr ++ ";",
                     "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                     "    const size_t BLK = 32;",
                     ompLine,
-                    "    for (size_t jb = 0; jb < (size_t)" ++ show origN ++ "ULL; jb += BLK) {",
-                    "      for (size_t ib = 0; ib < (size_t)" ++ show origM ++ "ULL; ib += BLK) {",
-                    "        size_t jend = jb + BLK < (size_t)" ++ show origN ++ "ULL ? jb + BLK : (size_t)" ++ show origN ++ "ULL;",
-                    "        size_t iend = ib + BLK < (size_t)" ++ show origM ++ "ULL ? ib + BLK : (size_t)" ++ show origM ++ "ULL;",
+                    "    for (size_t jb = 0; jb < " ++ nE ++ "; jb += BLK) {",
+                    "      for (size_t ib = 0; ib < " ++ mE ++ "; ib += BLK) {",
+                    "        size_t jend = jb + BLK < " ++ nE ++ " ? jb + BLK : " ++ nE ++ ";",
+                    "        size_t iend = ib + BLK < " ++ mE ++ " ? ib + BLK : " ++ mE ++ ";",
                     "        for (size_t j = jb; j < jend; ++j) {",
                     "          for (size_t i = ib; i < iend; ++i) {",
-                    "            dst[j + (size_t)" ++ show origN ++ "ULL * i] = src[i + (size_t)" ++ show origM ++ "ULL * j];",
+                    "            dst[j + " ++ nE ++ " * i] = src[i + " ++ mE ++ " * j];",
                     "          }",
                     "        }",
                     "      }",
@@ -491,34 +542,32 @@ emitNodeC mf dt ty nodePtr n =
                     "  }"
                   ]
           | isScalarLayout lay ->
-              let pragma =
-                    if sz >= 65536
-                      then "    #pragma omp parallel for simd schedule(static)"
-                      else "    #pragma omp simd"
+              let pragma = ompParForSimd "    " sz 65536
                in [ "  { /* %" ++ nidStr ++ " scalar broadcast view */",
-                    "    const " ++ ty ++ " val = (" ++ nodePtr src ++ ")[" ++ show (layOffset lay) ++ "ULL];",
                     "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
+                    "    if (" ++ cSz sz ++ " > 0ULL) {",
+                    "      const " ++ ty ++ " val = (" ++ nodePtr src ++ ")[" ++ cSz (layOffset lay) ++ "];",
                     pragma,
-                    "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {",
-                    "      dst[i] = val;",
+                    "      for (size_t i = 0; i < " ++ cCastSz sz ++ "; ++i) {",
+                    "        dst[i] = val;",
+                    "      }",
                     "    }",
                     "  }"
                   ]
           | [m, n'] <- nodeDims n,
             Just off <- isBroadcastRow2D m n' lay ->
-              let ompB =
-                    if m * n' >= 65536
-                      then "    #pragma omp parallel for schedule(static)"
-                      else ""
+              let ompB = ompParFor "    " "" (m * n') 65536
+                  mE = cCastSz m
+                  nE = cCastSz n'
                in [ "  { /* %" ++ nidStr ++ " broadcast_row view */",
                     "    const " ++ ty ++ "* restrict src = " ++ ptrWithOffset (nodePtr src) off ++ ";",
                     "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                     ompB,
-                    "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
+                    "    for (size_t j = 0; j < " ++ nE ++ "; ++j) {",
                     "      const " ++ ty ++ " val = src[j];",
-                    "      " ++ ty ++ "* restrict col = dst + j * (size_t)" ++ show m ++ "ULL;",
+                    "      " ++ ty ++ "* restrict col = dst + j * " ++ mE ++ ";",
                     "      #pragma omp simd",
-                    "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {",
+                    "      for (size_t i = 0; i < " ++ mE ++ "; ++i) {",
                     "        col[i] = val;",
                     "      }",
                     "    }",
@@ -526,34 +575,30 @@ emitNodeC mf dt ty nodePtr n =
                   ]
           | [m, n'] <- nodeDims n,
             Just off <- isBroadcastCol2D m n' lay ->
-              let ompB =
-                    if m * n' >= 65536
-                      then "    #pragma omp parallel for schedule(static)"
-                      else ""
+              let ompB = ompParFor "    " "" (m * n') 65536
+                  mE = cCastSz m
+                  nE = cCastSz n'
                in [ "  { /* %" ++ nidStr ++ " broadcast_col view */",
                     "    const " ++ ty ++ "* restrict src = " ++ ptrWithOffset (nodePtr src) off ++ ";",
                     "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                     ompB,
-                    "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
-                    "      memcpy(dst + j * (size_t)" ++ show m ++ "ULL, src, (size_t)" ++ show m ++ "ULL * sizeof(" ++ ty ++ "));",
+                    "    for (size_t j = 0; j < " ++ nE ++ "; ++j) {",
+                    "      if (" ++ cSz m ++ " > 0ULL) memcpy(dst + j * " ++ mE ++ ", src, " ++ mE ++ " * sizeof(" ++ ty ++ "));",
                     "    }",
                     "  }"
                   ]
           | otherwise ->
-              let pragma =
-                    if sz >= 65536
-                      then "    #pragma omp parallel for simd schedule(static)"
-                      else "    #pragma omp simd"
+              let pragma = ompParForSimd "    " sz 65536
                in [ "  { /* %" ++ nidStr ++ " layout view */",
                     "    const " ++ ty ++ "* restrict src = " ++ nodePtr src ++ ";",
                     "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";",
                     pragma,
-                    "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {",
+                    "    for (size_t i = 0; i < " ++ cCastSz sz ++ "; ++i) {",
                     "      dst[i] = src[" ++ emitLayoutIndexC "i" lay ++ "];",
                     "    }",
                     "  }"
                   ]
-        OpMapReduce _ _ Nothing | sz == 0 -> []
+        OpMapReduce _ _ Nothing | sdIsZero sz -> []
         OpMapReduce xs blk Nothing ->
           let ompThresh = if blockHasTranscendental blk then 16384 else 65536
               hasInPlaceAlias = any (\vr -> nodePtr (vrNode vr) == dst) xs
@@ -563,25 +608,28 @@ emitNodeC mf dt ty nodePtr n =
                 | (i, vr) <- zip [0 :: Int ..] xs
                 ]
               scalarHoists =
-                [ "    const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ show (layOffset (vrLayout vr)) ++ "ULL];"
+                [ "    const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ cSz (layOffset (vrLayout vr)) ++ "];"
                 | (i, vr) <- zip [0 :: Int ..] xs,
                   isScalarLayout (vrLayout vr)
                 ]
-           in case nodeDims n of
+              wrapNonEmpty stmts =
+                if sdIsPos sz || null scalarHoists
+                  then stmts
+                  else ["  if (" ++ cSz sz ++ " > 0ULL) {"] ++ map ("  " ++) stmts ++ ["  }"]
+           in wrapNonEmpty $ case nodeDims n of
                 [m, n']
                   | canUse2DFastPath m n' xs ->
-                      let ompOuter =
-                            if sz >= ompThresh
-                              then "    #pragma omp parallel for schedule(static)"
-                              else ""
+                      let ompOuter = ompParFor "    " "" sz ompThresh
+                          mE = cCastSz m
+                          nE = cCastSz n'
                           colHoists =
                             concat
                               [ case isBroadcastRow2D m n' (vrLayout vr) of
                                   Just off ->
-                                    ["      const " ++ ty ++ " b" ++ show i ++ " = a" ++ show i ++ "[" ++ (if off == 0 then "j" else show off ++ "ULL + j") ++ "];"]
+                                    ["      const " ++ ty ++ " b" ++ show i ++ " = a" ++ show i ++ "[" ++ (if sdIsZero off then "j" else cSz off ++ " + j") ++ "];"]
                                   Nothing
                                     | isIdentityLayout sz (vrLayout vr) ->
-                                        ["      const " ++ ty ++ "*" ++ rQual ++ " c" ++ show i ++ " = a" ++ show i ++ " + j * (size_t)" ++ show m ++ "ULL;"]
+                                        ["      const " ++ ty ++ "*" ++ rQual ++ " c" ++ show i ++ " = a" ++ show i ++ " + j * " ++ mE ++ ";"]
                                     | otherwise -> []
                               | (i, vr) <- zip [0 :: Int ..] xs
                               ]
@@ -593,7 +641,7 @@ emitNodeC mf dt ty nodePtr n =
                                     Just _ -> "b" ++ show i
                                     Nothing -> case isBroadcastCol2D m n' lay of
                                       Just off ->
-                                        "a" ++ show i ++ "[" ++ (if off == 0 then "i" else show off ++ "ULL + i") ++ "]"
+                                        "a" ++ show i ++ "[" ++ (if sdIsZero off then "i" else cSz off ++ " + i") ++ "]"
                                       Nothing -> "c" ++ show i ++ "[i]"
                           innerBody = emitBlockBodyC mf dt ty "        " argExpr2D "dst_col[i]" blk
                        in ["  { /* %" ++ nidStr ++ " elementwise (2D fused broadcast) */"]
@@ -601,12 +649,12 @@ emitNodeC mf dt ty nodePtr n =
                             ++ ["    " ++ ty ++ "*" ++ rQual ++ " dst = " ++ dst ++ ";"]
                             ++ scalarHoists
                             ++ [ ompOuter,
-                                 "    for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
-                                 "      " ++ ty ++ "*" ++ rQual ++ " dst_col = dst + j * (size_t)" ++ show m ++ "ULL;"
+                                 "    for (size_t j = 0; j < " ++ nE ++ "; ++j) {",
+                                 "      " ++ ty ++ "*" ++ rQual ++ " dst_col = dst + j * " ++ mE ++ ";"
                                ]
                             ++ colHoists
                             ++ [ "      #pragma omp simd",
-                                 "      for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {"
+                                 "      for (size_t i = 0; i < " ++ mE ++ "; ++i) {"
                                ]
                             ++ innerBody
                             ++ [ "      }",
@@ -614,56 +662,54 @@ emitNodeC mf dt ty nodePtr n =
                                  "  }"
                                ]
                 _ ->
-                  let pragma =
-                        if sz >= ompThresh
-                          then "    #pragma omp parallel for simd schedule(static)"
-                          else "    #pragma omp simd"
+                  let pragma = ompParForSimd "    " sz ompThresh
                       argExpr1D i =
                         let lay = vrLayout (xs !! i)
-                         in if isScalarLayout lay
-                              then "s" ++ show i
-                              else "a" ++ show i ++ "[" ++ emitLayoutIndexC "i" lay ++ "]"
+                             in if isScalarLayout lay
+                                  then "s" ++ show i
+                                  else "a" ++ show i ++ "[" ++ emitLayoutIndexC "i" lay ++ "]"
                       loopBody = emitBlockBodyC mf dt ty "      " argExpr1D "dst[i]" blk
                    in ["  { /* %" ++ nidStr ++ " elementwise */"]
                         ++ argDecls
                         ++ ["    " ++ ty ++ "*" ++ rQual ++ " dst = " ++ dst ++ ";"]
                         ++ scalarHoists
                         ++ [ pragma,
-                             "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {"
+                             "    for (size_t i = 0; i < " ++ cCastSz sz ++ "; ++i) {"
                            ]
                         ++ loopBody
                         ++ [ "    }",
                              "  }"
                            ]
-        OpMapReduce _ _ (Just _) | sz == 0 -> []
-        OpMapReduce _ _ (Just (ReduceSpec _ 0)) ->
+        OpMapReduce _ _ (Just _) | sdIsZero sz -> []
+        OpMapReduce _ _ (Just (ReduceSpec _ rlen)) | sdIsZero rlen ->
           [ "  { /* %" ++ nidStr ++ " reduce (empty) */",
-            "    memset(" ++ dst ++ ", 0, (size_t)" ++ show sz ++ "ULL * sizeof(" ++ ty ++ "));",
+            "    if (" ++ cSz sz ++ " > 0ULL) memset(" ++ dst ++ ", 0, " ++ cCastSz sz ++ " * sizeof(" ++ ty ++ "));",
             "  }"
           ]
         OpMapReduce xs blk (Just (ReduceSpec rop rlen)) ->
-          emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
+          emitMapReduceCPU hints mf dt ty nodePtr dst nidStr sz xs blk rop rlen
         OpContract cs ->
-          emitContractCPU mf dt ty nodePtr dst nidStr cs
+          emitContractCPU hints mf dt ty nodePtr dst nidStr cs
         OpScatter bg ps ->
           emitScatterCPU dt ty nodePtr dst nidStr sz bg ps
 
 emitMapReduceCPU ::
+  IM.IntMap Int ->
   MathFlags ->
   DType ->
   String ->
   (NodeId -> String) ->
   String ->
   String ->
-  Int ->
+  SymDim ->
   [ViewRef] ->
   ScalarBlock ->
   ReduceOp ->
-  Int ->
+  SymDim ->
   [String]
-emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
+emitMapReduceCPU hints mf dt ty nodePtr dst nidStr sz xs blk rop rlen
   -- Fast path for direct contiguous sumAll (preserves shared deterministic pairwise helper)
-  | sz == 1,
+  | sdIsOne sz,
     rop == RedSum,
     [ViewRef dep lay] <- xs,
     isIdentityLayout rlen lay,
@@ -675,7 +721,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
             F64 -> "htensor_sum_det_f64"
             I64 -> error "unreachable"
        in [ "  { /* %" ++ nidStr ++ " sum_all (deterministic pairwise) */",
-            "    (" ++ dst ++ ")[0] = " ++ fn ++ "(" ++ nodePtr dep ++ ", (size_t)" ++ show rlen ++ "ULL);",
+            "    (" ++ dst ++ ")[0] = " ++ fn ++ "(" ++ nodePtr dep ++ ", " ++ cCastSz rlen ++ ");",
             "  }"
           ]
   | otherwise =
@@ -684,7 +730,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
             | (i, vr) <- zip [0 :: Int ..] xs
             ]
           scalarHoists =
-            [ "    const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ show (layOffset (vrLayout vr)) ++ "ULL];"
+            [ "    const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ cSz (layOffset (vrLayout vr)) ++ "];"
             | (i, vr) <- zip [0 :: Int ..] xs,
               isScalarLayout (vrLayout vr)
             ]
@@ -695,21 +741,26 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                   else "a" ++ show i ++ "[" ++ emitLayoutIndexC idxVar lay ++ "]"
           comb = emitReduceCombineC mf dt rop
           zero = cZeroLit dt
-       in if sz == 1
+          rlenHint = evalSymDimHint hints defaultDimHint rlen
+       in if sdIsOne sz
             then case rop of
               RedSum
                 | dt == I64 ->
                     let pragma =
-                          if rlen >= 65536
-                            then "    #pragma omp parallel for reduction(+:acc) schedule(static)"
-                            else "    #pragma omp simd reduction(+:acc)"
+                          case sdAsConst rlen of
+                            Just c ->
+                              if c >= 65536
+                                then "    #pragma omp parallel for reduction(+:acc) schedule(static)"
+                                else "    #pragma omp simd reduction(+:acc)"
+                            Nothing ->
+                              "    #pragma omp parallel for reduction(+:acc) schedule(static) if(" ++ cSz rlen ++ " >= 65536ULL)"
                         evalBody = emitBlockValC mf dt ty "      " (argAt "i") "v" blk
                      in ["  { /* %" ++ nidStr ++ " fused sum_all (i64) */"]
                           ++ argDecls
                           ++ scalarHoists
                           ++ [ "    " ++ ty ++ " acc = " ++ zero ++ ";",
                                pragma,
-                               "    for (size_t i = 0; i < (size_t)" ++ show rlen ++ "ULL; ++i) {"
+                               "    for (size_t i = 0; i < " ++ cCastSz rlen ++ "; ++i) {"
                              ]
                           ++ evalBody
                           ++ [ "      acc += v;",
@@ -718,7 +769,6 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                                "  }"
                              ]
                 | allowReassoc mf ->
-                    -- Deterministic fused block + explicit 8-way unrolled SIMD + pairwise tree reduction (0 scratch!)
                     let emitLane indent idxExpr accName =
                           [indent ++ "{"]
                             ++ emitBlockValC mf dt ty (indent ++ "  ") (argAt idxExpr) "v" blk
@@ -735,62 +785,68 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                                 ++ [ "        p" ++ show lane ++ " += v;", "      }" ]
                             | lane <- [0 :: Int .. 6]
                             ]
+                        bodyLines =
+                          argDecls
+                            ++ scalarHoists
+                            ++ [ "    const size_t LEN = " ++ cCastSz rlen ++ ";",
+                                 "    if (LEN == 0ULL) { (" ++ dst ++ ")[0] = " ++ zero ++ "; } else {",
+                                 "    const size_t BLK = 1024ULL;",
+                                 "    size_t nblocks = (LEN + BLK - 1ULL) / BLK;",
+                                 "    " ++ ty ++ " stack_buf[256];",
+                                 "    " ++ ty ++ "* partials = (nblocks <= 256ULL) ? stack_buf : (" ++ ty ++ "*)malloc(nblocks * sizeof(" ++ ty ++ "));",
+                                 "    #pragma omp parallel for schedule(static) if(nblocks >= 16ULL)",
+                                 "    for (size_t b = 0; b < nblocks; ++b) {",
+                                 "      size_t off = b * BLK;",
+                                 "      size_t bend = (off + BLK < LEN) ? (off + BLK) : LEN;",
+                                 "      " ++ ty ++ " p0 = " ++ zero ++ ", p1 = " ++ zero ++ ", p2 = " ++ zero ++ ", p3 = " ++ zero ++ ";",
+                                 "      " ++ ty ++ " p4 = " ++ zero ++ ", p5 = " ++ zero ++ ", p6 = " ++ zero ++ ", p7 = " ++ zero ++ ";",
+                                 "      size_t i = off;",
+                                 "      for (; i + 8ULL <= bend; i += 8ULL) {"
+                               ]
+                            ++ unrolled8
+                            ++ ["      }"]
+                            ++ tailLanes
+                            ++ [ "      partials[b] = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));",
+                                 "    }",
+                                 "    size_t count = nblocks;",
+                                 "    while (count > 1ULL) {",
+                                 "      size_t pairs = count / 2ULL;",
+                                 "      for (size_t p = 0; p < pairs; ++p) {",
+                                 "        partials[p] = partials[2ULL * p] + partials[2ULL * p + 1ULL];",
+                                 "      }",
+                                 "      if (count & 1ULL) { partials[pairs] = partials[count - 1ULL]; count = pairs + 1ULL; } else { count = pairs; }",
+                                 "    }",
+                                 "    (" ++ dst ++ ")[0] = partials[0];",
+                                 "    if (partials != stack_buf) free(partials);",
+                                 "    }"
+                               ]
                      in ["  { /* %" ++ nidStr ++ " fused sum_all (deterministic pairwise) */"]
-                          ++ argDecls
-                          ++ scalarHoists
-                          ++ [ "    const size_t LEN = (size_t)" ++ show rlen ++ "ULL;",
-                               "    const size_t BLK = 1024ULL;",
-                               "    size_t nblocks = (LEN + BLK - 1ULL) / BLK;",
-                               "    " ++ ty ++ " stack_buf[256];",
-                               "    " ++ ty ++ "* partials = (nblocks <= 256ULL) ? stack_buf : (" ++ ty ++ "*)malloc(nblocks * sizeof(" ++ ty ++ "));",
-                               "    #pragma omp parallel for schedule(static) if(nblocks >= 16ULL)",
-                               "    for (size_t b = 0; b < nblocks; ++b) {",
-                               "      size_t off = b * BLK;",
-                               "      size_t bend = (off + BLK < LEN) ? (off + BLK) : LEN;",
-                               "      " ++ ty ++ " p0 = " ++ zero ++ ", p1 = " ++ zero ++ ", p2 = " ++ zero ++ ", p3 = " ++ zero ++ ";",
-                               "      " ++ ty ++ " p4 = " ++ zero ++ ", p5 = " ++ zero ++ ", p6 = " ++ zero ++ ", p7 = " ++ zero ++ ";",
-                               "      size_t i = off;",
-                               "      for (; i + 8ULL <= bend; i += 8ULL) {"
-                             ]
-                          ++ unrolled8
-                          ++ ["      }"]
-                          ++ tailLanes
-                          ++ [ "      partials[b] = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));",
-                               "    }",
-                               "    size_t count = nblocks;",
-                               "    while (count > 1ULL) {",
-                               "      size_t pairs = count / 2ULL;",
-                               "      for (size_t p = 0; p < pairs; ++p) {",
-                               "        partials[p] = partials[2ULL * p] + partials[2ULL * p + 1ULL];",
-                               "      }",
-                               "      if (count & 1ULL) { partials[pairs] = partials[count - 1ULL]; count = pairs + 1ULL; } else { count = pairs; }",
-                               "    }",
-                               "    (" ++ dst ++ ")[0] = partials[0];",
-                               "    if (partials != stack_buf) free(partials);",
-                               "  }"
-                             ]
+                          ++ bodyLines
+                          ++ ["  }"]
                 | otherwise ->
                     let evalBody = emitBlockValC mf dt ty "      " (argAt "i") "v" blk
                      in ["  { /* %" ++ nidStr ++ " fused sum_all (strict sequential) */"]
                           ++ argDecls
-                          ++ scalarHoists
                           ++ [ "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                               "    for (size_t i = 0; i < (size_t)" ++ show rlen ++ "ULL; ++i) {"
+                               "    if (" ++ cSz rlen ++ " > 0ULL) {"
+                             ]
+                          ++ scalarHoists
+                          ++ [ "    for (size_t i = 0; i < " ++ cCastSz rlen ++ "; ++i) {"
                              ]
                           ++ evalBody
                           ++ [ "      acc += v;",
+                               "    }",
                                "    }",
                                "    (" ++ dst ++ ")[0] = acc;",
                                "  }"
                              ]
               _ ->
-                -- RedMax / RedMin full reduction
                 let evalInit = emitBlockValC mf dt ty "      " (argAt "off") "acc" blk
                     evalStep = emitBlockValC mf dt ty "        " (argAt "i") "v" blk
                  in ["  { /* %" ++ nidStr ++ " fused extremum_all */"]
                       ++ argDecls
                       ++ scalarHoists
-                      ++ [ "    const size_t LEN = (size_t)" ++ show rlen ++ "ULL;",
+                      ++ [ "    const size_t LEN = " ++ cCastSz rlen ++ ";",
                            "    const size_t BLK = 1024ULL;",
                            "    size_t nblocks = (LEN + BLK - 1ULL) / BLK;",
                            "    " ++ ty ++ " stack_buf[256];",
@@ -822,14 +878,19 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                            "  }"
                          ]
             else
-              -- Axis reduction (sz > 1): canonical idx = r + rlen * o
+              -- Axis reduction (sz != 1): canonical idx = r + rlen * o
               let ompOuter =
-                    if sz * rlen >= 16384 && sz >= 4
-                      then "    #pragma omp parallel for schedule(static)"
-                      else ""
+                    case (sdAsConst sz, sdAsConst rlen) of
+                      (Just cSzI, Just cRlI) ->
+                        if cSzI * cRlI >= 16384 && cSzI >= 4
+                          then "    #pragma omp parallel for schedule(static)"
+                          else ""
+                      _ ->
+                        "    #pragma omp parallel for schedule(static) if(" ++ cSz (sz * rlen) ++ " >= 16384ULL && " ++ cSz sz ++ " >= 4ULL)"
+                  rlenE = cCastSz rlen
                   innerLines = case rop of
                     RedSum
-                      | dt /= I64 && allowReassoc mf && rlen >= 16 ->
+                      | dt /= I64 && allowReassoc mf && rlenHint >= 16 ->
                           let emitAxisLane indent idxExpr accName =
                                 [indent ++ "{"]
                                   ++ emitBlockValC mf dt ty (indent ++ "  ") (argAt idxExpr) "v" blk
@@ -841,7 +902,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                                   ]
                               tailAxisLanes =
                                 concat
-                                  [ [ "      if (r + " ++ show lane ++ "ULL < (size_t)" ++ show rlen ++ "ULL) {" ]
+                                  [ [ "      if (r + " ++ show lane ++ "ULL < " ++ rlenE ++ ") {" ]
                                       ++ emitBlockValC mf dt ty "        " (argAt ("(base + r + " ++ show lane ++ "ULL)")) "v" blk
                                       ++ [ "        p" ++ show lane ++ " += v;", "      }" ]
                                   | lane <- [0 :: Int .. 6]
@@ -849,7 +910,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                            in [ "      " ++ ty ++ " p0 = " ++ zero ++ ", p1 = " ++ zero ++ ", p2 = " ++ zero ++ ", p3 = " ++ zero ++ ";",
                                 "      " ++ ty ++ " p4 = " ++ zero ++ ", p5 = " ++ zero ++ ", p6 = " ++ zero ++ ", p7 = " ++ zero ++ ";",
                                 "      size_t r = 0;",
-                                "      for (; r + 8ULL <= (size_t)" ++ show rlen ++ "ULL; r += 8ULL) {"
+                                "      for (; r + 8ULL <= " ++ rlenE ++ "; r += 8ULL) {"
                               ]
                                 ++ unrolledAxis8
                                 ++ ["      }"]
@@ -858,7 +919,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                       | otherwise ->
                           let evalBody = emitBlockValC mf dt ty "        " (argAt "idx") "v" blk
                            in [ "      " ++ ty ++ " acc = " ++ zero ++ ";",
-                                "      for (size_t r = 0; r < (size_t)" ++ show rlen ++ "ULL; ++r) {",
+                                "      for (size_t r = 0; r < " ++ rlenE ++ "; ++r) {",
                                 "        const size_t idx = base + r;"
                               ]
                                 ++ evalBody
@@ -871,7 +932,7 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                           evalRest = emitBlockValC mf dt ty "        " (argAt "idx") "v" blk
                        in evalFirst
                             ++ [ "      " ++ ty ++ " acc = v0;",
-                                 "      for (size_t r = 1; r < (size_t)" ++ show rlen ++ "ULL; ++r) {",
+                                 "      for (size_t r = 1; r < " ++ rlenE ++ "; ++r) {",
                                  "        const size_t idx = base + r;"
                                ]
                             ++ evalRest
@@ -879,20 +940,40 @@ emitMapReduceCPU mf dt ty nodePtr dst nidStr sz xs blk rop rlen
                                  "      }",
                                  "      dst[o] = acc;"
                                ]
-               in ["  { /* %" ++ nidStr ++ " fused reduce_axis */"]
-                    ++ argDecls
-                    ++ ["    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"]
-                    ++ scalarHoists
-                    ++ [ ompOuter,
-                         "    for (size_t o = 0; o < (size_t)" ++ show sz ++ "ULL; ++o) {",
-                         "      const size_t base = o * (size_t)" ++ show rlen ++ "ULL;"
-                       ]
-                    ++ innerLines
-                    ++ [ "    }",
-                         "  }"
-                       ]
+                  blockBody =
+                    [ "  { /* %" ++ nidStr ++ " fused reduce_axis */",
+                      "    " ++ ty ++ "* restrict dst = " ++ dst ++ ";"
+                    ]
+                      ++ argDecls
+                      ++ [ "    if (" ++ cSz sz ++ " > 0ULL) {"
+                         ]
+                      ++ ( if sdIsPos rlen
+                             then
+                               scalarHoists
+                                 ++ [ ompOuter,
+                                      "    for (size_t o = 0; o < " ++ cCastSz sz ++ "; ++o) {",
+                                      "      const size_t base = o * " ++ rlenE ++ ";"
+                                    ]
+                                 ++ innerLines
+                                 ++ ["    }"]
+                             else
+                               [ "    if (" ++ cSz rlen ++ " == 0ULL) {",
+                                 "      memset(dst, 0, " ++ cCastSz sz ++ " * sizeof(" ++ ty ++ "));",
+                                 "    } else {"
+                               ]
+                                 ++ scalarHoists
+                                 ++ [ ompOuter,
+                                      "    for (size_t o = 0; o < " ++ cCastSz sz ++ "; ++o) {",
+                                      "      const size_t base = o * " ++ rlenE ++ ";"
+                                    ]
+                                 ++ innerLines
+                                 ++ ["    }", "    }"]
+                         )
+                      ++ ["    }", "  }"]
+               in blockBody
 
 emitContractCPU ::
+  IM.IntMap Int ->
   MathFlags ->
   DType ->
   String ->
@@ -901,20 +982,20 @@ emitContractCPU ::
   String ->
   ContractSpec ->
   [String]
-emitContractCPU mf dt ty nodePtr dst nidStr cs
-  | batch == 0 || m == 0 || n' == 0 = []
-  | k == 0 =
+emitContractCPU hints mf dt ty nodePtr dst nidStr cs
+  | sdIsZero batch || sdIsZero m || sdIsZero n' = []
+  | sdIsZero k =
       case ctC cs of
         Nothing ->
           [ "  { /* %" ++ nidStr ++ " zero-k gemm */",
-            "    memset(" ++ dst ++ ", 0, (size_t)" ++ show (batch * m * n') ++ "ULL * sizeof(" ++ ty ++ "));",
+            "    if (" ++ cSz (batch * m * n') ++ " > 0ULL) memset(" ++ dst ++ ", 0, " ++ cCastSz (batch * m * n') ++ " * sizeof(" ++ ty ++ "));",
             "  }"
           ]
         Just (ViewRef cId cLay) ->
           [ "  { /* %" ++ nidStr ++ " zero-k gemm with accum */",
             "    const " ++ ty ++ "* restrict Csrc = " ++ ptrWithOffset (nodePtr cId) (layOffset cLay) ++ ";",
             "    " ++ ty ++ "* restrict Cdst = " ++ dst ++ ";",
-            "    for (size_t i = 0; i < (size_t)" ++ show (batch * m * n') ++ "ULL; ++i) {",
+            "    for (size_t i = 0; i < " ++ cCastSz (batch * m * n') ++ "; ++i) {",
             "      Cdst[i] = " ++ cLiteral dt (ctBeta cs) ++ " * Csrc[i];",
             "    }",
             "  }"
@@ -934,15 +1015,15 @@ emitContractCPU mf dt ty nodePtr dst nidStr cs
           prepC = case ctC cs of
             Nothing -> []
             Just (ViewRef cId cLay)
-              | nodePtr cId == dst && layOffset cLay == 0 -> []
+              | nodePtr cId == dst && sdIsZero (layOffset cLay) -> []
               | otherwise ->
                   [ "    memcpy("
                       ++ dst
                       ++ ", "
                       ++ ptrWithOffset (nodePtr cId) (layOffset cLay)
-                      ++ ", (size_t)"
-                      ++ show totalElems
-                      ++ "ULL * sizeof("
+                      ++ ", "
+                      ++ cCastSz totalElems
+                      ++ " * sizeof("
                       ++ ty
                       ++ "));"
                   ]
@@ -950,26 +1031,30 @@ emitContractCPU mf dt ty nodePtr dst nidStr cs
           betaStr = case ctC cs of
             Nothing -> cZeroLit dt
             Just _ -> cLiteral dt (ctBeta cs)
-          flops = (fromIntegral m :: Integer) * fromIntegral k * fromIntegral n'
-          useBlas = dt /= I64 && flops >= 2048
+          mH = fromIntegral (evalSymDimHint hints defaultDimHint m) :: Integer
+          kH = fromIntegral (evalSymDimHint hints defaultDimHint k) :: Integer
+          nH = fromIntegral (evalSymDimHint hints defaultDimHint n') :: Integer
+          flops = mH * kH * nH
+          isStaticAll = sdAsConst m /= Nothing && sdAsConst k /= Nothing && sdAsConst n' /= Nothing
+          useBlas = dt /= I64 && (not isStaticAll || flops >= 2048)
           blasFn = case dt of
             F32 -> "cblas_sgemm"
             F64 -> "cblas_dgemm"
             I64 -> error "unreachable: BLAS not used for I64"
           cTa = if ta then "CblasTrans" else "CblasNoTrans"
           cTb = if tb then "CblasTrans" else "CblasNoTrans"
-          ldc = m
+          ldc = sdMax1 m
           aElem =
             if ta
-              then "Ab[p + (size_t)" ++ show lda ++ "ULL * i]"
-              else "Ab[i + (size_t)" ++ show lda ++ "ULL * p]"
+              then "Ab[p + " ++ cCastSz lda ++ " * i]"
+              else "Ab[i + " ++ cCastSz lda ++ " * p]"
           bElem =
             if tb
-              then "Bb[j + (size_t)" ++ show ldb ++ "ULL * p]"
-              else "Bb[p + (size_t)" ++ show ldb ++ "ULL * j]"
+              then "Bb[j + " ++ cCastSz ldb ++ " * p]"
+              else "Bb[p + " ++ cCastSz ldb ++ " * j]"
           ompInline =
-            if batch > 1
-              then "    #pragma omp parallel for schedule(static)"
+            if not (sdIsOne batch)
+              then "    #pragma omp parallel for schedule(static) if(" ++ cSz batch ++ " >= 2ULL)"
               else
                 if flops >= 65536
                   then "    #pragma omp parallel for schedule(static)"
@@ -983,119 +1068,139 @@ emitContractCPU mf dt ty nodePtr dst nidStr cs
               then "acc"
               else "(" ++ alphaStr ++ " * acc)"
           writeElem = case ctC cs of
-            Nothing -> "Cb[i + (size_t)" ++ show m ++ "ULL * j] = " ++ scaledAcc ++ ";"
+            Nothing -> "Cb[i + " ++ cCastSz m ++ " * j] = " ++ scaledAcc ++ ";"
             Just _ ->
               let betaTerm =
                     if isOneLit (ctBeta cs)
-                      then "Cb[i + (size_t)" ++ show m ++ "ULL * j]"
-                      else "(" ++ betaStr ++ " * Cb[i + (size_t)" ++ show m ++ "ULL * j])"
-               in "Cb[i + (size_t)" ++ show m ++ "ULL * j] = " ++ scaledAcc ++ " + " ++ betaTerm ++ ";"
-       in if useBlas
-            then
-              if batch == 1
-                then
-                  ["  { /* %" ++ nidStr ++ " gemm */"]
-                    ++ prepC
-                    ++ [ "    "
-                           ++ blasFn
-                           ++ "(CblasColMajor, "
-                           ++ cTa
-                           ++ ", "
-                           ++ cTb
-                           ++ ", "
-                           ++ show m
-                           ++ ", "
-                           ++ show n'
-                           ++ ", "
-                           ++ show k
-                           ++ ", "
-                           ++ alphaStr
-                           ++ ", "
-                           ++ aBase
-                           ++ ", "
-                           ++ show lda
-                           ++ ", "
-                           ++ bBase
-                           ++ ", "
-                           ++ show ldb
-                           ++ ", "
-                           ++ betaStr
-                           ++ ", "
-                           ++ dst
-                           ++ ", "
-                           ++ show ldc
-                           ++ ");",
-                         "  }"
-                       ]
-                else
-                  ["  { /* %" ++ nidStr ++ " batched gemm */"]
-                    ++ prepC
-                    ++ [ "    #pragma omp parallel for schedule(static) if(" ++ show batch ++ " >= 2)",
-                         "    for (size_t b = 0; b < (size_t)" ++ show batch ++ "ULL; ++b) {",
-                         "      "
-                           ++ blasFn
-                           ++ "(CblasColMajor, "
-                           ++ cTa
-                           ++ ", "
-                           ++ cTb
-                           ++ ", "
-                           ++ show m
-                           ++ ", "
-                           ++ show n'
-                           ++ ", "
-                           ++ show k
-                           ++ ", "
-                           ++ alphaStr
-                           ++ ", "
-                           ++ aBase
-                           ++ " + b * (size_t)"
-                           ++ show strideA
-                           ++ "ULL, "
-                           ++ show lda
-                           ++ ", "
-                           ++ bBase
-                           ++ " + b * (size_t)"
-                           ++ show strideB
-                           ++ "ULL, "
-                           ++ show ldb
-                           ++ ", "
-                           ++ betaStr
-                           ++ ", "
-                           ++ dst
-                           ++ " + b * (size_t)"
-                           ++ show (m * n')
-                           ++ "ULL, "
-                           ++ show ldc
-                           ++ ");",
-                         "    }",
-                         "  }"
-                       ]
-            else
-              ["  { /* %" ++ nidStr ++ " inline gemm */"]
-                ++ prepC
-                ++ [ "    const " ++ ty ++ "* restrict A = " ++ aBase ++ ";",
-                     "    const " ++ ty ++ "* restrict B = " ++ bBase ++ ";",
-                     "    " ++ ty ++ "* restrict C = " ++ dst ++ ";",
-                     if batch > 1 then ompInline else "",
-                     "    for (size_t b = 0; b < (size_t)" ++ show batch ++ "ULL; ++b) {",
-                     "      const " ++ ty ++ "* restrict Ab = A + b * (size_t)" ++ show strideA ++ "ULL;",
-                     "      const " ++ ty ++ "* restrict Bb = B + b * (size_t)" ++ show strideB ++ "ULL;",
-                     "      " ++ ty ++ "* restrict Cb = C + b * (size_t)" ++ show (m * n') ++ "ULL;",
-                     if batch == 1 then ompInline else "",
-                     "      for (size_t j = 0; j < (size_t)" ++ show n' ++ "ULL; ++j) {",
-                     "        for (size_t i = 0; i < (size_t)" ++ show m ++ "ULL; ++i) {",
-                     "          " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";"
-                   ]
-                ++ gemmReducePragma
-                ++ [ "          for (size_t p = 0; p < (size_t)" ++ show k ++ "ULL; ++p) {",
-                     "            acc += " ++ aElem ++ " * " ++ bElem ++ ";",
-                     "          }",
-                     "          " ++ writeElem,
-                     "        }",
-                     "      }",
-                     "    }",
-                     "  }"
-                   ]
+                      then "Cb[i + " ++ cCastSz m ++ " * j]"
+                      else "(" ++ betaStr ++ " * Cb[i + " ++ cCastSz m ++ " * j])"
+               in "Cb[i + " ++ cCastSz m ++ " * j] = " ++ scaledAcc ++ " + " ++ betaTerm ++ ";"
+          coreBody =
+            if useBlas
+              then
+                if sdIsOne batch
+                  then
+                    prepC
+                      ++ [ "    "
+                             ++ blasFn
+                             ++ "(CblasColMajor, "
+                             ++ cTa
+                             ++ ", "
+                             ++ cTb
+                             ++ ", "
+                             ++ cBlasInt m
+                             ++ ", "
+                             ++ cBlasInt n'
+                             ++ ", "
+                             ++ cBlasInt k
+                             ++ ", "
+                             ++ alphaStr
+                             ++ ", "
+                             ++ aBase
+                             ++ ", "
+                             ++ cBlasInt lda
+                             ++ ", "
+                             ++ bBase
+                             ++ ", "
+                             ++ cBlasInt ldb
+                             ++ ", "
+                             ++ betaStr
+                             ++ ", "
+                             ++ dst
+                             ++ ", "
+                             ++ cBlasInt ldc
+                             ++ ");"
+                         ]
+                  else
+                    prepC
+                      ++ [ "    #pragma omp parallel for schedule(static) if(" ++ cSz batch ++ " >= 2ULL)",
+                           "    for (size_t b = 0; b < " ++ cCastSz batch ++ "; ++b) {",
+                           "      "
+                             ++ blasFn
+                             ++ "(CblasColMajor, "
+                             ++ cTa
+                             ++ ", "
+                             ++ cTb
+                             ++ ", "
+                             ++ cBlasInt m
+                             ++ ", "
+                             ++ cBlasInt n'
+                             ++ ", "
+                             ++ cBlasInt k
+                             ++ ", "
+                             ++ alphaStr
+                             ++ ", "
+                             ++ aBase
+                             ++ " + b * "
+                             ++ cCastSz strideA
+                             ++ ", "
+                             ++ cBlasInt lda
+                             ++ ", "
+                             ++ bBase
+                             ++ " + b * "
+                             ++ cCastSz strideB
+                             ++ ", "
+                             ++ cBlasInt ldb
+                             ++ ", "
+                             ++ betaStr
+                             ++ ", "
+                             ++ dst
+                             ++ " + b * "
+                             ++ cCastSz (m * n')
+                             ++ ", "
+                             ++ cBlasInt ldc
+                             ++ ");",
+                           "    }"
+                         ]
+              else
+                prepC
+                  ++ [ "    const " ++ ty ++ "* restrict A = " ++ aBase ++ ";",
+                       "    const " ++ ty ++ "* restrict B = " ++ bBase ++ ";",
+                       "    " ++ ty ++ "* restrict C = " ++ dst ++ ";",
+                       if not (sdIsOne batch) then ompInline else "",
+                       "    for (size_t b = 0; b < " ++ cCastSz batch ++ "; ++b) {",
+                       "      const " ++ ty ++ "* restrict Ab = A + b * " ++ cCastSz strideA ++ ";",
+                       "      const " ++ ty ++ "* restrict Bb = B + b * " ++ cCastSz strideB ++ ";",
+                       "      " ++ ty ++ "* restrict Cb = C + b * " ++ cCastSz (m * n') ++ ";",
+                       if sdIsOne batch then ompInline else "",
+                       "      for (size_t j = 0; j < " ++ cCastSz n' ++ "; ++j) {",
+                       "        for (size_t i = 0; i < " ++ cCastSz m ++ "; ++i) {",
+                       "          " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";"
+                     ]
+                  ++ gemmReducePragma
+                  ++ [ "          for (size_t p = 0; p < " ++ cCastSz k ++ "; ++p) {",
+                       "            acc += " ++ aElem ++ " * " ++ bElem ++ ";",
+                       "          }",
+                       "          " ++ writeElem,
+                       "        }",
+                       "      }",
+                       "    }"
+                     ]
+          guardedK =
+            if sdIsPos k
+              then coreBody
+              else
+                ( case ctC cs of
+                    Nothing ->
+                      [ "    if (" ++ cSz k ++ " == 0ULL) {",
+                        "      memset(" ++ dst ++ ", 0, " ++ cCastSz totalElems ++ " * sizeof(" ++ ty ++ "));",
+                        "    } else {"
+                      ]
+                    Just (ViewRef cId cLay) ->
+                      [ "    if (" ++ cSz k ++ " == 0ULL) {",
+                        "      const " ++ ty ++ "* restrict Csrc = " ++ ptrWithOffset (nodePtr cId) (layOffset cLay) ++ ";",
+                        "      " ++ ty ++ "* restrict Cdst = " ++ dst ++ ";",
+                        "      for (size_t i = 0; i < " ++ cCastSz totalElems ++ "; ++i) { Cdst[i] = " ++ betaStr ++ " * Csrc[i]; }",
+                        "    } else {"
+                      ]
+                )
+                  ++ coreBody
+                  ++ ["    }"]
+          guardedOut =
+            if sdIsPos totalElems
+              then guardedK
+              else ["    if (" ++ cSz totalElems ++ " > 0ULL) {"] ++ guardedK ++ ["    }"]
+       in ["  { /* %" ++ nidStr ++ " gemm */"] ++ guardedOut ++ ["  }"]
   where
     batch = ctBatch cs
     m = ctM cs
@@ -1108,62 +1213,57 @@ emitScatterCPU ::
   (NodeId -> String) ->
   String ->
   String ->
-  Int ->
+  SymDim ->
   ScalarLit ->
   [ScatterPiece] ->
   [String]
 emitScatterCPU dt ty nodePtr dst nidStr sz bg ps
-  | sz == 0 = []
+  | sdIsZero sz = []
   | otherwise =
-      let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+      let covered = sum [symLayoutSize (spDstLayout p) | p <- ps]
           bgStmts
-            | covered >= sz = []
+            | sdGe covered sz = []
             | isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg) =
-                [ "    memset(dst, 0, (size_t)" ++ show sz ++ "ULL * sizeof(" ++ ty ++ "));"
+                [ "    if (" ++ cSz sz ++ " > 0ULL) memset(dst, 0, " ++ cCastSz sz ++ " * sizeof(" ++ ty ++ "));"
                 ]
             | otherwise =
-                let pragma =
-                      if sz >= 65536
-                        then "    #pragma omp parallel for simd schedule(static)"
-                        else "    #pragma omp simd"
+                let pragma = ompParForSimd "    " sz 65536
                  in [ "    const " ++ ty ++ " bg_val = " ++ cLiteral dt bg ++ ";",
                       pragma,
-                      "    for (size_t i = 0; i < (size_t)" ++ show sz ++ "ULL; ++i) {",
+                      "    for (size_t i = 0; i < " ++ cCastSz sz ++ "; ++i) {",
                       "      dst[i] = bg_val;",
                       "    }"
                     ]
           pieceStmts = concatMap emitPiece (zip [0 :: Int ..] ps)
           emitPiece (pIdx, ScatterPiece (ViewRef srcId srcLay) dstLay) =
-            let pSz = layoutSize dstLay
-             in if pSz == 0
+            let pSz = symLayoutSize dstLay
+             in if sdIsZero pSz
                   then []
                   else
                     if isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay
                       then
-                        [ "    memcpy("
-                            ++ ptrWithOffset "dst" (layOffset dstLay)
-                            ++ ", "
-                            ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
-                            ++ ", (size_t)"
-                            ++ show pSz
-                            ++ "ULL * sizeof("
-                            ++ ty
-                            ++ "));"
-                        ]
+                        let cpy =
+                              "memcpy("
+                                ++ ptrWithOffset "dst" (layOffset dstLay)
+                                ++ ", "
+                                ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
+                                ++ ", "
+                                ++ cCastSz pSz
+                                ++ " * sizeof("
+                                ++ ty
+                                ++ "));"
+                         in [if sdIsPos pSz then "    " ++ cpy else "    if (" ++ cSz pSz ++ " > 0ULL) " ++ cpy]
                       else
-                        let pragma =
-                              if pSz >= 65536
-                                then "      #pragma omp parallel for simd schedule(static)"
-                                else "      #pragma omp simd"
+                        let pragma = ompParForSimd "      " pSz 65536
                             srcVar = "src_p" ++ show pIdx
                             srcElem =
                               if isScalarLayout srcLay
-                                then srcVar ++ "[" ++ show (layOffset srcLay) ++ "ULL]"
+                                then srcVar ++ "[" ++ cSz (layOffset srcLay) ++ "]"
                                 else srcVar ++ "[" ++ emitLayoutIndexC "i" srcLay ++ "]"
-                         in [ "    {",
+                         in [ "    if (" ++ cSz pSz ++ " > 0ULL) {",
                               "      const " ++ ty ++ "* restrict " ++ srcVar ++ " = " ++ nodePtr srcId ++ ";",
                               pragma,
-                              "      for (size_t i = 0; i < (size_t)" ++ show pSz ++ "ULL; ++i) {",
+                              "      for (size_t i = 0; i < " ++ cCastSz pSz ++ "; ++i) {",
                               "        dst[" ++ emitLayoutIndexC "i" dstLay ++ "] = " ++ srcElem ++ ";",
                               "      }",
                               "    }"
@@ -1181,11 +1281,22 @@ withScratchPtrs [] cont = cont []
 withScratchPtrs (v : vs) cont =
   VSM.unsafeWith v $ \p -> withScratchPtrs vs (\ps -> cont (castPtr p : ps))
 
+ensureScratchVecs :: (Storable e) => [Int] -> [VSM.IOVector e] -> IO ([VSM.IOVector e], Bool)
+ensureScratchVecs reqSzs curVecs = do
+  pairs <- forM (zip reqSzs curVecs) $ \(req, v) ->
+    let cur = VSM.length v
+     in if req <= cur
+          then return (v, False)
+          else do
+            v' <- VSM.new (max req (cur + max 64 (cur `quot` 2)))
+            return (v', True)
+  return (map fst pairs, any snd pairs)
+
 instance Backend CPU where
   type NativeRepr CPU = S
   data BackendState CPU e = CPUBackendState
     { cpuKernel :: !RawKernelFn,
-      cpuScratch :: !(MVar [VSM.IOVector e]),
+      cpuScratch :: !(MVar (IORef [VSM.IOVector e])),
       cpuConsts :: ![ConstVec]
     }
 
@@ -1200,7 +1311,8 @@ instance Backend CPU where
     let srcC = emitCGraphWith compileCfg optG mp
     fn <- compileAndLoadC jitCfg srcC
     scratches <- mapM VSM.new (mpSlotSizes mp)
-    scratchLock <- newMVar scratches
+    scratchRef <- newIORef scratches
+    scratchLock <- newMVar scratchRef
     return
       ( srcC,
         CPUBackendState
@@ -1212,14 +1324,16 @@ instance Backend CPU where
 
   backendCloneState _ mp _ st = do
     scratches <- mapM VSM.new (mpSlotSizes mp)
-    scratchLock <- newMVar scratches
+    scratchRef <- newIORef scratches
+    scratchLock <- newMVar scratchRef
     return st {cpuScratch = scratchLock}
 
-  backendCreateNative = create
+  backendCreateNative = createDyn
 
-  backendRunNativeInto _ plan inputs mutOuts =
+  backendRunNativeInto _ plan explicitDims inputs mutOuts =
     withMutHostPtrs mutOuts $ \lenPtrs -> do
-      let expectedSzs = planOutputSizes plan
+      (dimEnv, _) <- resolveHostInputs "Data.Tensor.Compiler.CPU.runInto" (planGraph plan) explicitDims inputs
+      let expectedSzs = [product (map (evalSymDim dimEnv) sds) | sds <- planOutputShapes plan]
       unless (length lenPtrs == length expectedSzs) $
         error $
           "Data.Tensor.Compiler.CPU.runInto: output count mismatch (expected "
@@ -1237,10 +1351,12 @@ instance Backend CPU where
               ++ ", got "
               ++ show actual
               ++ ")"
-      backendRunHostIntoPtrs (planGraph plan) expectedSzs (planBackendState plan) inputs (map snd lenPtrs)
+      backendRunHostIntoPtrs (planGraph plan) (planMemoryPlan plan) (planOutputShapes plan) (planBackendState plan) explicitDims inputs (map snd lenPtrs)
 
-  backendRunHostIntoPtrs g outSzs st inputs (outPtrs :: [Ptr e]) = do
-    validateHostInputs "Data.Tensor.Compiler.CPU.runHostNIntoPtrs" g inputs
+  backendRunHostIntoPtrs g mp outShapeExprs st explicitDims inputs (outPtrs :: [Ptr e]) = do
+    (dimEnv, dimValues) <- resolveHostInputs "Data.Tensor.Compiler.CPU.runHostNIntoPtrs" g explicitDims inputs
+    let outSzs = [product (map (evalSymDim dimEnv) sds) | sds <- outShapeExprs]
+        reqScratchSzs = evalMemoryPlanSlots dimEnv mp
     unless (length outPtrs == length outSzs) $
       error $
         "Data.Tensor.Compiler.CPU.runHostNIntoPtrs: output pointer count mismatch (expected "
@@ -1251,7 +1367,10 @@ instance Backend CPU where
     let elemBytes = dtypeBytes (gDType g)
         outRaws = map castPtr outPtrs
         outBytesList = map (* elemBytes) outSzs
-    withMVar (cpuScratch st) $ \scratches ->
+    withMVar (cpuScratch st) $ \scratchRef -> do
+      curScratches <- readIORef scratchRef
+      (scratches, grew) <- ensureScratchVecs reqScratchSzs curScratches
+      when grew (writeIORef scratchRef scratches)
       withInputPtrs inputs $ \inPtrs -> do
         forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(outIdx, outRaw, outBytes) -> do
           forM_ (zip [0 :: Int ..] (zip inPtrs inputs)) $ \(slot, (inPtr, inp)) ->
@@ -1271,13 +1390,14 @@ instance Backend CPU where
                   ++ " overlaps output buffer "
                   ++ show otherIdx
                   ++ " (aliasing between distinct outputs is disallowed)"
-        withConstPtrs (cpuConsts st) $ \cPtrs ->
-          withScratchPtrs scratches $ \sPtrs ->
-            withPtrArrayOrNull inPtrs $ \inArr ->
-              withPtrArrayOrNull cPtrs $ \cArr ->
-                withPtrArrayOrNull sPtrs $ \sArr ->
-                  withPtrArrayOrNull outRaws $ \outArr ->
-                    cpuKernel st inArr cArr sArr outArr
+        withDimArrayOrNull dimValues $ \dimArr ->
+          withConstPtrs (cpuConsts st) $ \cPtrs ->
+            withScratchPtrs scratches $ \sPtrs ->
+              withPtrArrayOrNull inPtrs $ \inArr ->
+                withPtrArrayOrNull cPtrs $ \cArr ->
+                  withPtrArrayOrNull sPtrs $ \sArr ->
+                    withPtrArrayOrNull outRaws $ \outArr ->
+                      cpuKernel st dimArr inArr cArr sArr outArr
 
 compileRaw ::
   forall ins t.

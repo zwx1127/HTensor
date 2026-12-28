@@ -16,6 +16,7 @@ import Data.Tensor.Compiler.Common (Compilable (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
+import Data.Tensor.Compiler.SymDim
 
 prettyScalarLit :: ScalarLit -> String
 prettyScalarLit (LitF32 x) = show x ++ "f"
@@ -27,6 +28,7 @@ prettyScalar s = case s of
   SLit lit -> prettyScalarLit lit
   SArg i -> "a" ++ show i
   SLocal i -> "t" ++ show i
+  SDimVar (DimId k) -> "d" ++ show k
   SNeg a -> "(-" ++ prettyScalar a ++ ")"
   SAbs a -> "abs(" ++ prettyScalar a ++ ")"
   SSignum a -> "sign(" ++ prettyScalar a ++ ")"
@@ -62,16 +64,16 @@ prettyScalarBlock (ScalarBlock bs res) =
 prettyLayout :: IndexLayout -> String
 prettyLayout lay =
   let IndexLayout off ms = normalizeLayout lay
-      offStr = if off == 0 then "" else "+" ++ show off
+      offStr = if sdIsZero off then "" else "+" ++ show off
       modesStr = "(" ++ intercalate ", " [show d ++ ":" ++ show s | Mode d s <- ms] ++ ")"
    in offStr ++ modesStr
 
 prettyViewRef :: ViewRef -> String
 prettyViewRef (ViewRef nid lay) =
   let IndexLayout off ms = normalizeLayout lay
-   in case (off, ms) of
-        (0, []) -> "%" ++ show nid
-        (0, [Mode _ 1]) -> "%" ++ show nid
+   in case ms of
+        [] | sdIsZero off -> "%" ++ show nid
+        [Mode _ s] | sdIsZero off && sdIsOne s -> "%" ++ show nid
         _ -> "%" ++ show nid ++ "@" ++ prettyLayout lay
 
 prettyReduceOp :: ReduceOp -> String
@@ -101,7 +103,7 @@ prettyNodeOp op = case op of
       ++ prettyScalarBlock blk
       ++ ")"
   OpContract cs ->
-    let batchPrefix = if ctBatch cs > 1 then show (ctBatch cs) ++ "x" else ""
+    let batchPrefix = if not (sdIsOne (ctBatch cs)) then show (ctBatch cs) ++ "x" else ""
         dimsStr = "[" ++ batchPrefix ++ show (ctM cs) ++ "x" ++ show (ctK cs) ++ "x" ++ show (ctN cs) ++ "]"
         alphaStr = if isOneLit (ctAlpha cs) then "" else prettyScalarLit (ctAlpha cs) ++ "*"
         cStr = case ctC cs of
@@ -135,9 +137,14 @@ prettyGraph g =
   let outStr = case gOutputs g of
         [o] -> "output=%" ++ show o
         os -> "outputs=[" ++ intercalate ", " (map (\o -> "%" ++ show o) os) ++ "]"
+      dimsHeader =
+        if null (gDimParams g)
+          then ""
+          else ", sym_dims=[" ++ intercalate ", " ["d" ++ show (unDimId (dpId d)) ++ "=" ++ dpName d | d <- gDimParams g] ++ "]"
    in unlines $
         [ "Graph (dtype="
             ++ show (gDType g)
+            ++ dimsHeader
             ++ ", inputs="
             ++ show (gNumInputs g)
             ++ ", consts="

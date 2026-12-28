@@ -26,12 +26,12 @@ import qualified Data.IntMap.Strict as IM
 import Data.Kind (Type)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as Map
-import Data.Ord (comparing)
 import Data.Tensor.Compiler.Common ((:&) (..), SymbolicOutputs (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
+import Data.Tensor.Compiler.SymDim
 import Data.Tensor.Linear.Base (Scalar)
-import Data.Tensor.Shape (Shape)
+import Data.Tensor.Shape (TensorShape)
 import Data.Tensor.Symbolic.Internal
 import GHC.Generics (Generic (..), K1 (..), M1 (..), (:*:) (..))
 
@@ -73,6 +73,7 @@ flattenScalarBlock (ScalarBlock bs res) =
       SLit x -> return (SLit x)
       SArg i -> return (SArg i)
       SLocal k -> return (env IM.! k)
+      SDimVar d -> return (SDimVar d)
       SNeg a -> emitAtom env a >>= emitBinding . SNeg
       SAbs a -> emitAtom env a >>= emitBinding . SAbs
       SSignum a -> emitAtom env a >>= emitBinding . SSignum
@@ -133,7 +134,7 @@ diffScalarBlock dt nArgs blk =
       (initArgAdjs, initLocAdjs) = case rootAtom of
         SArg i -> (IM.singleton i dOutAdj, IM.empty)
         SLocal k -> (IM.empty, IM.singleton k dOutAdj)
-        SLit _ -> (IM.empty, IM.empty)
+        (SLit _; SDimVar _) -> (IM.empty, IM.empty)
         _ -> error "Data.Tensor.AD.diffScalarBlock: non-atomic root"
       (finalArgAdjs, _) =
         foldl' backStep (initArgAdjs, initLocAdjs) (reverse (zip [0 :: Int ..] flatBinds))
@@ -160,7 +161,7 @@ diffScalarBlock dt nArgs blk =
         Just adj@(Adjoint _ g) ->
           let outRef = SLocal k
            in case rhs of
-                (SLit _; SSignum _) -> st
+                (SLit _; SDimVar _; SSignum _) -> st
                 SArg i -> addTo (SArg i) adj st
                 SLocal j -> addTo (SLocal j) adj st
                 SNeg a -> addTo a (negAdj adj) st
@@ -249,6 +250,7 @@ scalarBlockToExp x (ScalarBlock bs res) =
       SArg 0 -> x
       SArg i -> EVar i
       SLocal k -> env IM.! k
+      SDimVar (DimId k) -> EDimVar ("d" ++ show k) 1
       SNeg a -> ENeg (go env a)
       SAbs a -> EAbs (go env a)
       SSignum a -> ESignum (go env a)
@@ -279,8 +281,8 @@ data ADState = ADState
   { adDType :: !DType,
     adNextId :: !NodeId,
     adNodesRev :: ![IRNode],
-    adNodeDims :: !(IntMap [Int]),
-    adCse :: !(Map.Map (NodeOp, [Int]) NodeId),
+    adNodeDims :: !(IntMap [SymDim]),
+    adCse :: !(Map.Map (NodeOp, [SymDim]) NodeId),
     adAdjs :: !(IntMap NodeId)
   }
 
@@ -297,7 +299,7 @@ initADState g =
           adAdjs = IM.empty
         }
 
-adEmit :: [Int] -> NodeOp -> State ADState NodeId
+adEmit :: [SymDim] -> NodeOp -> State ADState NodeId
 adEmit dims op = do
   st <- get
   let sz = product dims
@@ -315,10 +317,10 @@ adEmit dims op = do
           }
       return nid
 
-adDimsOf :: NodeId -> State ADState [Int]
+adDimsOf :: NodeId -> State ADState [SymDim]
 adDimsOf nid = gets (\st -> adNodeDims st IM.! nid)
 
-adZeroTensor :: [Int] -> State ADState NodeId
+adZeroTensor :: [SymDim] -> State ADState NodeId
 adZeroTensor dims = do
   dt <- gets adDType
   adEmit dims (OpMapReduce [] (scalarBlock (SLit (litZero dt))) Nothing)
@@ -340,16 +342,25 @@ adAccum target contrib = do
 -- | Exact algebraic adjoint (pullback) of an 'IndexLayout' view morphism.
 -- Handles identity, reshape, scalar/row/col/N-D broadcast, transpose, N-D permute,
 -- reduceAxisLayout, and injective non-surjective / offset views (sliceAxis, slice2D,
--- row/rowAt, column/columnAt, diagonal, trace) and any composition thereof in one unified rule.
-pullbackLayoutInto :: NodeId -> IndexLayout -> [Int] -> NodeId -> State ADState ()
+-- row/rowAt, column/colAt, diagonal, trace) and any composition thereof in one unified rule.
+cmpAdjStride :: SymDim -> SymDim -> Ordering
+cmpAdjStride a b
+  | a == b = EQ
+  | sdLt a b = LT
+  | sdGt a b = GT
+  | otherwise =
+      compare (evalSymDimHint IM.empty defaultDimHint a) (evalSymDimHint IM.empty defaultDimHint b)
+        <> compare a b
+
+pullbackLayoutInto :: NodeId -> IndexLayout -> [SymDim] -> NodeId -> State ADState ()
 pullbackLayoutInto srcId layRaw outDims adjOut = do
   srcDims <- adDimsOf srcId
   dt <- gets adDType
   let srcSz = product srcDims
       outSz = product outDims
       lay@(IndexLayout off ms) = normalizeLayout layRaw
-  when (srcSz > 0) $
-    if outSz == 0
+  when (not (sdIsZero srcSz)) $
+    if sdIsZero outSz
       then return ()
       else
         if isIdentityLayout outSz lay && srcSz == outSz
@@ -360,7 +371,7 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                 else adEmit srcDims (OpView (ViewRef adjOut (idLayout srcDims)))
             adAccum srcId contrib
           else
-            if isScalarLayout lay && off == 0 && srcSz == 1
+            if isScalarLayout lay && sdIsZero off && sdIsOne srcSz
               then do
                 contrib <-
                   adEmit
@@ -370,11 +381,11 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
               else do
                 let outStrides = colMajorStrides (map modeExtent ms)
                     tagged = zip ms outStrides
-                    zeroModes = [(modeExtent m, os) | (m, os) <- tagged, modeStride m == 0]
+                    zeroModes = [(modeExtent m, os) | (m, os) <- tagged, sdIsZero (modeStride m)]
                     posModes =
                       sortBy
-                        (comparing (modeStride . fst))
-                        [(m, os) | (m, os) <- tagged, modeStride m > 0]
+                        (\a b -> cmpAdjStride (modeStride (fst a)) (modeStride (fst b)))
+                        [(m, os) | (m, os) <- tagged, sdIsPos (modeStride m)]
                     posDstLay = normalizeLayout (IndexLayout off (map fst posModes))
                     posDims = map (modeExtent . fst) posModes
                     redLen = product (map fst zeroModes)
@@ -383,14 +394,14 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                         ++ [Mode (modeExtent m) os | (m, os) <- posModes]
                     pullLay = normalizeLayout (IndexLayout 0 pullModes)
                     isSurjectiveBijection =
-                      off == 0
-                        && if srcSz == 1
+                      sdIsZero off
+                        && if sdIsOne srcSz
                           then null posModes
                           else posDstLay == IndexLayout 0 [Mode srcSz 1]
                 if isSurjectiveBijection
                   then do
                     contrib <-
-                      if redLen == 1
+                      if sdIsOne redLen
                         then adEmit srcDims (OpView (ViewRef adjOut pullLay))
                         else
                           adEmit
@@ -401,7 +412,7 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                     if isInjectiveLayout srcSz posDstLay
                       then do
                         adjPosRef <-
-                          if redLen == 1
+                          if sdIsOne redLen
                             then return (ViewRef adjOut pullLay)
                             else do
                               adjRed <-
@@ -480,8 +491,8 @@ differentiateGraph fwdG paramSlots mSeedSlots =
             pullbackLayoutInto srcId lay outDims adjOut
           OpScatter _ pieces ->
             forM_ pieces $ \(ScatterPiece (ViewRef srcId srcLay) dstLay) -> do
-              let pSz = layoutSize dstLay
-              when (pSz > 0) $ do
+              let pSz = symLayoutSize dstLay
+              when (not (sdIsZero pSz)) $ do
                 let pDims = [pSz]
                 adjPiece <- adEmit pDims (OpView (ViewRef adjOut dstLay))
                 pullbackLayoutInto srcId srcLay pDims adjPiece
@@ -492,7 +503,7 @@ differentiateGraph fwdG paramSlots mSeedSlots =
               unless (isZeroBlock dBlk) $ do
                 localGrad <- adEmit outDims (OpMapReduce (xs ++ [adjRef]) dBlk Nothing)
                 pullbackLayoutInto srcId lay outDims localGrad
-          OpMapReduce _ _ (Just (ReduceSpec _ 0)) -> return ()
+          OpMapReduce _ _ (Just (ReduceSpec _ rlen)) | sdIsZero rlen -> return ()
           OpMapReduce xs blk (Just (ReduceSpec rop rlen)) -> do
             let iterDims = rlen : outDims
                 bcastLay = normalizeLayout (IndexLayout 0 [Mode rlen 0, Mode outSz 1])
@@ -517,11 +528,11 @@ differentiateGraph fwdG paramSlots mSeedSlots =
                 n' = ctN cs
                 alpha = ctAlpha cs
                 beta = ctBeta cs
-                dimsA = if batch > 1 then [m, k, batch] else [m, k]
-                dimsB = if batch > 1 then [k, n', batch] else [k, n']
-                dimsOut = if batch > 1 then [m, n', batch] else [m, n']
+                dimsA = if sdIsOne batch then [m, k] else [m, k, batch]
+                dimsB = if sdIsOne batch then [k, n'] else [k, n', batch]
+                dimsOut = if sdIsOne batch then [m, n'] else [m, n', batch]
                 adjRef = ViewRef adjOut (idLayout dimsOut)
-            when (k > 0) $ do
+            when (not (sdIsZero k)) $ do
               bTransRef <- transposedViewRef (ctB cs) k n' batch
               dALocal <-
                 adEmit
@@ -608,7 +619,7 @@ differentiateGraph fwdG paramSlots mSeedSlots =
        in case composeLayout lay transLay of
             Just comp -> return (ViewRef nid comp)
             Nothing -> do
-              let inDims = if batch > 1 then [rows, cols, batch] else [rows, cols]
+              let inDims = if sdIsOne batch then [rows, cols] else [rows, cols, batch]
               matId <- adEmit inDims (OpView (ViewRef nid lay))
               return (ViewRef matId transLay)
 
@@ -631,7 +642,7 @@ buildAdSubGraphMulti paramExprs fwdExprs mSeedExprs =
       (fwdG0, outerRefs) = lowerTensorsForAD (fwdExprs ++ paramPlaceholders)
       paramPlaceholders =
         [ case pe of
-            SomeTensorE @s _ -> SomeTensorE (EAdParam @s j)
+            SomeTensorE (_ :: Tensor E s e) -> SomeTensorE (EAdParam j :: Tensor E s e)
         | (j, pe) <- zip [0 :: Int ..] paramExprs
         ]
       paramSlots = [adParamSlot j | j <- [0 .. nParams - 1]]
@@ -650,9 +661,9 @@ class GDiffTree f where
   type GDiffElem f :: Type
   gMakeAdParams :: Int -> f p -> (f p, Int)
   gReconstructSubGraph :: [SomeTensorE (GDiffElem f)] -> AdSubGraph -> Int -> f p -> (f p, Int)
-  gMapTree :: (forall sh. (Shape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p
-  gZipWithTree :: (forall sh. (Shape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p
-  gZipWith3Tree :: (forall sh. (Shape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p -> f p
+  gMapTree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p
+  gZipWithTree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p
+  gZipWith3Tree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p -> f p
 
 instance (GDiffTree f) => GDiffTree (M1 i c f) where
   type GDiffElem (M1 i c f) = GDiffElem f
@@ -697,45 +708,45 @@ class (SymbolicOutputs t) => DiffTree t where
   reconstructSubGraph bound pl k x = let (r, k') = gReconstructSubGraph bound pl k (from x) in (to r, k')
 
   mapTree ::
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t
   default mapTree ::
     (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) =>
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t
   mapTree f = to . gMapTree f . from
 
   zipWithTree ::
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t ->
     t
   default zipWithTree ::
     (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) =>
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t ->
     t
   zipWithTree f x y = to (gZipWithTree f (from x) (from y))
 
   zipWith3Tree ::
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t ->
     t ->
     t
   default zipWith3Tree ::
     (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) =>
-    (forall sh. (Shape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t) -> Tensor E sh (SymOutElem t)) ->
     t ->
     t ->
     t ->
     t
   zipWith3Tree f x y z = to (gZipWith3Tree f (from x) (from y) (from z))
 
-instance (TensorScalar e, Shape sh) => DiffTree (Tensor E sh e) where
+instance (TensorScalar e, TensorShape sh) => DiffTree (Tensor E sh e) where
   makeAdParams k _ = (EAdParam k, k + 1)
   reconstructSubGraph bound payload k _ = (ESubGraph bound payload k, k + 1)
   mapTree f x = f x

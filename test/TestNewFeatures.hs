@@ -1,40 +1,71 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE NoStarIsType #-}
 {-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeData #-}
 
 module TestNewFeatures
   ( testNewFeatures,
   )
 where
 
+import Control.Exception (evaluate)
 import Control.Monad (forM_)
+import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf, permutations)
 import qualified Data.Set as Set
 import Data.Tensor
 import Data.Tensor.Compiler
 import Data.Tensor.NN
+import qualified Data.Tensor.Source.Unbox as UT
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import GHC.TypeLits (KnownNat)
 import Test.Hspec
 import Test.QuickCheck hiding (generate)
 
-input0, input1 :: (Shape sh) => Tensor E sh e
+input0, input1 :: (TensorShape sh) => Tensor E sh e
 input0 = fst (mkSymbolicInputs 0)
 input1 = fst (mkSymbolicInputs 1)
 
 shouldMatchS ::
-  (Shape sh, VS.Storable e, Real e, Show e) =>
+  (TensorShape sh, VS.Storable e, Real e, Show e) =>
   Double ->
   Tensor S sh e ->
   Tensor S sh e ->
   Expectation
 shouldMatchS tol got expected = do
+  tensorDims got `shouldBe` tensorDims expected
   let gList = VS.toList (toStorableVector got)
       eList = VS.toList (toStorableVector expected)
   length gList `shouldBe` length eList
   let maxDiff = maximum (0 : zipWith (\a b -> abs (realToFrac a - realToFrac b)) gList eList)
   maxDiff `shouldSatisfy` (<= tol)
+
+checkGradFDDyn ::
+  forall sh.
+  (TensorShape sh) =>
+  Double ->
+  (Tensor S sh Double -> IO Double) ->
+  Tensor S sh Double ->
+  Tensor S sh Double ->
+  Expectation
+checkGradFDDyn tol evalLoss x0 gotGrad = do
+  let eps = 1e-6 :: Double
+      dims = tensorDims x0
+      v0 = toStorableVector x0
+      vg = toStorableVector gotGrad
+      n = VS.length v0
+  tensorDims gotGrad `shouldBe` dims
+  VS.length vg `shouldBe` n
+  forM_ [0 .. n - 1] $ \idx -> do
+    let vPlus = fromStorableVectorDyn sh dims (v0 VS.// [(idx, (v0 VS.! idx) + eps)])
+        vMinus = fromStorableVectorDyn sh dims (v0 VS.// [(idx, (v0 VS.! idx) - eps)])
+    lPlus <- evalLoss vPlus
+    lMinus <- evalLoss vMinus
+    let fd = (lPlus - lMinus) / (2 * eps)
+        g = vg VS.! idx
+    abs (g - fd) `shouldSatisfy` (<= tol)
 
 checkGradFD ::
   forall sh.
@@ -75,13 +106,14 @@ genSmallDims = do
 genViewOp :: [Int] -> Gen (IndexLayout, [Int])
 genViewOp dims = do
   let r = length dims
+      sdims = map sdConst dims
   choice <- chooseInt (0, 3)
   case choice of
     0 -> do
       -- Random permutation
       let perms = permutations [0 .. r - 1]
       perm <- elements perms
-      return (permuteLayout dims perm, [dims !! p | p <- perm])
+      return (permuteLayout sdims perm, [dims !! p | p <- perm])
     1 -> do
       -- Random axis slice
       ax <- chooseInt (0, r - 1)
@@ -89,7 +121,7 @@ genViewOp dims = do
       start <- chooseInt (0, d - 1)
       len <- chooseInt (1, d - start)
       let outDims = take ax dims ++ [len] ++ drop (ax + 1) dims
-      return (sliceAxisLayout dims ax start len, outDims)
+      return (sliceAxisLayout sdims ax (sdConst start) (sdConst len), outDims)
     2 -> do
       -- Random axis broadcast (if product stays small)
       if product dims <= 16
@@ -97,21 +129,21 @@ genViewOp dims = do
           ax <- chooseInt (0, r)
           newD <- chooseInt (1, 3)
           let outDims = take ax dims ++ [newD] ++ drop ax dims
-          return (expandAxisLayout dims ax newD, outDims)
-        else return (idLayout dims, dims)
+          return (expandAxisLayout sdims ax (sdConst newD), outDims)
+        else return (idLayout sdims, dims)
     _ ->
       case dims of
         [m, n] -> do
           sub <- chooseInt (0, 2)
           case sub of
-            0 -> return (transposeLayout m n, [n, m])
+            0 -> return (transposeLayout (sdConst m) (sdConst n), [n, m])
             1 -> do
               i <- chooseInt (0, m - 1)
-              return (rowLayout i m n, [n])
+              return (rowLayout (sdConst i) (sdConst m) (sdConst n), [n])
             _ -> do
               j <- chooseInt (0, n - 1)
-              return (colLayout j m n, [m])
-        _ -> return (idLayout dims, dims)
+              return (colLayout (sdConst j) (sdConst m) (sdConst n), [m])
+        _ -> return (idLayout sdims, dims)
 
 propLayoutNormalize :: Property
 propLayoutNormalize = forAll genSmallDims $ \dims ->
@@ -143,7 +175,7 @@ propInjectiveMatchesExact = forAll genSmallDims $ \dims ->
           all (\a -> a >= 0 && a < dstSz) addrs
             && Set.size (Set.fromList addrs) == n
      in counterexample ("dims=" ++ show dims ++ " lay=" ++ show lay) $
-          isInjectiveLayout dstSz lay == isExactInj
+          isInjectiveLayout (sdConst dstSz) lay == isExactInj
 
 refConv2d ::
   forall sH sW h w cIn cOut batch kH kW outH outW.
@@ -440,7 +472,7 @@ testNewFeatures = do
           refTrig = generate (\ix -> let t = v ! ix in asin t + acos t + atan t)
       shouldMatchS 1e-12 gotTrig refTrig
 
-    it "differentiates through sliceAxis, slice2D, rowAt, columnAt, diagonal, trace, pad2D, concatAxis, diagMat, and 2nd-order slice/pad AD" $ do
+    it "differentiates through sliceAxis, slice2D, rowAt, colAt, diagonal, trace, pad2D, concatAxis, diagMat, and 2nd-order slice/pad AD" $ do
       let x0 :: Matrix S 5 6 Double
           x0 = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 6 + j + 1)) * 0.4)
           w0 :: Matrix S 3 4 Double
@@ -451,7 +483,7 @@ testNewFeatures = do
             let s1 = slice2D @1 @3 @2 @4 xE
                 s2 = transpose (slice2D @0 @4 @1 @3 xE)
                 r2 = rowAt @2 xE
-                c3 = columnAt @3 xE
+                c3 = colAt @3 xE
                 p = pad2D @1 @1 @0 @1 0.5 s1
                 cat = concatAxis @1 s1 s2
              in sumAll ((s1 * constTensor w0) + s2)
@@ -953,3 +985,411 @@ testNewFeatures = do
       inShapeOf [2, 3, 4] (1 :. 2 :. 3 :. Z) `shouldBe` True
       inShapeOf [2, 3, 4] (2 :. 0 :. 0 :. Z) `shouldBe` False
       rowMajorIndexTo [2, 3, 4] (1 :. 2 :. 3 :. Z) `shouldBe` 23
+
+  describe "Algebraic Dimension System (Compile-Once Dynamic Shapes on CPU & CUDA)" $ do
+    it "satisfies SymDim polynomial positivity, coalescing, and symbolic composeLayout QuickCheck laws" $ do
+      let dpSeq = DimParam (DimId 0) "seq" 1 Nothing
+          dpBatch = DimParam (DimId 1) "batch" 1 Nothing
+          dpZero = DimParam (DimId 2) "pad" 0 Nothing
+          dSeq = sdParam dpSeq
+          dBatch = sdParam dpBatch
+          dZero = sdParam dpZero
+      sdIsPos dSeq `shouldBe` True
+      sdIsPos dZero `shouldBe` False
+      sdIsNonNeg dZero `shouldBe` True
+      sdIsPos (dSeq * dBatch) `shouldBe` True
+      sdGt (dSeq + 3) dSeq `shouldBe` True
+      divExactSymDim (64 * dSeq * dBatch) (64 * dSeq) `shouldBe` Just dBatch
+      -- Symbolic contiguous mode coalescing: [64, seq, 8, batch] -> single 1D mode 512*seq*batch!
+      normalizeLayout (idLayout [sdConst 64, dSeq, sdConst 8, dBatch])
+        `shouldBe` IndexLayout 0 [Mode (512 * dSeq * dBatch) 1]
+
+      let genSymDims = do
+            c0 <- chooseInt (2, 4)
+            c1 <- chooseInt (1, 3)
+            order <- chooseInt (0, 2)
+            return $ case order of
+              0 -> [sdConst c0, dSeq, dBatch]
+              1 -> [dSeq, sdConst c0, sdConst c1]
+              _ -> [sdConst c0, dSeq + 2]
+          genSymView sdims = do
+            let r = length sdims
+            op <- chooseInt (0, 2)
+            case op of
+              0 -> do
+                perm <- elements (permutations [0 .. r - 1])
+                return (permuteLayout sdims perm, [sdims !! p | p <- perm])
+              1 -> do
+                ax <- chooseInt (0, r)
+                ext <- elements [sdConst 2, dBatch]
+                return (expandAxisLayout sdims ax ext, take ax sdims ++ [ext] ++ drop ax sdims)
+              _ ->
+                case sdims of
+                  [a, b] -> return (transposeLayout a b, [b, a])
+                  _ -> return (idLayout sdims, sdims)
+          propSymCompose =
+            forAll genSymDims $ \sdims0 ->
+              forAll (genSymView sdims0) $ \(l1, sdims1) ->
+                forAll (genSymView sdims1) $ \(l2, sdims2) ->
+                  forAll (chooseInt (1, 4)) $ \vSeq ->
+                    forAll (chooseInt (1, 3)) $ \vBatch ->
+                      let env = IM.fromList [(0, vSeq), (1, vBatch)]
+                          n1 = evalSymDim env (product sdims1)
+                          n2 = evalSymDim env (product sdims2)
+                          normOk =
+                            all (\i -> evalLayoutWith env (normalizeLayout l1) i == evalLayoutWith env l1 i) [0 .. n1 - 1]
+                          compOk = case composeLayout l1 l2 of
+                            Nothing -> True
+                            Just comp ->
+                              all (\i -> evalLayoutWith env comp i == evalLayoutWith env l1 (evalLayoutWith env l2 i)) [0 .. n2 - 1]
+                       in normOk && compOk
+      quickCheck (withNumTests 200 propSymCompose)
+
+    it "validates dynamic runtime boundaries, liftStatic, generalizeShape, dim #label, dynamic dot/copy, and compile-once multi-shape execution on CPU" $ do
+      shapeRank [Fix 8, Sym "seq", Sym "batch"] `shouldBe` 3
+      shapeSpecsOf [Fix 8, Sym "seq"] `shouldBe` [SpecFix 8, SpecSym "seq" 1]
+
+      -- Structured ShapeError validation at IO boundary via ...DynEither
+      fmap tensorDims (fromListDynEither [Fix 4, Sym "seq"] [4] [1 .. 4 :: Double] :: Either ShapeError (Tensor S '[Fix 4, Sym "seq"] Double))
+        `shouldBe` Left (RankMismatch 2 [4])
+      fmap tensorDims (fromListDynEither [Fix 4, Sym "seq"] [3, 2] [1 .. 6 :: Double] :: Either ShapeError (Tensor S '[Fix 4, Sym "seq"] Double))
+        `shouldBe` Left (StaticDimMismatch 0 4 3)
+      fmap tensorDims (fromListDynEither [Fix 4, Sym "seq"] [4, 0] ([] :: [Double]) :: Either ShapeError (Tensor S '[Fix 4, Sym "seq"] Double))
+        `shouldBe` Left (DimBelowMin "seq" 1 0)
+      fmap tensorDims (fromListDynEither [Sym "n", Sym "n"] [3, 4] [1 .. 12 :: Double] :: Either ShapeError (Tensor S '[Sym "n", Sym "n"] Double))
+        `shouldBe` Left (SymDimConflict "n" 3 4)
+      fmap tensorDims (fromListDynEither [Fix 2, Sym "seq"] [2, 3] [1 .. 5 :: Double] :: Either ShapeError (Tensor S '[Fix 2, Sym "seq"] Double))
+        `shouldBe` Left (ElementCountMismatch 6 5)
+      fmap tensorDims (fromStorableVectorDynEither [Fix 2, Sym "seq"] [2, 3] (VS.fromList [1 .. 5 :: Double]))
+        `shouldBe` Left (ElementCountMismatch 6 5)
+
+      -- Sym0 allows 0 while rejecting negative extents
+      fmap tensorDims (fromListDynEither [Fix 4, Sym0 "emptyOk"] [4, 0] ([] :: [Double]) :: Either ShapeError (Tensor S '[Fix 4, Sym0 "emptyOk"] Double))
+        `shouldBe` Right [4, 0]
+      fmap tensorDims (fromListDynEither [Fix 4, Sym0 "emptyOk"] [4, -1] ([] :: [Double]) :: Either ShapeError (Tensor S '[Fix 4, Sym0 "emptyOk"] Double))
+        `shouldBe` Left (DimBelowMin "emptyOk" 0 (-1))
+
+      -- Polymorphic Source/Fillable dynamic builders (S & U), RowMajor fromListWithDyn, copy, zeroTensorDyn / oneTensorDyn, newMutDyn
+      let rowMajDyn :: Tensor S '[Fix 2, Sym "n"] Double
+          rowMajDyn = fromListWithDyn [Fix 2, Sym "n"] RowMajor [2, 3] [1, 2, 3, 4, 5, 6]
+          unboxedDyn :: Tensor UT.U '[Fix 2, Sym "n"] Double
+          unboxedDyn = copy rowMajDyn
+          backStorable :: Tensor S '[Fix 2, Sym "n"] Double
+          backStorable = copy unboxedDyn
+          onesDyn :: Tensor S '[Fix 2, Sym "n"] Double
+          onesDyn = oneTensorDyn [Fix 2, Sym "n"] [2, 3]
+          zerosDyn :: Tensor S '[Fix 2, Sym "n"] Double
+          zerosDyn = zeroTensorDyn [Fix 2, Sym "n"] [2, 3]
+      (rowMajDyn ! (1 :. 2 :. Z)) `shouldBe` 6.0
+      shouldMatchS 1e-12 backStorable rowMajDyn
+      VS.toList (toStorableVector onesDyn) `shouldBe` replicate 6 1.0
+      VS.toList (toStorableVector zerosDyn) `shouldBe` replicate 6 0.0
+      mutDyn <- newMutDyn [Fix 2, Sym "n"] [2, 3] :: IO (Tensor (Mut S) '[Fix 2, Sym "n"] Double)
+      tensorDims mutDyn `shouldBe` [2, 3]
+
+      -- Poly-kinded dynamic 1D Vector dot (|⋅|), matVec, vecMat, and outer
+      pDynDot <- compile $ \(uE :: Vector E (Sym "n") Double) (vE :: Vector E (Sym "n") Double) ->
+        (uE |⋅| vE, outer uE vE)
+      let u5 = fromListDyn [Sym "n"] [5] [1, 2, 3, 4, 5 :: Double]
+          v5 = fromListDyn [Sym "n"] [5] [10, 20, 30, 40, 50 :: Double]
+      (gotDot, gotOuter) <- run pDynDot u5 v5
+      (gotDot ! Z) `shouldBe` 550.0
+      tensorDims gotOuter `shouldBe` [5, 5]
+      (gotOuter ! (2 :. 4 :. Z)) `shouldBe` 150.0
+
+      -- Zero-copy generalizeShape & zero-annotation liftStatic from static [Nat] to algebraic [Dim]
+      let staticM :: Matrix S 5 8 Double
+          staticM = generate (\(i :. j :. Z) -> fromIntegral (i * 8 + j + 1) * 0.1)
+          dynM :: Tensor S '[Sym "batch", Fix 8] Double
+          dynM = generalizeShape staticM
+          liftedM = liftStatic staticM
+      tensorDims dynM `shouldBe` [5, 8]
+      tensorDims liftedM `shouldBe` [5, 8]
+      (dynM ! (3 :. 6 :. Z)) `shouldBe` (staticM ! (3 :. 6 :. Z))
+
+      -- Compile ONCE with small hints (seq=2, batch=1) to force arena growth on larger shapes
+      let smallHintCfg = setDimHints [("seq", 2), ("batch", 1)] defaultConfig
+          wProj :: Matrix S 6 8 Double
+          wProj = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 3 + j + 1)) * 0.25)
+          bProj :: Vector S 6 Double
+          bProj = fromList [0.1, -0.15, 0.2, -0.05, 0.12, -0.08]
+          dynPipeline ::
+            Tensor E '[Fix 8, Sym "seq", Sym "batch"] Double ->
+            Matrix E 6 8 Double ->
+            Vector E 6 Double ->
+            ( Tensor E '[Fix 6, Sym "seq", Sym "batch"] Double,
+              Tensor E '[Fix 6, Sym "batch"] Double,
+              Tensor E '[DimAdd (Fix 6) (Fix 8), Sym "seq", Sym "batch"] Double,
+              Tensor E '[Fix 6, DimAdd (Sym "seq") (Fix 3), Sym "batch"] Double
+            )
+          dynPipeline xE wE bE =
+            let xNorm = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 xE
+                xAtt = softmaxNamed @'["d", "seq", "batch"] #seq xNorm
+                w3d = expandAxis @2 @(Sym "batch") (liftStatic wE)
+                b3d = expandAxis @2 @(Sym "batch") (expandAxis @1 @(Sym "seq") (liftStatic bE))
+                proj = (w3d |*| xAtt) + b3d
+                pooled = meanAxis @1 proj
+                catFeat = concatAxis @0 proj xNorm
+                paddedSeq = padAxis @1 @1 @2 0.25 proj
+             in (proj, pooled, catFeat, paddedSeq)
+      cpuDynPlan <- compileWith smallHintCfg dynPipeline
+
+      -- Run the EXACT SAME compiled Plan across 3 wildly different (seq, batch) shapes!
+      let mkInput seqLen batchSz =
+            generateDyn [Fix 8, Sym "seq", Sym "batch"] [8, seqLen, batchSz] $ \(d :. s :. b :. Z) ->
+              sin (fromIntegral (d * 5 + s * 3 + b * 7 + 1)) * 0.4
+          verifyShapeCase (seqLen, batchSz) = do
+            let xDyn = mkInput seqLen batchSz
+            (gotProj, gotPool, gotCat, gotPad) <- run cpuDynPlan xDyn wProj bProj
+            tensorDims gotProj `shouldBe` [6, seqLen, batchSz]
+            tensorDims gotPool `shouldBe` [6, batchSz]
+            tensorDims gotCat `shouldBe` [14, seqLen, batchSz]
+            tensorDims gotPad `shouldBe` [6, seqLen + 3, batchSz]
+            -- Verify values against host reference formula
+            forM_ [0 .. batchSz - 1] $ \b -> do
+              -- Compute per-(s,b) rmsNorm along axis 0, then softmax along axis 1, then affine wProj*xAtt + bProj
+              let xNormAt d s =
+                    let ms = sum [(xDyn ! (d' :. s :. b :. Z)) ^ (2 :: Int) | d' <- [0 .. 7]] / 8.0
+                     in (xDyn ! (d :. s :. b :. Z)) / sqrt (ms + 1e-5)
+                  xAttAt d s =
+                    let rowVals = [xNormAt d s' | s' <- [0 .. seqLen - 1]]
+                        mx = maximum rowVals
+                        exps = [exp (v - mx) | v <- rowVals]
+                     in (exps !! s) / sum exps
+                  projAt o s =
+                    sum [(wProj ! (o :. d :. Z)) * xAttAt d s | d <- [0 .. 7]] + (bProj ! (o :. Z))
+              forM_ [0 .. 5] $ \o -> do
+                let refMean = sum [projAt o s | s <- [0 .. seqLen - 1]] / fromIntegral seqLen
+                abs ((gotPool ! (o :. b :. Z)) - refMean) `shouldSatisfy` (<= 1e-11)
+                forM_ [0 .. seqLen - 1] $ \s -> do
+                  abs ((gotProj ! (o :. s :. b :. Z)) - projAt o s) `shouldSatisfy` (<= 1e-11)
+                  abs ((gotCat ! (o :. s :. b :. Z)) - projAt o s) `shouldSatisfy` (<= 1e-11)
+                  abs ((gotPad ! (o :. (s + 1) :. b :. Z)) - projAt o s) `shouldSatisfy` (<= 1e-11)
+                abs ((gotPad ! (o :. 0 :. b :. Z)) - 0.25) `shouldSatisfy` (<= 1e-12)
+                abs ((gotPad ! (o :. (seqLen + 1) :. b :. Z)) - 0.25) `shouldSatisfy` (<= 1e-12)
+                abs ((gotPad ! (o :. (seqLen + 2) :. b :. Z)) - 0.25) `shouldSatisfy` (<= 1e-12)
+              forM_ [0 .. 7] $ \d ->
+                forM_ [0 .. seqLen - 1] $ \s ->
+                  abs ((gotCat ! ((6 + d) :. s :. b :. Z)) - xNormAt d s) `shouldSatisfy` (<= 1e-11)
+
+      mapM_ verifyShapeCase [(5, 1), (17, 4), (65, 3)]
+
+      -- Algebraic reshape (Size / DimMul) on both host Tensor S and compiled symbolic Tensor E, plus explicit dim #k / dimArg
+      let x3d = mkInput 7 2
+          xMerged2d :: Tensor S '[DimMul (Fix 8) (Sym "seq"), Sym "batch"] Double
+          xMerged2d = reshape x3d
+          xBack :: Tensor S '[Fix 4, Fix 2, Sym "seq", Sym "batch"] Double
+          xBack = reshape xMerged2d
+          xFlat1d :: Tensor S '[Size '[Fix 8, Sym "seq", Sym "batch"]] Double
+          xFlat1d = reshape x3d
+      tensorDims xMerged2d `shouldBe` [56, 2]
+      tensorDims xBack `shouldBe` [4, 2, 7, 2]
+      tensorDims xFlat1d `shouldBe` [112]
+      -- Underdetermined 1D -> 2-unknown symbolic reshape on standalone host Tensor S is safely rejected
+      evaluate (reshape xFlat1d :: Tensor S '[Fix 4, Fix 2, Sym "seq", Sym "batch"] Double) `shouldThrow` anyErrorCall
+      -- Inside a compiled Tensor E graph, 1D flatten -> 4D unflatten resolves both (seq, batch) from the graph input!
+      pRoundtrip <- compile $ \(tE :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Double) ->
+        let flatE :: Tensor E '[Size '[Fix 8, Sym "seq", Sym "batch"]] Double
+            flatE = reshape tE
+         in (reshape flatE :: Tensor E '[Fix 4, Fix 2, Sym "seq", Sym "batch"] Double)
+      gotRoundtrip <- run pRoundtrip x3d
+      shouldMatchS 1e-12 gotRoundtrip xBack
+
+      pDimArg <- compile $ \(kArg :: DimArg "k") (vE :: Tensor E '[Fix 4] Double) ->
+        let _ = kArg
+         in expandAxis @1 @(Sym "k") vE
+      let v4 = liftStatic (fromList [1.5, -2.0, 3.25, 0.5] :: Vector S 4 Double)
+      outK5 <- run pDimArg (dim #k 5) v4
+      outK11 <- run pDimArg (dimArg "k" 11) v4
+      tensorDims outK5 `shouldBe` [4, 5]
+      tensorDims outK11 `shouldBe` [4, 11]
+      forM_ [0 .. 10] $ \j ->
+        forM_ [0 .. 3] $ \i ->
+          (outK11 ! (i :. j :. Z)) `shouldBe` (v4 ! (i :. Z))
+
+      -- Runtime unification rejects conflicting "seq" across two inputs & enforces sliceAxis minimum extent
+      pAddDyn <- compile $ \(a :: Tensor E '[Fix 4, Sym "seq"] Double) (b :: Tensor E '[Fix 4, Sym "seq"] Double) -> a + b
+      let a4x5 = repeatTensorDyn [Fix 4, Sym "seq"] [4, 5] 1.0
+          b4x7 = repeatTensorDyn [Fix 4, Sym "seq"] [4, 7] 2.0
+      run pAddDyn a4x5 b4x7 `shouldThrow` anyErrorCall
+
+      pSliceGrad <- compile $ \(v :: Tensor E '[Sym "seq"] Double) ->
+        valAndGrad (sumAll . sliceAxis @0 @2 @3) v
+      let vTooShort = repeatTensorDyn [Sym "seq"] [4] 1.0
+          vLen7 = generateDyn [Sym "seq"] [7] (\(i :. Z) -> fromIntegral (i + 1))
+      run pSliceGrad vTooShort `shouldThrow` anyErrorCall
+      (sVal, sGrad) <- run pSliceGrad vLen7
+      (sVal ! Z) `shouldBe` (3.0 + 4.0 + 5.0)
+      VS.toList (toStorableVector sGrad) `shouldBe` [0, 0, 1, 1, 1, 0, 0]
+      _ <- evaluate (tensorDims sGrad)
+      return ()
+
+    it "differentiates dynamic 4D scaledDotProductAttention with compile-once reverse-mode AD across varying (seqQ, seqK, batch)" $ do
+      let dynAttnLoss ::
+            Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double ->
+            Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double ->
+            Tensor E '[Sym "seqK", Fix 3, Fix 2, Sym "batch"] Double ->
+            Scalar E Double
+          dynAttnLoss q k v =
+            let out = scaledDotProductAttention q k v
+             in meanAll (out * out)
+      pLoss <- compile dynAttnLoss
+      pValGrad <- compile $ \qE kE vE ->
+        valAndGrad (\(q', k', v') -> dynAttnLoss q' k' v') (qE, kE, vE)
+
+      forM_ [(3, 4, 2), (5, 2, 1)] $ \(sq, sk, bsz) -> do
+        let q =
+              generateDyn [Sym "seqQ", Fix 4, Fix 2, Sym "batch"] [sq, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                sin (fromIntegral (s * 3 + d * 5 + h * 7 + b * 11 + 1)) * 0.35
+            k =
+              generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [sk, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                cos (fromIntegral (s * 5 + d * 2 + h * 3 + b * 7 + 2)) * 0.35
+            v =
+              generateDyn [Sym "seqK", Fix 3, Fix 2, Sym "batch"] [sk, 3, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                sin (fromIntegral (s * 2 + d * 7 + h * 5 + b * 3 + 3)) * 0.3
+        (lVal, (gQ, gK, gV)) <- run pValGrad q k v
+        lDirect <- run pLoss q k v
+        abs ((lVal ! Z) - (lDirect ! Z)) `shouldSatisfy` (<= 1e-12)
+        checkGradFDDyn 1e-6 (\q' -> (! Z) <$> run pLoss q' k v) q gQ
+        checkGradFDDyn 1e-6 (\k' -> (! Z) <$> run pLoss q k' v) k gK
+        checkGradFDDyn 1e-6 (\v' -> (! Z) <$> run pLoss q k v') v gV
+
+    it "executes single-compiled dynamic Plans, dynamic AD, DimArg, arena growth, and multi-shape CUDA Graph replay on GPU" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          let smallHintCfg = setDimHints [("seq", 2), ("batch", 1), ("seqQ", 2), ("seqK", 2)] defaultConfig
+              wProj :: Matrix S 6 8 Double
+              wProj = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 3 + j + 1)) * 0.25)
+              bProj :: Vector S 6 Double
+              bProj = fromList [0.1, -0.15, 0.2, -0.05, 0.12, -0.08]
+              dynExpr ::
+                Tensor E '[Fix 8, Sym "seq", Sym "batch"] Double ->
+                Matrix E 6 8 Double ->
+                Vector E 6 Double ->
+                ( Tensor E '[Fix 6, Sym "seq", Sym "batch"] Double,
+                  Tensor E '[DimAdd (Fix 6) (Fix 8), Sym "seq", Sym "batch"] Double
+                )
+              dynExpr xE wE bE =
+                let xNorm = layerNormNamed @'["d", "seq", "batch"] #d 1e-5 xE
+                    xAtt = softmaxNamed @'["d", "seq", "batch"] #seq xNorm
+                    w3d = expandAxis @2 @(Sym "batch") (liftStatic wE)
+                    b3d = expandAxis @2 @(Sym "batch") (expandAxis @1 @(Sym "seq") (liftStatic bE))
+                    proj = gelu ((w3d |*| xAtt) + b3d)
+                 in (proj, concatAxis @0 proj xNorm)
+
+          cpuDyn <- compileOnWith @CPU smallHintCfg dynExpr
+          gpuDyn <- compileOnWith @CUDA smallHintCfg dynExpr
+
+          dw <- toDevice wProj
+          db <- toDevice bProj
+          forM_ [(5, 1), (19, 4), (64, 3)] $ \(seqLen, batchSz) -> do
+            let xHost =
+                  generateDyn [Fix 8, Sym "seq", Sym "batch"] [8, seqLen, batchSz] $ \(d :. s :. b :. Z) ->
+                    sin (fromIntegral (d * 7 + s * 3 + b * 11 + 1)) * 0.45
+            (refP, refC) <- run cpuDyn xHost wProj bProj
+            -- Cross-bus runHost (grows internal H2D/scratch/D2H arenas automatically)
+            (gotHostP, gotHostC) <- runHost gpuDyn xHost wProj bProj
+            shouldMatchS 1e-10 gotHostP refP
+            shouldMatchS 1e-10 gotHostC refC
+            -- Native zero-copy Tensor D execution
+            dx <- toDevice xHost
+            (dOutP, dOutC) <- run gpuDyn dx dw db
+            gotDevP <- fromDevice dOutP
+            gotDevC <- fromDevice dOutC
+            shouldMatchS 1e-10 gotDevP refP
+            shouldMatchS 1e-10 gotDevC refC
+            freeImm dx
+            freeImm dOutP
+            freeImm dOutC
+          freeImm dw
+          freeImm db
+
+          -- Dynamic 4D Attention + Reverse-Mode AD on CUDA across multiple (seqQ, seqK, batch) shapes
+          let attnAdExpr
+                (qE :: Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double)
+                (kE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double)
+                (vE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double) =
+                  valAndGrad
+                    (\(q', k', v') -> meanAll (scaledDotProductAttention q' k' v' ^ (2 :: Int)))
+                    (qE, kE, vE)
+          cpuAttnAd <- compileOnWith @CPU smallHintCfg attnAdExpr
+          gpuAttnAd <- compileOnWith @CUDA smallHintCfg attnAdExpr
+          forM_ [(4, 6, 2), (9, 5, 3)] $ \(sq, sk, bsz) -> do
+            let q =
+                  generateDyn [Sym "seqQ", Fix 4, Fix 2, Sym "batch"] [sq, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                    sin (fromIntegral (s * 3 + d * 5 + h * 7 + b * 11 + 1)) * 0.35
+                k =
+                  generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [sk, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                    cos (fromIntegral (s * 5 + d * 2 + h * 3 + b * 7 + 2)) * 0.35
+                v =
+                  generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [sk, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                    sin (fromIntegral (s * 2 + d * 7 + h * 5 + b * 3 + 3)) * 0.3
+            (cl, (cGQ, cGK, cGV)) <- run cpuAttnAd q k v
+            (gl, (gGQ, gGK, gGV)) <- runHost gpuAttnAd q k v
+            shouldMatchS 1e-10 gl cl
+            shouldMatchS 1e-10 gGQ cGQ
+            shouldMatchS 1e-10 gGK cGK
+            shouldMatchS 1e-10 gGV cGV
+
+          -- DimArg execution on CUDA (via OverloadedLabels dim #k)
+          gpuDimArg <- compileOn @CUDA $ \(kArg :: DimArg "k") (vE :: Tensor E '[Fix 4] Float) ->
+            let _ = kArg
+             in mapTensor (* 2) (expandAxis @1 @(Sym "k") vE)
+          let v4f = liftStatic (fromList [1, 2, 3, 4] :: Vector S 4 Float)
+          dv4f <- toDevice v4f
+          dOutK6 <- run gpuDimArg (dim #k 6) dv4f
+          dOutK9 <- run gpuDimArg (dim #k 9) dv4f
+          hOutK6 <- fromDevice dOutK6
+          hOutK9 <- fromDevice dOutK9
+          tensorDims hOutK6 `shouldBe` [4, 6]
+          tensorDims hOutK9 `shouldBe` [4, 9]
+          (hOutK9 ! (2 :. 8 :. Z)) `shouldBe` 6.0
+          freeImm dv4f
+          freeImm dOutK6
+          freeImm dOutK9
+
+          -- Multi-bucket shape-keyed CUDA Graph capture & replay via iterateMut across [8,16,2] -> [8,32,3] -> [8,16,2]!
+          let dynStepExpr
+                (stE :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Float)
+                (wE :: Matrix E 8 8 Float) =
+                  let nrm = rmsNormAxis @0 1e-4 stE
+                      w3d = expandAxis @2 @(Sym "batch") (liftStatic wE)
+                   in tanh ((0.85 .*| stE) + (0.15 .*| (w3d |*| nrm)))
+              wStep :: Matrix S 8 8 Float
+              wStep = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 3 + j + 1)) * 0.2)
+              mkInitState sq bsz =
+                generateDyn [Fix 8, Sym "seq", Sym "batch"] [8, sq, bsz] $ \(d :. s :. b :. Z) ->
+                  cos (fromIntegral (d * 5 + s * 2 + b * 3 + 1)) * 0.3
+              stBucketA = mkInitState 16 2
+              stBucketB = mkInitState 32 3
+          cpuIter <- compileOn @CPU dynStepExpr
+          gpuIter <- compileOn @CUDA dynStepExpr
+
+          refA <- iterateMut 6 stBucketA $ \_ cur dst -> runInto cpuIter cur wStep dst
+          refB <- iterateMut 6 stBucketB $ \_ cur dst -> runInto cpuIter cur wStep dst
+
+          dwStep <- toDevice wStep
+          dStA0 <- toDevice stBucketA
+          dStB0 <- toDevice stBucketB
+          -- Bucket A (warms + captures + replays CUDA Graph for dims=[16,2])
+          dResA1 <- iterateMut 6 dStA0 $ \_ cur dst -> runInto gpuIter cur dwStep dst
+          -- Bucket B (grows scratch if needed, warms + captures + replays distinct CUDA Graph for dims=[32,3])
+          dResB <- iterateMut 6 dStB0 $ \_ cur dst -> runInto gpuIter cur dwStep dst
+          -- Bucket A again (verifies shape-keyed cache never replays [32,3] graph on [16,2] buffers!)
+          dResA2 <- iterateMut 6 dStA0 $ \_ cur dst -> runInto gpuIter cur dwStep dst
+
+          gotA1 <- fromDevice dResA1
+          gotB <- fromDevice dResB
+          gotA2 <- fromDevice dResA2
+          shouldMatchS 1e-5 gotA1 refA
+          shouldMatchS 1e-5 gotB refB
+          shouldMatchS 1e-5 gotA2 refA
+
+          freeImm dwStep
+          freeImm dStA0
+          freeImm dStB0
+          freeImm dResA1
+          freeImm dResB
+          freeImm dResA2

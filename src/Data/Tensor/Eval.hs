@@ -13,6 +13,8 @@ module Data.Tensor.Eval
     defaultConfig,
     setMath,
     setTF32,
+    setDimHints,
+    setMaxCudaGraphs,
     envConfig,
 
     -- * Unified Multi-Backend Compilation & Execution
@@ -25,6 +27,7 @@ module Data.Tensor.Eval
     planStats,
     planSource,
     planOutputSizes,
+    planOutputShapes,
     (:&) (..),
     SomeTensor (..),
     SomeMutTensor (..),
@@ -32,6 +35,7 @@ module Data.Tensor.Eval
     SymbolicInputs (..),
     SymbolicOutputs (..),
     Compilable (..),
+    RunParam (..),
     ShapeTree (..),
     TensorTree (..),
     TensorTreeRepr,
@@ -69,6 +73,7 @@ module Data.Tensor.Eval
     Mut,
     MutableRepr (..),
     newMutTree,
+    newMutTreeDyn,
     freezeTree,
     unsafeFreezeTree,
     thawTree,
@@ -76,7 +81,9 @@ module Data.Tensor.Eval
     freeTree,
     zeroTree,
     withMut,
+    withMutDyn,
     create,
+    createDyn,
     iterateMut,
 
     -- * CUDA Device Queries & Host/Device Transfers
@@ -103,6 +110,7 @@ import Data.Tensor.Compiler.Backend
     Plan,
     RunFn,
     RunIntoFn,
+    RunParam (..),
     Runnable (..),
     ShapeTree (..),
     SomeMutTensor (..),
@@ -120,14 +128,17 @@ import Data.Tensor.Compiler.Backend
     computeOn,
     computeOnWith,
     create,
+    createDyn,
     envConfig,
     freeMutTree,
     freeTree,
     freezeTree,
     iterateMut,
     newMutTree,
+    newMutTreeDyn,
     planGraph,
     planMemoryPlan,
+    planOutputShapes,
     planOutputSizes,
     planSource,
     planStats,
@@ -146,6 +157,7 @@ import Data.Tensor.Compiler.Backend
     thawTree,
     unsafeFreezeTree,
     withMut,
+    withMutDyn,
     zeroRecord,
     zeroTree,
   )
@@ -180,15 +192,17 @@ import Data.Tensor.Compiler.IR
     defaultConfig,
     fastConfig,
     fastMath,
+    setDimHints,
     setMath,
+    setMaxCudaGraphs,
     setTF32,
     strictConfig,
     strictMath,
     tf32Config,
   )
-import Data.Tensor.Shape (Shape)
+import Data.Tensor.Shape (TensorShape)
 import Data.Tensor.Source
 
 {-# INLINE copy #-}
-copy :: (Source r1 e, Source r2 e, Shape sh) => Tensor r1 sh e -> Tensor r2 sh e
-copy arr = generate (unsafeIndex arr)
+copy :: (Source r1 e, Source r2 e, TensorShape sh) => Tensor r1 sh e -> Tensor r2 sh e
+copy arr = generateWithDims (tensorDims arr) (unsafeIndex arr)

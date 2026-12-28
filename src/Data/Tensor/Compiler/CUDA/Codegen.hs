@@ -14,6 +14,7 @@ import Data.Tensor.Compiler.Common (isFullFastMath, renderTemplate)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
+import Data.Tensor.Compiler.SymDim
 
 cudaExportMacro :: [String]
 cudaExportMacro =
@@ -40,11 +41,48 @@ cudaCheckMacros =
     } while (0)
     """
 
+cSz :: SymDim -> String
+cSz = emitSymDimDefaultC
+
+cCastSz :: SymDim -> String
+cCastSz s = "(size_t)" ++ cSz s
+
+cBlasInt :: SymDim -> String
+cBlasInt s = case sdAsConst s of
+  Just c -> show c
+  Nothing -> "(int)(" ++ cSz s ++ ")"
+
+cLongLong :: SymDim -> String
+cLongLong s = case sdAsConst s of
+  Just c -> "(long long)" ++ show c ++ "LL"
+  Nothing -> "(long long)(" ++ cSz s ++ ")"
+
+cudaDynGridHelpers :: [String]
+cudaDynGridHelpers =
+  lines
+    """
+    static inline unsigned int htensor_grid1d(size_t n) {
+      size_t b = (n + 255ULL) / 256ULL;
+      return b < 1ULL ? 1U : (b > 65535ULL ? 65535U : (unsigned int)b);
+    }
+    static inline unsigned int htensor_warp_grid1d(size_t n) {
+      size_t b = (n + 7ULL) / 8ULL;
+      return b < 1ULL ? 1U : (b > 65535ULL ? 65535U : (unsigned int)b);
+    }
+    static inline unsigned int htensor_block_out_grid1d(size_t n) {
+      return n < 1ULL ? 1U : (n > 65535ULL ? 65535U : (unsigned int)n);
+    }
+    """
+    ++ [""]
+
 emitCUDAGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
 emitCUDAGraphWith cfg g mp =
   let mf = mathFlags cfg
+      hints = graphHintMap cfg g
       dt = gDType g
       ty = cTypeName dt
+      dimParams = gDimParams g
+      hasDynDims = not (null dimParams)
       locOf nid = mpNodeLoc mp IM.! nid
       ptrExpr loc = case loc of
         LocInput k -> "d_inputs[" ++ show k ++ "]"
@@ -54,7 +92,7 @@ emitCUDAGraphWith cfg g mp =
       nodePtr nid = ptrExpr (locOf nid)
       outNodes = findOutputNodes g
       nodes = gNodes g
-      kernels = concatMap (emitDeviceKernel mf dt ty nodePtr) nodes
+      kernels = concatMap (emitDeviceKernel hints dimParams mf dt ty nodePtr) nodes
       needsTransposeHelper = any isStandaloneTranspose nodes
       needsStrictSumHelper = dt /= I64 && not (allowReassoc mf) && any isDirectContigSumAll nodes
       needsDetSumHelper =
@@ -66,28 +104,42 @@ emitCUDAGraphWith cfg g mp =
       hasFloatContract = dt /= I64 && any isNonEmptyContract nodes
       typeHelpers = cMathHelpers "__device__ " mf dt (graphScalarFeatures g)
       helperKernels =
-        typeHelpers
+        (if hasDynDims then cudaDynGridHelpers else [])
+          ++ typeHelpers
           ++ (if needsTransposeHelper then tiledTransposeKernel ty else [])
           ++ (if needsStrictSumHelper then sumAllStrictKernel dt ty else [])
           ++ (if needsDetSumHelper then sumAllDetKernel dt ty else [])
           ++ (if needsDetMaxHelper then extremumAllDetKernel mf dt ty RedMax "htensor_max_all_det" else [])
           ++ (if needsDetMinHelper then extremumAllDetKernel mf dt ty RedMin "htensor_min_all_det" else [])
           ++ (if needsIntGemmHelper then intGemmKernel ty else [])
-      hostDispatches = concatMap (emitHostLaunch mf dt ty nodePtr) nodes
+      dimUnpacks =
+        [ "  const size_t d"
+            ++ show (unDimId (dpId dp))
+            ++ " = raw_dims["
+            ++ show (unDimId (dpId dp))
+            ++ "]; (void)d"
+            ++ show (unDimId (dpId dp))
+            ++ ";"
+        | dp <- dimParams
+        ]
+      hostDispatches = concatMap (emitHostLaunch hints dimParams mf dt ty nodePtr) nodes
       copyOut =
         concat
-          [ if needsCopy && nodeSize outNode > 0
+          [ if needsCopy && not (sdIsZero (nodeSize outNode))
               then
-                [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync(d_outputs["
-                    ++ show outIdx
-                    ++ "], "
-                    ++ nodePtr (nodeId outNode)
-                    ++ ", (size_t)"
-                    ++ show (nodeSize outNode)
-                    ++ "ULL * sizeof("
-                    ++ ty
-                    ++ "), cudaMemcpyDeviceToDevice, stream));"
-                ]
+                let cpy =
+                      "HTENSOR_CUDA_CHECK(cudaMemcpyAsync(d_outputs["
+                        ++ show outIdx
+                        ++ "], "
+                        ++ nodePtr (nodeId outNode)
+                        ++ ", "
+                        ++ cCastSz (nodeSize outNode)
+                        ++ " * sizeof("
+                        ++ ty
+                        ++ "), cudaMemcpyDeviceToDevice, stream));"
+                 in if sdIsPos (nodeSize outNode)
+                      then ["  " ++ cpy]
+                      else ["  if (" ++ cSz (nodeSize outNode) ++ " > 0ULL) { " ++ cpy ++ " }"]
               else []
           | (outIdx, outNode, needsCopy) <- zip3 [0 :: Int ..] outNodes (mpOutputsNeedsCopy mp)
           ]
@@ -135,6 +187,7 @@ emitCUDAGraphWith cfg g mp =
           ++ [ "static int htensor_cuda_run_impl(",
                "    cublasHandle_t handle,",
                "    cudaStream_t stream,",
+               "    const size_t* raw_dims,",
                "    const " ++ ty ++ "* const* d_inputs,",
                "    const " ++ ty ++ "* const* d_consts,",
                "    " ++ ty ++ "* const* d_scratch,",
@@ -142,8 +195,9 @@ emitCUDAGraphWith cfg g mp =
                "    " ++ ty ++ "* d_reduce_ws) {"
              ]
           ++ cublasSetup
-          ++ [ "  (void)stream; (void)d_inputs; (void)d_consts; (void)d_scratch; (void)d_outputs; (void)d_reduce_ws;"
+          ++ [ "  (void)stream; (void)raw_dims; (void)d_inputs; (void)d_consts; (void)d_scratch; (void)d_outputs; (void)d_reduce_ws;"
              ]
+          ++ dimUnpacks
           ++ hostDispatches
           ++ copyOut
           ++ [ "  return 0;",
@@ -157,12 +211,13 @@ emitCUDAGraphWith cfg g mp =
                "    " ++ ty ++ "* const* d_scratch,",
                "    " ++ ty ++ "* d_output) {",
                "  " ++ ty ++ "* outs[1] = { d_output };",
-               "  return htensor_cuda_run_impl(handle, stream, d_inputs, d_consts, d_scratch, outs, NULL);",
+               "  return htensor_cuda_run_impl(handle, stream, NULL, d_inputs, d_consts, d_scratch, outs, NULL);",
                "}",
                "",
                "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_entry(",
                "    void* raw_handle,",
                "    void* raw_stream,",
+               "    const size_t* raw_dims,",
                "    const void* const* raw_inputs,",
                "    const void* const* raw_consts,",
                "    void* const* raw_scratch,",
@@ -171,6 +226,7 @@ emitCUDAGraphWith cfg g mp =
                "  return htensor_cuda_run_impl(",
                "      (cublasHandle_t)raw_handle,",
                "      (cudaStream_t)raw_stream,",
+               "      raw_dims,",
                "      (const " ++ ty ++ "* const*)raw_inputs,",
                "      (const " ++ ty ++ "* const*)raw_consts,",
                "      (" ++ ty ++ "* const*)raw_scratch,",
@@ -182,31 +238,41 @@ emitCUDAGraphWith cfg g mp =
 isStandaloneTranspose :: IRNode -> Bool
 isStandaloneTranspose n = case (nodeDims n, nodeOp n) of
   ([r, c], OpView (ViewRef _ lay))
-    | nodeSize n > 0 -> matchTransposeLayout r c lay /= Nothing
+    | not (sdIsZero (nodeSize n)) -> matchTransposeLayout r c lay /= Nothing
   _ -> False
 
 isDirectContigSumAll :: IRNode -> Bool
 isDirectContigSumAll n = case nodeOp n of
   OpMapReduce [ViewRef _ lay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum len))
-    | nodeSize n == 1 && len > 0 && isIdentityLayout len lay -> True
+    | sdIsOne (nodeSize n) && sdIsPos len && isIdentityLayout len lay -> True
   _ -> False
 
 needsStage2Sum :: IRNode -> Bool
 needsStage2Sum n = case nodeOp n of
   OpMapReduce _ _ (Just (ReduceSpec RedSum len))
-    | nodeSize n == 1 && len > 0 ->
-        isDirectContigSumAll n || min 256 ((len + 1023) `div` 1024) > 1
+    | sdIsOne (nodeSize n) && not (sdIsZero len) ->
+        isDirectContigSumAll n
+          || case sdAsConst len of
+            Just c -> min 256 ((c + 1023) `div` 1024) > 1
+            Nothing -> True
   _ -> False
 
 needsStage2Extremum :: ReduceOp -> IRNode -> Bool
 needsStage2Extremum rop n = case nodeOp n of
   OpMapReduce _ _ (Just (ReduceSpec op len))
-    | op == rop && nodeSize n == 1 && min 256 ((len + 1023) `div` 1024) > 1 -> True
+    | op == rop && sdIsOne (nodeSize n) && not (sdIsZero len) ->
+        case sdAsConst len of
+          Just c -> min 256 ((c + 1023) `div` 1024) > 1
+          Nothing -> True
   _ -> False
 
 isNonEmptyContract :: IRNode -> Bool
 isNonEmptyContract n = case nodeOp n of
-  OpContract cs -> ctBatch cs > 0 && ctM cs > 0 && ctK cs > 0 && ctN cs > 0
+  OpContract cs ->
+    not (sdIsZero (ctBatch cs))
+      && not (sdIsZero (ctM cs))
+      && not (sdIsZero (ctK cs))
+      && not (sdIsZero (ctN cs))
   _ -> False
 
 emitReduceCombineCUDA :: MathFlags -> DType -> ReduceOp -> String -> String -> String
@@ -364,43 +430,69 @@ extremumAllDetKernel mf dt ty rop kName =
 cappedGrid1D :: Int -> Int
 cappedGrid1D len = max 1 (min 65535 ((len + 255) `div` 256))
 
-ptrWithOffset :: String -> Int -> String
-ptrWithOffset base 0 = base
-ptrWithOffset base off = "(" ++ base ++ " + (size_t)" ++ show off ++ "ULL)"
+grid1DExpr :: SymDim -> String
+grid1DExpr s = case sdAsConst s of
+  Just c -> show (cappedGrid1D c)
+  Nothing -> "htensor_grid1d(" ++ cCastSz s ++ ")"
 
-emitDeviceKernel :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
-emitDeviceKernel mf dt ty nodePtr n =
+warpGrid1DExpr :: SymDim -> String
+warpGrid1DExpr s = case sdAsConst s of
+  Just c -> show (max 1 (min 65535 ((c + 7) `div` 8)))
+  Nothing -> "htensor_warp_grid1d(" ++ cCastSz s ++ ")"
+
+blockOutGrid1DExpr :: SymDim -> String
+blockOutGrid1DExpr s = case sdAsConst s of
+  Just c -> show (max 1 (min 65535 c))
+  Nothing -> "htensor_block_out_grid1d(" ++ cCastSz s ++ ")"
+
+ptrWithOffset :: String -> SymDim -> String
+ptrWithOffset base off
+  | sdIsZero off = base
+  | otherwise = "(" ++ base ++ " + " ++ cCastSz off ++ ")"
+
+emitDeviceKernel :: IM.IntMap Int -> [DimParam] -> MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
+emitDeviceKernel hints dimParams mf dt ty nodePtr n =
   let sz = nodeSize n
+      szHint = evalSymDimHint hints defaultDimHint sz
       nidStr = show (nodeId n)
       dstPtr = nodePtr (nodeId n)
+      dimDecls = ["size_t d" ++ show (unDimId (dpId dp)) | dp <- dimParams]
+      dimVoidLines =
+        if null dimParams
+          then []
+          else ["  " ++ unwords ["(void)d" ++ show (unDimId (dpId dp)) ++ ";" | dp <- dimParams]]
+      withDimParams baseParams = intercalate ", " (baseParams ++ dimDecls)
    in case nodeOp n of
         OpView (ViewRef _ lay)
-          | sz == 0 || isContiguousLayout sz lay -> []
+          | sdIsZero sz || isContiguousLayout sz lay -> []
           | isStandaloneTranspose n -> []
           | isScalarLayout lay ->
               let kName = "htensor_view_" ++ nidStr
-               in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-                    "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-                    "  const " ++ ty ++ " val = src[" ++ show (layOffset lay) ++ "ULL];",
-                    "  for (size_t i = idx; i < (size_t)" ++ show sz ++ "ULL; i += stride) {",
-                    "    dst[i] = val;",
-                    "  }",
-                    "}",
-                    ""
-                  ]
+               in [ "__global__ void " ++ kName ++ "(" ++ withDimParams ["const " ++ ty ++ "* __restrict__ src", ty ++ "* __restrict__ dst"] ++ ") {" ]
+                    ++ dimVoidLines
+                    ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                         "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                         "  if (" ++ cSz sz ++ " == 0ULL) return;",
+                         "  const " ++ ty ++ " val = src[" ++ cSz (layOffset lay) ++ "];",
+                         "  for (size_t i = idx; i < " ++ cCastSz sz ++ "; i += stride) {",
+                         "    dst[i] = val;",
+                         "  }",
+                         "}",
+                         ""
+                       ]
           | otherwise ->
               let kName = "htensor_view_" ++ nidStr
-               in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-                    "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-                    "  for (size_t i = idx; i < (size_t)" ++ show sz ++ "ULL; i += stride) {",
-                    "    dst[i] = src[" ++ emitLayoutIndexC "i" lay ++ "];",
-                    "  }",
-                    "}",
-                    ""
-                  ]
-        OpMapReduce _ _ Nothing | sz == 0 -> []
+               in [ "__global__ void " ++ kName ++ "(" ++ withDimParams ["const " ++ ty ++ "* __restrict__ src", ty ++ "* __restrict__ dst"] ++ ") {" ]
+                    ++ dimVoidLines
+                    ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                         "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                         "  for (size_t i = idx; i < " ++ cCastSz sz ++ "; i += stride) {",
+                         "    dst[i] = src[" ++ emitLayoutIndexC "i" lay ++ "];",
+                         "  }",
+                         "}",
+                         ""
+                       ]
+        OpMapReduce _ _ Nothing | sdIsZero sz -> []
         OpMapReduce xs (ScalarBlock bs res) Nothing ->
           let hasAlias = any (\vr -> nodePtr (vrNode vr) == dstPtr) xs
               rQual = if hasAlias then "" else " __restrict__"
@@ -409,12 +501,14 @@ emitDeviceKernel mf dt ty nodePtr n =
                 | (i, _) <- zip [0 :: Int ..] xs
                 ]
                   ++ [ty ++ "*" ++ rQual ++ " dst", "size_t n"]
+                  ++ dimDecls
               kName = "htensor_fused_ew_" ++ nidStr
               scalarHoists =
-                [ "  const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ show (layOffset (vrLayout vr)) ++ "ULL];"
+                [ "  const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ cSz (layOffset (vrLayout vr)) ++ "];"
                 | (i, vr) <- zip [0 :: Int ..] xs,
                   isScalarLayout (vrLayout vr)
                 ]
+              zeroGuard = ["  if (n == 0ULL) return;" | not (null scalarHoists) && not (sdIsPos sz)]
               argExpr i =
                 let lay = vrLayout (xs !! i)
                  in if isScalarLayout lay
@@ -428,7 +522,7 @@ emitDeviceKernel mf dt ty nodePtr n =
               allContigOrScalar =
                 all (\vr -> isIdentityLayout sz (vrLayout vr) || isScalarLayout (vrLayout vr)) xs
               vecInfo =
-                if sz >= 1024 && allContigOrScalar && not (null xs)
+                if szHint >= 1024 && allContigOrScalar && not (null xs)
                   then case dt of
                     F32 -> Just (4 :: Int, "float4", "make_float4", ["x", "y", "z", "w"])
                     F64 -> Just (2 :: Int, "double2", "make_double2", ["x", "y"])
@@ -461,10 +555,12 @@ emitDeviceKernel mf dt ty nodePtr n =
                       laneBlocks = concatMap emitLane (zip [0 :: Int ..] fields)
                       vecStore =
                         "      ((" ++ vTy ++ "*)dst)[vi] = " ++ vMake ++ "(" ++ intercalate ", " ["r" ++ show l | l <- [0 .. vw - 1]] ++ ");"
-                   in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
-                        "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                        "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-                      ]
+                   in [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {" ]
+                        ++ dimVoidLines
+                        ++ zeroGuard
+                        ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                             "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                           ]
                         ++ scalarHoists
                         ++ [ "  if (" ++ alignCheck ++ ") {",
                              "    size_t vec_n = n / " ++ show vw ++ "ULL;",
@@ -491,10 +587,12 @@ emitDeviceKernel mf dt ty nodePtr n =
                              ""
                            ]
                 Nothing ->
-                  [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {",
-                    "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-                  ]
+                  [ "__global__ void " ++ kName ++ "(" ++ intercalate ", " params ++ ") {" ]
+                    ++ dimVoidLines
+                    ++ zeroGuard
+                    ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                         "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                       ]
                     ++ scalarHoists
                     ++ ["  for (size_t i = idx; i < n; i += stride) {"]
                     ++ bindLines
@@ -503,8 +601,8 @@ emitDeviceKernel mf dt ty nodePtr n =
                          "}",
                          ""
                        ]
-        OpMapReduce _ _ (Just _) | sz == 0 -> []
-        OpMapReduce _ _ (Just (ReduceSpec _ 0)) -> []
+        OpMapReduce _ _ (Just _) | sdIsZero sz -> []
+        OpMapReduce _ _ (Just (ReduceSpec _ rlen)) | sdIsZero rlen -> []
         OpMapReduce _ _ (Just (ReduceSpec RedSum _)) | isDirectContigSumAll n -> []
         OpMapReduce xs blk@(ScalarBlock bs res) (Just (ReduceSpec rop rlen)) ->
           let params =
@@ -512,11 +610,16 @@ emitDeviceKernel mf dt ty nodePtr n =
                 | (i, _) <- zip [0 :: Int ..] xs
                 ]
                   ++ [ty ++ "* __restrict__ dst"]
+                  ++ dimDecls
               scalarHoists =
-                [ "  const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ show (layOffset (vrLayout vr)) ++ "ULL];"
+                [ "  const " ++ ty ++ " s" ++ show i ++ " = a" ++ show i ++ "[" ++ cSz (layOffset (vrLayout vr)) ++ "];"
                 | (i, vr) <- zip [0 :: Int ..] xs,
                   isScalarLayout (vrLayout vr)
                 ]
+              zeroRlenGuard =
+                if sdIsPos rlen || null scalarHoists
+                  then []
+                  else ["  if (" ++ cSz rlen ++ " == 0ULL) return;"]
               argAt idxVar i =
                 let lay = vrLayout (xs !! i)
                  in if isScalarLayout lay
@@ -529,16 +632,21 @@ emitDeviceKernel mf dt ty nodePtr n =
                   ++ [indent ++ "const " ++ ty ++ " " ++ valName ++ " = " ++ emitScalarCExpr mf dt (argAt idxVar) res ++ ";"]
               comb = emitReduceCombineCUDA mf dt rop
               zero = cZeroLit dt
+              rlenHint = evalSymDimHint hints defaultDimHint rlen
+              rlenE = cCastSz rlen
               _ = blk
-           in if sz == 1
+           in if sdIsOne sz
                 then
                   if rop == RedSum && dt /= I64 && not (allowReassoc mf)
                     then
                       [ "__global__ void htensor_reduce_strict_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {"
                       ]
-                        ++ scalarHoists
+                        ++ dimVoidLines
                         ++ [ "  " ++ ty ++ " acc = " ++ zero ++ ";",
-                             "  for (size_t i = 0ULL; i < (size_t)" ++ show rlen ++ "ULL; ++i) {"
+                             "  if (" ++ cSz rlen ++ " == 0ULL) { dst[0] = acc; return; }"
+                           ]
+                        ++ scalarHoists
+                        ++ [ "  for (size_t i = 0ULL; i < " ++ rlenE ++ "; ++i) {"
                            ]
                         ++ evalVal "    " "i" "v"
                         ++ [ "    acc += v;",
@@ -549,15 +657,17 @@ emitDeviceKernel mf dt ty nodePtr n =
                            ]
                     else case rop of
                       RedSum ->
-                        [ "__global__ void htensor_reduce_det_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                          "  __shared__ " ++ ty ++ " warp_sums[8];",
-                          "  size_t tid = (size_t)threadIdx.x;",
-                          "  size_t bid = (size_t)blockIdx.x;",
-                          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-                        ]
+                        [ "__global__ void htensor_reduce_det_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                          ++ dimVoidLines
+                          ++ [ "  __shared__ " ++ ty ++ " warp_sums[8];",
+                               "  size_t tid = (size_t)threadIdx.x;",
+                               "  size_t bid = (size_t)blockIdx.x;",
+                               "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                               "  if (" ++ cSz rlen ++ " == 0ULL) { if (tid == 0ULL && bid == 0ULL) dst[0] = " ++ zero ++ "; return; }"
+                             ]
                           ++ scalarHoists
                           ++ [ "  " ++ ty ++ " acc = " ++ zero ++ ";",
-                               "  for (size_t i = bid * (size_t)blockDim.x + tid; i < (size_t)" ++ show rlen ++ "ULL; i += stride) {"
+                               "  for (size_t i = bid * (size_t)blockDim.x + tid; i < " ++ rlenE ++ "; i += stride) {"
                              ]
                           ++ evalVal "    " "i" "v"
                           ++ [ "    acc += v;",
@@ -580,17 +690,19 @@ emitDeviceKernel mf dt ty nodePtr n =
                                ""
                              ]
                       _ ->
-                        [ "__global__ void htensor_reduce_det_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                          "  __shared__ " ++ ty ++ " sdata[256];",
-                          "  __shared__ int svalid[256];",
-                          "  size_t tid = (size_t)threadIdx.x;",
-                          "  size_t bid = (size_t)blockIdx.x;",
-                          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-                        ]
+                        [ "__global__ void htensor_reduce_det_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                          ++ dimVoidLines
+                          ++ zeroRlenGuard
+                          ++ [ "  __shared__ " ++ ty ++ " sdata[256];",
+                               "  __shared__ int svalid[256];",
+                               "  size_t tid = (size_t)threadIdx.x;",
+                               "  size_t bid = (size_t)blockIdx.x;",
+                               "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                             ]
                           ++ scalarHoists
                           ++ [ "  int valid = 0;",
                                "  " ++ ty ++ " acc = " ++ zero ++ ";",
-                               "  for (size_t i = bid * (size_t)blockDim.x + tid; i < (size_t)" ++ show rlen ++ "ULL; i += stride) {"
+                               "  for (size_t i = bid * (size_t)blockDim.x + tid; i < " ++ rlenE ++ "; i += stride) {"
                              ]
                           ++ evalVal "    " "i" "v"
                           ++ [ "    acc = valid ? " ++ comb "acc" "v" ++ " : v;",
@@ -611,23 +723,25 @@ emitDeviceKernel mf dt ty nodePtr n =
                                ""
                              ]
                 else
-                  -- Axis reduction (sz > 1)
-                  let useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlen <= 32
-                      useWarpPerOut = rop == RedSum && not useSeqThread && rlen <= 256
+                  -- Axis reduction (sz != 1)
+                  let useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlenHint <= 32
+                      useWarpPerOut = rop == RedSum && not useSeqThread && rlenHint <= 256
                    in if useSeqThread
                         then
-                          [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                            "  size_t idx0 = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                            "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
-                          ]
+                          [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                            ++ dimVoidLines
+                            ++ zeroRlenGuard
+                            ++ [ "  size_t idx0 = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                                 "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;"
+                               ]
                             ++ scalarHoists
-                            ++ [ "  for (size_t o = idx0; o < (size_t)" ++ show sz ++ "ULL; o += stride) {",
-                                 "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;"
+                            ++ [ "  for (size_t o = idx0; o < " ++ cCastSz sz ++ "; o += stride) {",
+                                 "    const size_t base = o * " ++ rlenE ++ ";"
                                ]
                             ++ ( case rop of
                                    RedSum ->
                                      [ "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                                       "    for (size_t r = 0ULL; r < (size_t)" ++ show rlen ++ "ULL; ++r) {",
+                                       "    for (size_t r = 0ULL; r < " ++ rlenE ++ "; ++r) {",
                                        "      const size_t idx = base + r;"
                                      ]
                                        ++ evalVal "      " "idx" "v"
@@ -638,7 +752,7 @@ emitDeviceKernel mf dt ty nodePtr n =
                                    _ ->
                                      evalVal "    " "base" "v0"
                                        ++ [ "    " ++ ty ++ " acc = v0;",
-                                            "    for (size_t r = 1ULL; r < (size_t)" ++ show rlen ++ "ULL; ++r) {",
+                                            "    for (size_t r = 1ULL; r < " ++ rlenE ++ "; ++r) {",
                                             "      const size_t idx = base + r;"
                                           ]
                                        ++ evalVal "      " "idx" "v"
@@ -654,17 +768,18 @@ emitDeviceKernel mf dt ty nodePtr n =
                         else
                           if useWarpPerOut
                             then
-                              -- Warp-per-output (8 warps/block): zero shared memory, zero __syncthreads()!
-                              [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                                "  size_t warp_id = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;",
-                                "  size_t lane = (size_t)threadIdx.x & 31ULL;",
-                                "  size_t warp_stride = ((size_t)blockDim.x * (size_t)gridDim.x) >> 5;"
-                              ]
+                              [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                                ++ dimVoidLines
+                                ++ zeroRlenGuard
+                                ++ [ "  size_t warp_id = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;",
+                                     "  size_t lane = (size_t)threadIdx.x & 31ULL;",
+                                     "  size_t warp_stride = ((size_t)blockDim.x * (size_t)gridDim.x) >> 5;"
+                                   ]
                                 ++ scalarHoists
-                                ++ [ "  for (size_t o = warp_id; o < (size_t)" ++ show sz ++ "ULL; o += warp_stride) {",
-                                     "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                ++ [ "  for (size_t o = warp_id; o < " ++ cCastSz sz ++ "; o += warp_stride) {",
+                                     "    const size_t base = o * " ++ rlenE ++ ";",
                                      "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                                     "    for (size_t r = lane; r < (size_t)" ++ show rlen ++ "ULL; r += 32ULL) {",
+                                     "    for (size_t r = lane; r < " ++ rlenE ++ "; r += 32ULL) {",
                                      "      const size_t idx = base + r;"
                                    ]
                                 ++ evalVal "      " "idx" "v"
@@ -683,16 +798,17 @@ emitDeviceKernel mf dt ty nodePtr n =
                             else
                               if rop == RedSum
                                 then
-                                  -- Block-per-output 1-barrier warp-shuffle reduction
-                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                                    "  __shared__ " ++ ty ++ " warp_sums[8];",
-                                    "  size_t tid = (size_t)threadIdx.x;"
-                                  ]
+                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                                    ++ dimVoidLines
+                                    ++ zeroRlenGuard
+                                    ++ [ "  __shared__ " ++ ty ++ " warp_sums[8];",
+                                         "  size_t tid = (size_t)threadIdx.x;"
+                                       ]
                                     ++ scalarHoists
-                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < (size_t)" ++ show sz ++ "ULL; o += (size_t)gridDim.x) {",
-                                         "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < " ++ cCastSz sz ++ "; o += (size_t)gridDim.x) {",
+                                         "    const size_t base = o * " ++ rlenE ++ ";",
                                          "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                                         "    for (size_t r = tid; r < (size_t)" ++ show rlen ++ "ULL; r += 256ULL) {",
+                                         "    for (size_t r = tid; r < " ++ rlenE ++ "; r += 256ULL) {",
                                          "      const size_t idx = base + r;"
                                        ]
                                     ++ evalVal "      " "idx" "v"
@@ -718,18 +834,19 @@ emitDeviceKernel mf dt ty nodePtr n =
                                          ""
                                        ]
                                 else
-                                  -- Block-per-output deterministic extremum tree reduction
-                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {",
-                                    "  __shared__ " ++ ty ++ " sdata[256];",
-                                    "  __shared__ int svalid[256];",
-                                    "  size_t tid = (size_t)threadIdx.x;"
-                                  ]
+                                  [ "__global__ void htensor_reduce_axis_" ++ nidStr ++ "(" ++ intercalate ", " params ++ ") {" ]
+                                    ++ dimVoidLines
+                                    ++ zeroRlenGuard
+                                    ++ [ "  __shared__ " ++ ty ++ " sdata[256];",
+                                         "  __shared__ int svalid[256];",
+                                         "  size_t tid = (size_t)threadIdx.x;"
+                                       ]
                                     ++ scalarHoists
-                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < (size_t)" ++ show sz ++ "ULL; o += (size_t)gridDim.x) {",
-                                         "    const size_t base = o * (size_t)" ++ show rlen ++ "ULL;",
+                                    ++ [ "  for (size_t o = (size_t)blockIdx.x; o < " ++ cCastSz sz ++ "; o += (size_t)gridDim.x) {",
+                                         "    const size_t base = o * " ++ rlenE ++ ";",
                                          "    int valid = 0;",
                                          "    " ++ ty ++ " acc = " ++ zero ++ ";",
-                                         "    for (size_t r = tid; r < (size_t)" ++ show rlen ++ "ULL; r += 256ULL) {",
+                                         "    for (size_t r = tid; r < " ++ rlenE ++ "; r += 256ULL) {",
                                          "      const size_t idx = base + r;"
                                        ]
                                     ++ evalVal "      " "idx" "v"
@@ -753,140 +870,163 @@ emitDeviceKernel mf dt ty nodePtr n =
                                          ""
                                        ]
         OpContract cs
-          | ctBatch cs > 0 && ctM cs > 0 && ctN cs > 0 && ctK cs == 0,
+          | not (sdIsZero (ctBatch cs))
+              && not (sdIsZero (ctM cs))
+              && not (sdIsZero (ctN cs))
+              && not (sdIsPos (ctK cs)),
             Just _ <- ctC cs ->
               let kName = "htensor_scale_c_" ++ nidStr
-               in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-                    "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-                    "  for (size_t i = idx; i < (size_t)" ++ show (ctBatch cs * ctM cs * ctN cs) ++ "ULL; i += stride) {",
-                    "    dst[i] = " ++ cLiteral dt (ctBeta cs) ++ " * src[i];",
-                    "  }",
-                    "}",
-                    ""
-                  ]
+               in [ "__global__ void " ++ kName ++ "(" ++ withDimParams ["const " ++ ty ++ "* __restrict__ src", ty ++ "* __restrict__ dst"] ++ ") {" ]
+                    ++ dimVoidLines
+                    ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                         "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                         "  for (size_t i = idx; i < " ++ cCastSz (ctBatch cs * ctM cs * ctN cs) ++ "; i += stride) {",
+                         "    dst[i] = " ++ cLiteral dt (ctBeta cs) ++ " * src[i];",
+                         "  }",
+                         "}",
+                         ""
+                       ]
         OpScatter bg ps
-          | sz == 0 -> []
+          | sdIsZero sz -> []
           | otherwise ->
-              let covered = sum [layoutSize (spDstLayout p) | p <- ps]
+              let covered = sum [symLayoutSize (spDstLayout p) | p <- ps]
                   needsFillKernel =
-                    covered < sz && not (isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg))
+                    not (sdGe covered sz) && not (isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg))
                   fillKernel =
                     if needsFillKernel
                       then
-                        [ "__global__ void htensor_scatter_fill_" ++ nidStr ++ "(" ++ ty ++ "* __restrict__ dst) {",
-                          "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                          "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-                          "  const " ++ ty ++ " bg_val = " ++ cLiteral dt bg ++ ";",
-                          "  for (size_t i = idx; i < (size_t)" ++ show sz ++ "ULL; i += stride) {",
-                          "    dst[i] = bg_val;",
-                          "  }",
-                          "}",
-                          ""
-                        ]
+                        [ "__global__ void htensor_scatter_fill_" ++ nidStr ++ "(" ++ withDimParams [ty ++ "* __restrict__ dst"] ++ ") {" ]
+                          ++ dimVoidLines
+                          ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                               "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                               "  const " ++ ty ++ " bg_val = " ++ cLiteral dt bg ++ ";",
+                               "  for (size_t i = idx; i < " ++ cCastSz sz ++ "; i += stride) {",
+                               "    dst[i] = bg_val;",
+                               "  }",
+                               "}",
+                               ""
+                             ]
                       else []
                   pieceKernels = concatMap emitPieceKernel (zip [0 :: Int ..] ps)
                   emitPieceKernel (pIdx, ScatterPiece (ViewRef _ srcLay) dstLay) =
-                    let pSz = layoutSize dstLay
-                     in if pSz == 0 || (isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay)
+                    let pSz = symLayoutSize dstLay
+                     in if sdIsZero pSz || (isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay)
                           then []
                           else
                             let kName = "htensor_scatter_" ++ nidStr ++ "_" ++ show pIdx
                                 srcElem =
                                   if isScalarLayout srcLay
-                                    then "src[" ++ show (layOffset srcLay) ++ "ULL]"
+                                    then "src[" ++ cSz (layOffset srcLay) ++ "]"
                                     else "src[" ++ emitLayoutIndexC "i" srcLay ++ "]"
-                             in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst) {",
-                                  "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
-                                  "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-                                  "  for (size_t i = idx; i < (size_t)" ++ show pSz ++ "ULL; i += stride) {",
-                                  "    dst[" ++ emitLayoutIndexC "i" dstLay ++ "] = " ++ srcElem ++ ";",
-                                  "  }",
-                                  "}",
-                                  ""
-                                ]
+                             in [ "__global__ void " ++ kName ++ "(" ++ withDimParams ["const " ++ ty ++ "* __restrict__ src", ty ++ "* __restrict__ dst"] ++ ") {" ]
+                                  ++ dimVoidLines
+                                  ++ (if sdIsPos pSz || not (isScalarLayout srcLay) then [] else ["  if (" ++ cSz pSz ++ " == 0ULL) return;"])
+                                  ++ [ "  size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;",
+                                       "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
+                                       "  for (size_t i = idx; i < " ++ cCastSz pSz ++ "; i += stride) {",
+                                       "    dst[" ++ emitLayoutIndexC "i" dstLay ++ "] = " ++ srcElem ++ ";",
+                                       "  }",
+                                       "}",
+                                       ""
+                                     ]
                in fillKernel ++ pieceKernels
         _ -> []
 
-emitHostLaunch :: MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
-emitHostLaunch mf dt ty nodePtr n =
+emitHostLaunch :: IM.IntMap Int -> [DimParam] -> MathFlags -> DType -> String -> (NodeId -> String) -> IRNode -> [String]
+emitHostLaunch hints dimParams mf dt ty nodePtr n =
   let dst = nodePtr (nodeId n)
       sz = nodeSize n
       nidStr = show (nodeId n)
       checkLaunch = "  HTENSOR_CUDA_CHECK(cudaGetLastError());"
+      dimCallArgs = ["d" ++ show (unDimId (dpId dp)) | dp <- dimParams]
+      withDimCall baseArgs = intercalate ", " (baseArgs ++ dimCallArgs)
+      guardPos cond stmts =
+        if sdIsPos cond
+          then stmts
+          else ["  if (" ++ cSz cond ++ " > 0ULL) {"] ++ map ("  " ++) stmts ++ ["  }"]
    in case nodeOp n of
         OpInput _ -> []
         OpConst _ -> []
         OpView (ViewRef src lay)
-          | sz == 0 || dst == nodePtr src -> []
+          | sdIsZero sz || dst == nodePtr src -> []
           | isContiguousLayout sz lay ->
-              [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
-                  ++ dst
-                  ++ ", "
-                  ++ ptrWithOffset (nodePtr src) (layOffset lay)
-                  ++ ", (size_t)"
-                  ++ show sz
-                  ++ "ULL * sizeof("
-                  ++ ty
-                  ++ "), cudaMemcpyDeviceToDevice, stream));"
-              ]
+              guardPos
+                sz
+                [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
+                    ++ dst
+                    ++ ", "
+                    ++ ptrWithOffset (nodePtr src) (layOffset lay)
+                    ++ ", "
+                    ++ cCastSz sz
+                    ++ " * sizeof("
+                    ++ ty
+                    ++ "), cudaMemcpyDeviceToDevice, stream));"
+                ]
           | [outR, outC] <- nodeDims n,
             Just (origM, origN) <- matchTransposeLayout outR outC lay ->
-              let gx = (origM + 31) `div` 32
-                  gy = (origN + 31) `div` 32
-               in [ "  htensor_tiled_transpose<<<dim3("
-                      ++ show gx
-                      ++ ", "
-                      ++ show gy
-                      ++ "), dim3(32, 32), 0, stream>>>("
-                      ++ nodePtr src
-                      ++ ", "
-                      ++ dst
-                      ++ ", (size_t)"
-                      ++ show origM
-                      ++ "ULL, (size_t)"
-                      ++ show origN
-                      ++ "ULL);",
-                    checkLaunch
-                  ]
+              let gx = case sdAsConst origM of
+                    Just cm -> show ((cm + 31) `div` 32)
+                    Nothing -> "(unsigned int)((" ++ cCastSz origM ++ " + 31ULL) / 32ULL)"
+                  gy = case sdAsConst origN of
+                    Just cn -> show ((cn + 31) `div` 32)
+                    Nothing -> "(unsigned int)((" ++ cCastSz origN ++ " + 31ULL) / 32ULL)"
+               in guardPos
+                    (origM * origN)
+                    [ "  htensor_tiled_transpose<<<dim3("
+                        ++ gx
+                        ++ ", "
+                        ++ gy
+                        ++ "), dim3(32, 32), 0, stream>>>("
+                        ++ nodePtr src
+                        ++ ", "
+                        ++ dst
+                        ++ ", "
+                        ++ cCastSz origM
+                        ++ ", "
+                        ++ cCastSz origN
+                        ++ ");",
+                      checkLaunch
+                    ]
           | otherwise ->
-              let blocks = cappedGrid1D sz
-               in [ "  htensor_view_"
-                      ++ nidStr
-                      ++ "<<<"
-                      ++ show blocks
-                      ++ ", 256, 0, stream>>>("
-                      ++ nodePtr src
-                      ++ ", "
-                      ++ dst
-                      ++ ");",
-                    checkLaunch
-                  ]
-        OpMapReduce _ _ Nothing | sz == 0 -> []
+              guardPos
+                sz
+                [ "  htensor_view_"
+                    ++ nidStr
+                    ++ "<<<"
+                    ++ grid1DExpr sz
+                    ++ ", 256, 0, stream>>>("
+                    ++ withDimCall [nodePtr src, dst]
+                    ++ ");",
+                  checkLaunch
+                ]
+        OpMapReduce _ _ Nothing | sdIsZero sz -> []
         OpMapReduce xs _ Nothing ->
-          let args = map (nodePtr . vrNode) xs ++ [dst, "(size_t)" ++ show sz ++ "ULL"]
-              blocks = cappedGrid1D sz
-           in [ "  htensor_fused_ew_"
-                  ++ nidStr
-                  ++ "<<<"
-                  ++ show blocks
-                  ++ ", 256, 0, stream>>>("
-                  ++ intercalate ", " args
-                  ++ ");",
-                checkLaunch
-              ]
-        OpMapReduce _ _ (Just _) | sz == 0 -> []
-        OpMapReduce _ _ (Just (ReduceSpec _ 0)) ->
-          [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
-              ++ dst
-              ++ ", 0, (size_t)"
-              ++ show sz
-              ++ "ULL * sizeof("
-              ++ ty
-              ++ "), stream));"
-          ]
+          let args = map (nodePtr . vrNode) xs ++ [dst, cCastSz sz]
+           in guardPos
+                sz
+                [ "  htensor_fused_ew_"
+                    ++ nidStr
+                    ++ "<<<"
+                    ++ grid1DExpr sz
+                    ++ ", 256, 0, stream>>>("
+                    ++ withDimCall args
+                    ++ ");",
+                  checkLaunch
+                ]
+        OpMapReduce _ _ (Just _) | sdIsZero sz -> []
+        OpMapReduce _ _ (Just (ReduceSpec _ rlen)) | sdIsZero rlen ->
+          guardPos
+            sz
+            [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
+                ++ dst
+                ++ ", 0, "
+                ++ cCastSz sz
+                ++ " * sizeof("
+                ++ ty
+                ++ "), stream));"
+            ]
         OpMapReduce xs _ (Just (ReduceSpec rop rlen))
-          | sz == 1,
+          | sdIsOne sz,
             isDirectContigSumAll n,
             [ViewRef dep _] <- xs ->
               if dt /= I64 && not (allowReassoc mf)
@@ -895,186 +1035,247 @@ emitHostLaunch mf dt ty nodePtr n =
                       ++ nodePtr dep
                       ++ ", "
                       ++ dst
-                      ++ ", (size_t)"
-                      ++ show rlen
-                      ++ "ULL);",
+                      ++ ", "
+                      ++ cCastSz rlen
+                      ++ ");",
                     checkLaunch
                   ]
-                else
-                  let nblocks = min 256 ((rlen + 1023) `div` 1024)
-                   in if nblocks <= 1
-                        then
-                          [ "  htensor_sum_all_det<<<1, 256, 0, stream>>>("
-                              ++ nodePtr dep
-                              ++ ", "
-                              ++ dst
-                              ++ ", (size_t)"
-                              ++ show rlen
-                              ++ "ULL);",
-                            checkLaunch
-                          ]
-                        else
-                          [ "  if (d_reduce_ws != NULL) {",
-                            "    htensor_sum_all_det<<<"
-                              ++ show nblocks
-                              ++ ", 256, 0, stream>>>("
-                              ++ nodePtr dep
-                              ++ ", d_reduce_ws, (size_t)"
-                              ++ show rlen
-                              ++ "ULL);",
-                            "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
-                            "    htensor_sum_all_det<<<1, 256, 0, stream>>>(d_reduce_ws, "
-                              ++ dst
-                              ++ ", (size_t)"
-                              ++ show nblocks
-                              ++ "ULL);",
-                            "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
-                            "  } else {",
-                            "    htensor_sum_all_det<<<1, 256, 0, stream>>>("
-                              ++ nodePtr dep
-                              ++ ", "
-                              ++ dst
-                              ++ ", (size_t)"
-                              ++ show rlen
-                              ++ "ULL);",
-                            "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
-                            "  }"
-                          ]
-          | sz == 1 ->
+                else case sdAsConst rlen of
+                  Just rlenC ->
+                    let nblocks = min 256 ((rlenC + 1023) `div` 1024)
+                     in if nblocks <= 1
+                          then
+                            [ "  htensor_sum_all_det<<<1, 256, 0, stream>>>("
+                                ++ nodePtr dep
+                                ++ ", "
+                                ++ dst
+                                ++ ", "
+                                ++ cCastSz rlen
+                                ++ ");",
+                              checkLaunch
+                            ]
+                          else
+                            [ "  if (d_reduce_ws != NULL) {",
+                              "    htensor_sum_all_det<<<"
+                                ++ show nblocks
+                                ++ ", 256, 0, stream>>>("
+                                ++ nodePtr dep
+                                ++ ", d_reduce_ws, "
+                                ++ cCastSz rlen
+                                ++ ");",
+                              "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                              "    htensor_sum_all_det<<<1, 256, 0, stream>>>(d_reduce_ws, "
+                                ++ dst
+                                ++ ", (size_t)"
+                                ++ show nblocks
+                                ++ "ULL);",
+                              "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                              "  } else {",
+                              "    htensor_sum_all_det<<<1, 256, 0, stream>>>("
+                                ++ nodePtr dep
+                                ++ ", "
+                                ++ dst
+                                ++ ", "
+                                ++ cCastSz rlen
+                                ++ ");",
+                              "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                              "  }"
+                            ]
+                  Nothing ->
+                    [ "  {",
+                      "    size_t _rlen = " ++ cCastSz rlen ++ ";",
+                      "    size_t _nb = (_rlen + 1023ULL) / 1024ULL;",
+                      "    if (_nb > 256ULL) _nb = 256ULL;",
+                      "    if (_nb <= 1ULL || d_reduce_ws == NULL) {",
+                      "      htensor_sum_all_det<<<1, 256, 0, stream>>>(" ++ nodePtr dep ++ ", " ++ dst ++ ", _rlen);",
+                      "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                      "    } else {",
+                      "      htensor_sum_all_det<<<(unsigned int)_nb, 256, 0, stream>>>(" ++ nodePtr dep ++ ", d_reduce_ws, _rlen);",
+                      "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                      "      htensor_sum_all_det<<<1, 256, 0, stream>>>(d_reduce_ws, " ++ dst ++ ", _nb);",
+                      "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                      "    }",
+                      "  }"
+                    ]
+          | sdIsOne sz ->
               let inArgs = map (nodePtr . vrNode) xs
                in if rop == RedSum && dt /= I64 && not (allowReassoc mf)
                     then
                       [ "  htensor_reduce_strict_"
                           ++ nidStr
                           ++ "<<<1, 1, 0, stream>>>("
-                          ++ intercalate ", " (inArgs ++ [dst])
+                          ++ withDimCall (inArgs ++ [dst])
                           ++ ");",
                         checkLaunch
                       ]
                     else
-                      let nblocks = min 256 ((rlen + 1023) `div` 1024)
-                          stage2Fn = case rop of
+                      let stage2Fn = case rop of
                             RedSum -> "htensor_sum_all_det"
                             RedMax -> "htensor_max_all_det"
                             RedMin -> "htensor_min_all_det"
-                       in if nblocks <= 1
-                            then
-                              [ "  htensor_reduce_det_"
-                                  ++ nidStr
-                                  ++ "<<<1, 256, 0, stream>>>("
-                                  ++ intercalate ", " (inArgs ++ [dst])
-                                  ++ ");",
-                                checkLaunch
-                              ]
-                            else
-                              [ "  if (d_reduce_ws != NULL) {",
-                                "    htensor_reduce_det_"
-                                  ++ nidStr
-                                  ++ "<<<"
-                                  ++ show nblocks
-                                  ++ ", 256, 0, stream>>>("
-                                  ++ intercalate ", " (inArgs ++ ["d_reduce_ws"])
-                                  ++ ");",
-                                "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
-                                "    "
-                                  ++ stage2Fn
-                                  ++ "<<<1, 256, 0, stream>>>(d_reduce_ws, "
-                                  ++ dst
-                                  ++ ", (size_t)"
-                                  ++ show nblocks
-                                  ++ "ULL);",
-                                "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
-                                "  } else {",
-                                "    htensor_reduce_det_"
-                                  ++ nidStr
-                                  ++ "<<<1, 256, 0, stream>>>("
-                                  ++ intercalate ", " (inArgs ++ [dst])
-                                  ++ ");",
-                                "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                       in case sdAsConst rlen of
+                            Just rlenC ->
+                              let nblocks = min 256 ((rlenC + 1023) `div` 1024)
+                               in if nblocks <= 1
+                                    then
+                                      [ "  htensor_reduce_det_"
+                                          ++ nidStr
+                                          ++ "<<<1, 256, 0, stream>>>("
+                                          ++ withDimCall (inArgs ++ [dst])
+                                          ++ ");",
+                                        checkLaunch
+                                      ]
+                                    else
+                                      [ "  if (d_reduce_ws != NULL) {",
+                                        "    htensor_reduce_det_"
+                                          ++ nidStr
+                                          ++ "<<<"
+                                          ++ show nblocks
+                                          ++ ", 256, 0, stream>>>("
+                                          ++ withDimCall (inArgs ++ ["d_reduce_ws"])
+                                          ++ ");",
+                                        "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                        "    "
+                                          ++ stage2Fn
+                                          ++ "<<<1, 256, 0, stream>>>(d_reduce_ws, "
+                                          ++ dst
+                                          ++ ", (size_t)"
+                                          ++ show nblocks
+                                          ++ "ULL);",
+                                        "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                        "  } else {",
+                                        "    htensor_reduce_det_"
+                                          ++ nidStr
+                                          ++ "<<<1, 256, 0, stream>>>("
+                                          ++ withDimCall (inArgs ++ [dst])
+                                          ++ ");",
+                                        "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                        "  }"
+                                      ]
+                            Nothing ->
+                              [ "  {",
+                                "    size_t _rlen = " ++ cCastSz rlen ++ ";",
+                                "    size_t _nb = (_rlen + 1023ULL) / 1024ULL;",
+                                "    if (_nb > 256ULL) _nb = 256ULL;",
+                                "    if (_nb <= 1ULL || d_reduce_ws == NULL) {",
+                                "      htensor_reduce_det_" ++ nidStr ++ "<<<1, 256, 0, stream>>>(" ++ withDimCall (inArgs ++ [dst]) ++ ");",
+                                "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                "    } else {",
+                                "      htensor_reduce_det_" ++ nidStr ++ "<<<(unsigned int)_nb, 256, 0, stream>>>(" ++ withDimCall (inArgs ++ ["d_reduce_ws"]) ++ ");",
+                                "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                "      " ++ stage2Fn ++ "<<<1, 256, 0, stream>>>(d_reduce_ws, " ++ dst ++ ", _nb);",
+                                "      HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                                "    }",
                                 "  }"
                               ]
           | otherwise ->
               let inArgs = map (nodePtr . vrNode) xs ++ [dst]
-                  useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlen <= 32
-                  useWarpPerOut = rop == RedSum && not useSeqThread && rlen <= 256
-                  blocks =
+                  rlenHint = evalSymDimHint hints defaultDimHint rlen
+                  useSeqThread = (rop == RedSum && dt /= I64 && not (allowReassoc mf)) || rlenHint <= 32
+                  useWarpPerOut = rop == RedSum && not useSeqThread && rlenHint <= 256
+                  blocksExpr =
                     if useSeqThread
-                      then cappedGrid1D sz
+                      then grid1DExpr sz
                       else
                         if useWarpPerOut
-                          then max 1 (min 65535 ((sz + 7) `div` 8))
-                          else min 65535 sz
-               in [ "  htensor_reduce_axis_"
-                      ++ nidStr
-                      ++ "<<<"
-                      ++ show blocks
-                      ++ ", 256, 0, stream>>>("
-                      ++ intercalate ", " inArgs
-                      ++ ");",
-                    checkLaunch
-                  ]
-        OpContract cs ->
-          emitContractCUDA dt ty nodePtr dst nidStr cs
-        OpScatter bg ps
-          | sz == 0 -> []
-          | otherwise ->
-              let covered = sum [layoutSize (spDstLayout p) | p <- ps]
-                  bgLaunch
-                    | covered >= sz = []
-                    | isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg) =
-                        [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
-                            ++ dst
-                            ++ ", 0, (size_t)"
-                            ++ show sz
-                            ++ "ULL * sizeof("
-                            ++ ty
-                            ++ "), stream));"
-                        ]
-                    | otherwise =
-                        [ "  htensor_scatter_fill_"
+                          then warpGrid1DExpr sz
+                          else blockOutGrid1DExpr sz
+                  launchLines =
+                    if sdIsPos rlen
+                      then
+                        [ "  htensor_reduce_axis_"
                             ++ nidStr
                             ++ "<<<"
-                            ++ show (cappedGrid1D sz)
+                            ++ blocksExpr
                             ++ ", 256, 0, stream>>>("
-                            ++ dst
+                            ++ withDimCall inArgs
                             ++ ");",
                           checkLaunch
                         ]
+                      else
+                        [ "  if (" ++ cSz rlen ++ " == 0ULL) {",
+                          "    HTENSOR_CUDA_CHECK(cudaMemsetAsync(" ++ dst ++ ", 0, " ++ cCastSz sz ++ " * sizeof(" ++ ty ++ "), stream));",
+                          "  } else {",
+                          "    htensor_reduce_axis_"
+                            ++ nidStr
+                            ++ "<<<"
+                            ++ blocksExpr
+                            ++ ", 256, 0, stream>>>("
+                            ++ withDimCall inArgs
+                            ++ ");",
+                          "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+                          "  }"
+                        ]
+               in guardPos sz launchLines
+        OpContract cs ->
+          emitContractCUDA dimCallArgs dt ty nodePtr dst nidStr cs
+        OpScatter bg ps
+          | sdIsZero sz -> []
+          | otherwise ->
+              let covered = sum [symLayoutSize (spDstLayout p) | p <- ps]
+                  bgLaunch
+                    | sdGe covered sz = []
+                    | isPosZeroLit bg || (dt == I64 && isAnyZeroLit bg) =
+                        guardPos
+                          sz
+                          [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
+                              ++ dst
+                              ++ ", 0, "
+                              ++ cCastSz sz
+                              ++ " * sizeof("
+                              ++ ty
+                              ++ "), stream));"
+                          ]
+                    | otherwise =
+                        guardPos
+                          sz
+                          [ "  htensor_scatter_fill_"
+                              ++ nidStr
+                              ++ "<<<"
+                              ++ grid1DExpr sz
+                              ++ ", 256, 0, stream>>>("
+                              ++ withDimCall [dst]
+                              ++ ");",
+                            checkLaunch
+                          ]
                   pieceLaunches = concatMap emitPieceLaunch (zip [0 :: Int ..] ps)
                   emitPieceLaunch (pIdx, ScatterPiece (ViewRef srcId srcLay) dstLay) =
-                    let pSz = layoutSize dstLay
-                     in if pSz == 0
+                    let pSz = symLayoutSize dstLay
+                     in if sdIsZero pSz
                           then []
                           else
                             if isContiguousLayout pSz srcLay && isContiguousLayout pSz dstLay
                               then
-                                [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
-                                    ++ ptrWithOffset dst (layOffset dstLay)
-                                    ++ ", "
-                                    ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
-                                    ++ ", (size_t)"
-                                    ++ show pSz
-                                    ++ "ULL * sizeof("
-                                    ++ ty
-                                    ++ "), cudaMemcpyDeviceToDevice, stream));"
-                                ]
+                                guardPos
+                                  pSz
+                                  [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
+                                      ++ ptrWithOffset dst (layOffset dstLay)
+                                      ++ ", "
+                                      ++ ptrWithOffset (nodePtr srcId) (layOffset srcLay)
+                                      ++ ", "
+                                      ++ cCastSz pSz
+                                      ++ " * sizeof("
+                                      ++ ty
+                                      ++ "), cudaMemcpyDeviceToDevice, stream));"
+                                  ]
                               else
-                                [ "  htensor_scatter_"
-                                    ++ nidStr
-                                    ++ "_"
-                                    ++ show pIdx
-                                    ++ "<<<"
-                                    ++ show (cappedGrid1D pSz)
-                                    ++ ", 256, 0, stream>>>("
-                                    ++ nodePtr srcId
-                                    ++ ", "
-                                    ++ dst
-                                    ++ ");",
-                                  checkLaunch
-                                ]
+                                guardPos
+                                  pSz
+                                  [ "  htensor_scatter_"
+                                      ++ nidStr
+                                      ++ "_"
+                                      ++ show pIdx
+                                      ++ "<<<"
+                                      ++ grid1DExpr pSz
+                                      ++ ", 256, 0, stream>>>("
+                                      ++ withDimCall [nodePtr srcId, dst]
+                                      ++ ");",
+                                    checkLaunch
+                                  ]
                in bgLaunch ++ pieceLaunches
 
 emitContractCUDA ::
+  [String] ->
   DType ->
   String ->
   (NodeId -> String) ->
@@ -1082,31 +1283,9 @@ emitContractCUDA ::
   String ->
   ContractSpec ->
   [String]
-emitContractCUDA dt ty nodePtr dst nidStr cs
-  | batch == 0 || m == 0 || n' == 0 = []
-  | k == 0 = case ctC cs of
-      Nothing ->
-        [ "  HTENSOR_CUDA_CHECK(cudaMemsetAsync("
-            ++ dst
-            ++ ", 0, (size_t)"
-            ++ show (batch * m * n')
-            ++ "ULL * sizeof("
-            ++ ty
-            ++ "), stream));"
-        ]
-      Just (ViewRef cId cLay) ->
-        let blocks = cappedGrid1D (batch * m * n')
-         in [ "  htensor_scale_c_"
-                ++ nidStr
-                ++ "<<<"
-                ++ show blocks
-                ++ ", 256, 0, stream>>>("
-                ++ ptrWithOffset (nodePtr cId) (layOffset cLay)
-                ++ ", "
-                ++ dst
-                ++ ");",
-              "  HTENSOR_CUDA_CHECK(cudaGetLastError());"
-            ]
+emitContractCUDA dimCallArgs dt ty nodePtr dst nidStr cs
+  | sdIsZero batch || sdIsZero m || sdIsZero n' = []
+  | sdIsZero k = emitZeroK
   | otherwise =
       let BatchedMatrixLayout offA ta lda strideA =
             case matchBatchedMatrixLayout m k batch (vrLayout (ctA cs)) of
@@ -1122,15 +1301,15 @@ emitContractCUDA dt ty nodePtr dst nidStr cs
           prepC = case ctC cs of
             Nothing -> []
             Just (ViewRef cId cLay)
-              | nodePtr cId == dst && layOffset cLay == 0 -> []
+              | nodePtr cId == dst && sdIsZero (layOffset cLay) -> []
               | otherwise ->
                   [ "  HTENSOR_CUDA_CHECK(cudaMemcpyAsync("
                       ++ dst
                       ++ ", "
                       ++ ptrWithOffset (nodePtr cId) (layOffset cLay)
-                      ++ ", (size_t)"
-                      ++ show totalElems
-                      ++ "ULL * sizeof("
+                      ++ ", "
+                      ++ cCastSz totalElems
+                      ++ " * sizeof("
                       ++ ty
                       ++ "), cudaMemcpyDeviceToDevice, stream));"
                   ]
@@ -1141,137 +1320,180 @@ emitContractCUDA dt ty nodePtr dst nidStr cs
           hasBetaInt = case ctC cs of
             Nothing -> "0"
             Just _ -> "1"
-       in prepC
-            ++ case dt of
-              I64 ->
-                let gx = (m + 15) `div` 16
-                    gy = (n' + 15) `div` 16
-                    taInt = if ta then "1" else "0"
-                    tbInt = if tb then "1" else "0"
-                 in [ "  htensor_int_gemm<<<dim3("
-                        ++ show gx
-                        ++ ", "
-                        ++ show gy
-                        ++ ", "
-                        ++ show batch
-                        ++ "), dim3(16, 16), 0, stream>>>("
-                        ++ aBase
-                        ++ ", "
-                        ++ taInt
-                        ++ ", (size_t)"
-                        ++ show lda
-                        ++ "ULL, (size_t)"
-                        ++ show strideA
-                        ++ "ULL, "
-                        ++ bBase
-                        ++ ", "
-                        ++ tbInt
-                        ++ ", (size_t)"
-                        ++ show ldb
-                        ++ "ULL, (size_t)"
-                        ++ show strideB
-                        ++ "ULL, "
-                        ++ dst
-                        ++ ", (size_t)"
-                        ++ show (m * n')
-                        ++ "ULL, (size_t)"
-                        ++ show m
-                        ++ "ULL, (size_t)"
-                        ++ show k
-                        ++ "ULL, (size_t)"
-                        ++ show n'
-                        ++ "ULL, "
-                        ++ alphaStr
-                        ++ ", "
-                        ++ betaStr
-                        ++ ", "
-                        ++ hasBetaInt
-                        ++ ");",
-                      "  HTENSOR_CUDA_CHECK(cudaGetLastError());"
-                    ]
-              _ ->
-                let cTa = if ta then "CUBLAS_OP_T" else "CUBLAS_OP_N"
-                    cTb = if tb then "CUBLAS_OP_T" else "CUBLAS_OP_N"
-                    ldc = m
-                 in if batch == 1
-                      then
-                        let gemmFn = case dt of
-                              F32 -> "cublasSgemm"
-                              _ -> "cublasDgemm"
-                         in [ "  {",
-                              "    const " ++ ty ++ " alpha = " ++ alphaStr ++ ";",
-                              "    const " ++ ty ++ " beta = " ++ betaStr ++ ";",
-                              "    HTENSOR_CUBLAS_CHECK("
-                                ++ gemmFn
-                                ++ "(handle, "
-                                ++ cTa
-                                ++ ", "
-                                ++ cTb
-                                ++ ", "
-                                ++ show m
-                                ++ ", "
-                                ++ show n'
-                                ++ ", "
-                                ++ show k
-                                ++ ", &alpha, "
-                                ++ aBase
-                                ++ ", "
-                                ++ show lda
-                                ++ ", "
-                                ++ bBase
-                                ++ ", "
-                                ++ show ldb
-                                ++ ", &beta, "
-                                ++ dst
-                                ++ ", "
-                                ++ show ldc
-                                ++ "));",
-                              "  }"
-                            ]
-                      else
-                        let gemmFn = case dt of
-                              F32 -> "cublasSgemmStridedBatched"
-                              _ -> "cublasDgemmStridedBatched"
-                         in [ "  {",
-                              "    const " ++ ty ++ " alpha = " ++ alphaStr ++ ";",
-                              "    const " ++ ty ++ " beta = " ++ betaStr ++ ";",
-                              "    HTENSOR_CUBLAS_CHECK("
-                                ++ gemmFn
-                                ++ "(handle, "
-                                ++ cTa
-                                ++ ", "
-                                ++ cTb
-                                ++ ", "
-                                ++ show m
-                                ++ ", "
-                                ++ show n'
-                                ++ ", "
-                                ++ show k
-                                ++ ", &alpha, "
-                                ++ aBase
-                                ++ ", "
-                                ++ show lda
-                                ++ ", (long long)"
-                                ++ show strideA
-                                ++ "LL, "
-                                ++ bBase
-                                ++ ", "
-                                ++ show ldb
-                                ++ ", (long long)"
-                                ++ show strideB
-                                ++ "LL, &beta, "
-                                ++ dst
-                                ++ ", "
-                                ++ show ldc
-                                ++ ", (long long)"
-                                ++ show (m * n')
-                                ++ "LL, "
-                                ++ show batch
-                                ++ "));",
-                              "  }"
-                            ]
+          coreBody =
+            prepC
+              ++ case dt of
+                I64 ->
+                  let gx = case sdAsConst m of
+                        Just cm -> show ((cm + 15) `div` 16)
+                        Nothing -> "(unsigned int)((" ++ cCastSz m ++ " + 15ULL) / 16ULL)"
+                      gy = case sdAsConst n' of
+                        Just cn -> show ((cn + 15) `div` 16)
+                        Nothing -> "(unsigned int)((" ++ cCastSz n' ++ " + 15ULL) / 16ULL)"
+                      gz = case sdAsConst batch of
+                        Just cb -> show cb
+                        Nothing -> "(unsigned int)(" ++ cCastSz batch ++ ")"
+                      taInt = if ta then "1" else "0"
+                      tbInt = if tb then "1" else "0"
+                   in [ "  htensor_int_gemm<<<dim3("
+                          ++ gx
+                          ++ ", "
+                          ++ gy
+                          ++ ", "
+                          ++ gz
+                          ++ "), dim3(16, 16), 0, stream>>>("
+                          ++ aBase
+                          ++ ", "
+                          ++ taInt
+                          ++ ", "
+                          ++ cCastSz lda
+                          ++ ", "
+                          ++ cCastSz strideA
+                          ++ ", "
+                          ++ bBase
+                          ++ ", "
+                          ++ tbInt
+                          ++ ", "
+                          ++ cCastSz ldb
+                          ++ ", "
+                          ++ cCastSz strideB
+                          ++ ", "
+                          ++ dst
+                          ++ ", "
+                          ++ cCastSz (m * n')
+                          ++ ", "
+                          ++ cCastSz m
+                          ++ ", "
+                          ++ cCastSz k
+                          ++ ", "
+                          ++ cCastSz n'
+                          ++ ", "
+                          ++ alphaStr
+                          ++ ", "
+                          ++ betaStr
+                          ++ ", "
+                          ++ hasBetaInt
+                          ++ ");",
+                        "  HTENSOR_CUDA_CHECK(cudaGetLastError());"
+                      ]
+                _ ->
+                  let cTa = if ta then "CUBLAS_OP_T" else "CUBLAS_OP_N"
+                      cTb = if tb then "CUBLAS_OP_T" else "CUBLAS_OP_N"
+                      ldc = sdMax1 m
+                   in if sdIsOne batch
+                        then
+                          let gemmFn = case dt of
+                                F32 -> "cublasSgemm"
+                                _ -> "cublasDgemm"
+                           in [ "  {",
+                                "    const " ++ ty ++ " alpha = " ++ alphaStr ++ ";",
+                                "    const " ++ ty ++ " beta = " ++ betaStr ++ ";",
+                                "    HTENSOR_CUBLAS_CHECK("
+                                  ++ gemmFn
+                                  ++ "(handle, "
+                                  ++ cTa
+                                  ++ ", "
+                                  ++ cTb
+                                  ++ ", "
+                                  ++ cBlasInt m
+                                  ++ ", "
+                                  ++ cBlasInt n'
+                                  ++ ", "
+                                  ++ cBlasInt k
+                                  ++ ", &alpha, "
+                                  ++ aBase
+                                  ++ ", "
+                                  ++ cBlasInt lda
+                                  ++ ", "
+                                  ++ bBase
+                                  ++ ", "
+                                  ++ cBlasInt ldb
+                                  ++ ", &beta, "
+                                  ++ dst
+                                  ++ ", "
+                                  ++ cBlasInt ldc
+                                  ++ "));",
+                                "  }"
+                              ]
+                        else
+                          let gemmFn = case dt of
+                                F32 -> "cublasSgemmStridedBatched"
+                                _ -> "cublasDgemmStridedBatched"
+                           in [ "  {",
+                                "    const " ++ ty ++ " alpha = " ++ alphaStr ++ ";",
+                                "    const " ++ ty ++ " beta = " ++ betaStr ++ ";",
+                                "    HTENSOR_CUBLAS_CHECK("
+                                  ++ gemmFn
+                                  ++ "(handle, "
+                                  ++ cTa
+                                  ++ ", "
+                                  ++ cTb
+                                  ++ ", "
+                                  ++ cBlasInt m
+                                  ++ ", "
+                                  ++ cBlasInt n'
+                                  ++ ", "
+                                  ++ cBlasInt k
+                                  ++ ", &alpha, "
+                                  ++ aBase
+                                  ++ ", "
+                                  ++ cBlasInt lda
+                                  ++ ", "
+                                  ++ cLongLong strideA
+                                  ++ ", "
+                                  ++ bBase
+                                  ++ ", "
+                                  ++ cBlasInt ldb
+                                  ++ ", "
+                                  ++ cLongLong strideB
+                                  ++ ", &beta, "
+                                  ++ dst
+                                  ++ ", "
+                                  ++ cBlasInt ldc
+                                  ++ ", "
+                                  ++ cLongLong (m * n')
+                                  ++ ", "
+                                  ++ cBlasInt batch
+                                  ++ "));",
+                                "  }"
+                              ]
+          guardedK =
+            if sdIsPos k
+              then coreBody
+              else
+                ["  if (" ++ cSz k ++ " == 0ULL) {"]
+                  ++ map ("  " ++) emitZeroK
+                  ++ ["  } else {"]
+                  ++ map ("  " ++) coreBody
+                  ++ ["  }"]
+       in if sdIsPos totalElems
+            then guardedK
+            else ["  if (" ++ cSz totalElems ++ " > 0ULL) {"] ++ map ("  " ++) guardedK ++ ["  }"]
   where
     batch = ctBatch cs
     m = ctM cs
     k = ctK cs
     n' = ctN cs
+    withDimCall baseArgs = intercalate ", " (baseArgs ++ dimCallArgs)
+    emitZeroK = case ctC cs of
+      Nothing ->
+        [ "  if (" ++ cSz (batch * m * n') ++ " > 0ULL) HTENSOR_CUDA_CHECK(cudaMemsetAsync("
+            ++ dst
+            ++ ", 0, "
+            ++ cCastSz (batch * m * n')
+            ++ " * sizeof("
+            ++ ty
+            ++ "), stream));"
+        ]
+      Just (ViewRef cId cLay) ->
+        [ "  if (" ++ cSz (batch * m * n') ++ " > 0ULL) {",
+          "    htensor_scale_c_"
+            ++ nidStr
+            ++ "<<<"
+            ++ grid1DExpr (batch * m * n')
+            ++ ", 256, 0, stream>>>("
+            ++ withDimCall [ptrWithOffset (nodePtr cId) (layOffset cLay), dst]
+            ++ ");",
+          "    HTENSOR_CUDA_CHECK(cudaGetLastError());",
+          "  }"
+        ]

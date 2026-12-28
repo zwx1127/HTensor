@@ -27,6 +27,7 @@ module Data.Tensor.Compiler.Layout
     expandAxisLayout,
     reduceAxisLayout,
     batchedTransposeLayout,
+    symLayoutSize,
     layoutSize,
     isZeroSizeLayout,
     isIdentityLayout,
@@ -36,143 +37,150 @@ module Data.Tensor.Compiler.Layout
     isBroadcastRow2D,
     isBroadcastCol2D,
     evalLayout,
+    evalLayoutWith,
     composeLayout,
     matchTransposeLayout,
     matchMatrixLayout,
     matchBatchedMatrixLayout,
     emitLayoutIndexC,
+    emitLayoutIndexWithC,
   )
 where
 
+import Data.IntMap.Strict (IntMap)
+import qualified Data.IntMap.Strict as IM
 import Data.List (intercalate, sortBy)
-import Data.Ord (comparing)
+import Data.Tensor.Compiler.SymDim
 
--- | A single @(extent, stride)@ mode in a column-major hierarchical layout.
+-- | A single @(extent, stride)@ mode in a column-major hierarchical algebraic layout.
 data Mode = Mode
-  { modeExtent :: !Int,
-    modeStride :: !Int
+  { modeExtent :: !SymDim,
+    modeStride :: !SymDim
   }
   deriving (Eq, Ord, Show)
 
--- | First-class hierarchical affine index layout (CuTe-style Layout Algebra).
--- Evaluates logical linear index @lin@ in @[0 .. layoutSize l - 1]@ via
+-- | First-class hierarchical affine index layout over the 'SymDim' polynomial ring
+-- (CuTe-style Algebraic Layout System).
+-- Evaluates logical linear index @lin@ in @[0 .. symLayoutSize l - 1]@ via
 -- mixed-radix column-major coordinate decomposition over @layModes@:
 --
 -- @addr(lin) = layOffset + sum_k (coord_k * stride_k)@
 data IndexLayout = IndexLayout
-  { layOffset :: !Int,
+  { layOffset :: !SymDim,
     layModes :: ![Mode]
   }
   deriving (Eq, Ord, Show)
 
--- | BLAS-compatible 2D matrix view descriptor.
+-- | BLAS-compatible 2D matrix view descriptor (with symbolic offset and leading dimension).
 data MatrixLayout = MatrixLayout
-  { mlOffset :: !Int,
+  { mlOffset :: !SymDim,
     mlTrans :: !Bool,
-    mlLD :: !Int
+    mlLD :: !SymDim
   }
   deriving (Eq, Ord, Show)
 
 -- | Strided-batched BLAS 3D matrix view descriptor (@m x n x batch@).
 data BatchedMatrixLayout = BatchedMatrixLayout
-  { bmlOffset :: !Int,
+  { bmlOffset :: !SymDim,
     bmlTrans :: !Bool,
-    bmlLD :: !Int,
-    bmlBatchStride :: !Int
+    bmlLD :: !SymDim,
+    bmlBatchStride :: !SymDim
   }
   deriving (Eq, Ord, Show)
 
--- | Column-major strides for a shape list (e.g. @[2,3,4] -> [1,2,6]@).
-colMajorStrides :: [Int] -> [Int]
+-- | Column-major symbolic strides for a shape list (e.g. @[64, seq, batch] -> [1, 64, 64*seq]@).
+colMajorStrides :: [SymDim] -> [SymDim]
 colMajorStrides [] = []
 colMajorStrides dims = scanl (*) 1 (init dims)
 
 emptyLayout :: IndexLayout
 emptyLayout = IndexLayout 0 [Mode 0 0]
 
--- | Canonicalize an 'IndexLayout' via the algebraic coalescing law:
+-- | Canonicalize an 'IndexLayout' via the algebraic coalescing law in @Z[DimAtom]@:
 --
 --   * Any zero-extent mode collapses to 'emptyLayout'.
 --   * Extent-1 modes carry no index information and are dropped.
 --   * Adjacent zero-stride modes merge.
---   * Adjacent contiguous modes @(d0, s0), (d1, d0 * s0)@ merge into @(d0 * d1, s0)@.
+--   * Adjacent contiguous modes @(d0, s0), (d1, d0 * s0)@ merge into @(d0 * d1, s0)@
+--     even when @d0, d1, s0@ are symbolic polynomials!
 normalizeLayout :: IndexLayout -> IndexLayout
 normalizeLayout (IndexLayout off ms)
-  | any ((== 0) . modeExtent) ms = emptyLayout
+  | any (sdIsZero . modeExtent) ms = emptyLayout
   | otherwise = IndexLayout off (coalesce ms)
   where
     coalesce [] = []
-    coalesce (Mode 1 _ : rest) = coalesce rest
+    coalesce (Mode d _ : rest) | sdIsOne d = coalesce rest
     coalesce (m : rest) = case coalesce rest of
       [] -> [m]
       (m2 : rest2)
-        | modeStride m == 0 && modeStride m2 == 0 ->
+        | sdIsZero (modeStride m) && sdIsZero (modeStride m2) ->
             Mode (modeExtent m * modeExtent m2) 0 : rest2
         | modeStride m2 == modeExtent m * modeStride m ->
             Mode (modeExtent m * modeExtent m2) (modeStride m) : rest2
         | otherwise -> m : m2 : rest2
 
-idLayout :: [Int] -> IndexLayout
+idLayout :: [SymDim] -> IndexLayout
 idLayout dims =
   let sz = product dims
-   in if sz == 0
+   in if sdIsZero sz
         then emptyLayout
         else normalizeLayout (IndexLayout 0 [Mode sz 1])
 
-constOffsetLayout :: Int -> Int -> IndexLayout
+constOffsetLayout :: SymDim -> SymDim -> IndexLayout
 constOffsetLayout off sz
-  | sz <= 0 = emptyLayout
-  | sz == 1 = IndexLayout off []
+  | sdIsZero sz = emptyLayout
+  | Just c <- sdAsConst sz, c < 0 = emptyLayout
+  | sdIsOne sz = IndexLayout off []
   | otherwise = IndexLayout off [Mode sz 0]
 
-scalarLayout :: Int -> IndexLayout
+scalarLayout :: SymDim -> IndexLayout
 scalarLayout = constOffsetLayout 0
 
-transposeLayout :: Int -> Int -> IndexLayout
+transposeLayout :: SymDim -> SymDim -> IndexLayout
 transposeLayout m n
-  | m == 0 || n == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout 0 [Mode n m, Mode m 1])
 
-broadcastRowLayout :: Int -> Int -> IndexLayout
+broadcastRowLayout :: SymDim -> SymDim -> IndexLayout
 broadcastRowLayout m n
-  | m == 0 || n == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout 0 [Mode m 0, Mode n 1])
 
-broadcastColLayout :: Int -> Int -> IndexLayout
+broadcastColLayout :: SymDim -> SymDim -> IndexLayout
 broadcastColLayout m n
-  | m == 0 || n == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout 0 [Mode m 1, Mode n 0])
 
-broadcastScalarLayout :: Int -> IndexLayout
+broadcastScalarLayout :: SymDim -> IndexLayout
 broadcastScalarLayout = scalarLayout
 
-rowLayout :: Int -> Int -> Int -> IndexLayout
+rowLayout :: SymDim -> SymDim -> SymDim -> IndexLayout
 rowLayout rowIdx m n
-  | m == 0 || n == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout rowIdx [Mode n m])
 
-colLayout :: Int -> Int -> Int -> IndexLayout
+colLayout :: SymDim -> SymDim -> SymDim -> IndexLayout
 colLayout colIdx m n
-  | m == 0 || n == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout (colIdx * m) [Mode m 1])
 
-diagLayout :: Int -> IndexLayout
+diagLayout :: SymDim -> IndexLayout
 diagLayout n
-  | n == 0 = emptyLayout
+  | sdIsZero n = emptyLayout
   | otherwise = normalizeLayout (IndexLayout 0 [Mode n (n + 1)])
 
 -- | Layout mapping output dims @[dims !! p | p <- perm]@ into input @dims@.
-permuteLayout :: [Int] -> [Int] -> IndexLayout
+permuteLayout :: [SymDim] -> [Int] -> IndexLayout
 permuteLayout dims perm
-  | any (== 0) dims = emptyLayout
+  | any sdIsZero dims = emptyLayout
   | otherwise =
       let strides = colMajorStrides dims
        in normalizeLayout (IndexLayout 0 [Mode (dims !! p) (strides !! p) | p <- perm])
 
 -- | Zero-copy slice along @ax@ starting at @start@ with extent @len@.
-sliceAxisLayout :: [Int] -> Int -> Int -> Int -> IndexLayout
+sliceAxisLayout :: [SymDim] -> Int -> SymDim -> SymDim -> IndexLayout
 sliceAxisLayout dims ax start len
-  | len == 0 || any (== 0) dims = emptyLayout
+  | sdIsZero len || any sdIsZero dims = emptyLayout
   | otherwise =
       let strides = colMajorStrides dims
           off = start * (strides !! ax)
@@ -183,9 +191,9 @@ sliceAxisLayout dims ax start len
        in normalizeLayout (IndexLayout off modes)
 
 -- | Insert a zero-stride broadcast mode of extent @newD@ at axis position @ax@.
-expandAxisLayout :: [Int] -> Int -> Int -> IndexLayout
+expandAxisLayout :: [SymDim] -> Int -> SymDim -> IndexLayout
 expandAxisLayout srcDims ax newD
-  | newD == 0 || any (== 0) srcDims = emptyLayout
+  | sdIsZero newD || any sdIsZero srcDims = emptyLayout
   | otherwise =
       let strides = colMajorStrides srcDims
           srcModes = zipWith Mode srcDims strides
@@ -194,9 +202,9 @@ expandAxisLayout srcDims ax newD
 
 -- | Move axis @ax@ to mode 0 (innermost reduction index @r@) while preserving
 -- the relative order of all kept axes (outer index @o@).
-reduceAxisLayout :: [Int] -> Int -> IndexLayout
+reduceAxisLayout :: [SymDim] -> Int -> IndexLayout
 reduceAxisLayout dims ax
-  | any (== 0) dims = emptyLayout
+  | any sdIsZero dims = emptyLayout
   | otherwise =
       let strides = colMajorStrides dims
           redMode = Mode (dims !! ax) (strides !! ax)
@@ -208,98 +216,132 @@ reduceAxisLayout dims ax
        in normalizeLayout (IndexLayout 0 (redMode : keepModes))
 
 -- | Transpose axes 0 and 1 of a 2D (@batch == 1@) or 3D batched (@m x n x batch@) matrix.
-batchedTransposeLayout :: Int -> Int -> Int -> IndexLayout
+batchedTransposeLayout :: SymDim -> SymDim -> SymDim -> IndexLayout
 batchedTransposeLayout m n batch
-  | batch <= 1 = transposeLayout m n
-  | m == 0 || n == 0 || batch == 0 = emptyLayout
+  | sdIsZero m || sdIsZero n || sdIsZero batch = emptyLayout
+  | sdIsOne batch = transposeLayout m n
   | otherwise = normalizeLayout (IndexLayout 0 [Mode n m, Mode m 1, Mode batch (m * n)])
 
+-- | Symbolic element count of an 'IndexLayout'.
+symLayoutSize :: IndexLayout -> SymDim
+symLayoutSize (IndexLayout _ ms) = product (map modeExtent ms)
+
+-- | Concrete static element count of a constant 'IndexLayout'.
 layoutSize :: IndexLayout -> Int
-layoutSize (IndexLayout _ ms) = product (map modeExtent ms)
+layoutSize = sdToIntOrErr "Data.Tensor.Compiler.Layout.layoutSize" . symLayoutSize
 
 isZeroSizeLayout :: IndexLayout -> Bool
-isZeroSizeLayout l = layoutSize l == 0
+isZeroSizeLayout l = sdIsZero (symLayoutSize l)
 
--- | True when the layout is the contiguous zero-offset identity mapping.
-isIdentityLayout :: Int -> IndexLayout -> Bool
+-- | True when the layout is the contiguous zero-offset identity mapping of size @sz@.
+isIdentityLayout :: SymDim -> IndexLayout -> Bool
 isIdentityLayout sz lay =
   let IndexLayout off ms = normalizeLayout lay
-   in if sz == 0
+   in if sdIsZero sz
         then isZeroSizeLayout (IndexLayout off ms)
-        else off == 0 && (ms == [] && sz == 1 || ms == [Mode sz 1])
+        else sdIsZero off && ((null ms && sdIsOne sz) || ms == [Mode sz 1])
 
 -- | True when every logical coordinate maps to the exact same physical offset.
 isScalarLayout :: IndexLayout -> Bool
 isScalarLayout lay = case normalizeLayout lay of
-  (IndexLayout _ []; IndexLayout _ [Mode _ 0]) -> True
+  IndexLayout _ [] -> True
+  IndexLayout _ [Mode _ s] | sdIsZero s -> True
   _ -> False
 
 -- | True when the layout accesses a contiguous slice starting at @layOffset@.
-isContiguousLayout :: Int -> IndexLayout -> Bool
+isContiguousLayout :: SymDim -> IndexLayout -> Bool
 isContiguousLayout sz lay =
   let IndexLayout _ ms = normalizeLayout lay
-   in sz == 0 || (ms == [] && sz == 1) || ms == [Mode sz 1]
+   in sdIsZero sz || (null ms && sdIsOne sz) || ms == [Mode sz 1]
 
--- | True when the layout maps every logical index @[0 .. layoutSize lay - 1]@
--- injectively (with zero collisions) and strictly in-bounds into @[0 .. dstSz - 1]@.
+cmpSymStride :: SymDim -> SymDim -> Ordering
+cmpSymStride a b
+  | a == b = EQ
+  | sdLt a b = LT
+  | sdGt a b = GT
+  | otherwise =
+      compare (evalSymDimHint IM.empty defaultDimHint a) (evalSymDimHint IM.empty defaultDimHint b)
+        <> compare a b
+
+-- | True when the layout maps every logical index @[0 .. symLayoutSize lay - 1]@
+-- injectively (with zero collisions) and strictly in-bounds into @[0 .. dstSz - 1]@
+-- universally across all valid runtime dimension assignments.
 -- Guarantees scatter writes through this layout are race-free on CPU and GPU.
-isInjectiveLayout :: Int -> IndexLayout -> Bool
+isInjectiveLayout :: SymDim -> IndexLayout -> Bool
 isInjectiveLayout dstSz layRaw =
   let lay@(IndexLayout off ms) = normalizeLayout layRaw
    in if isZeroSizeLayout lay
         then True
         else
-          off >= 0
-            && all (\m -> modeExtent m > 0 && modeStride m > 0) ms
-            && checkNoOverlap 0 (sortBy (comparing modeStride) ms)
+          sdIsNonNeg off
+            && all (\m -> sdIsPos (modeExtent m) && sdIsPos (modeStride m)) ms
+            && checkNoOverlap 0 (sortBy (\m1 m2 -> cmpSymStride (modeStride m1) (modeStride m2)) ms)
   where
-    checkNoOverlap maxReach [] = layOffset (normalizeLayout layRaw) + maxReach < dstSz
+    checkNoOverlap maxReach [] = sdLt (layOffset (normalizeLayout layRaw) + maxReach) dstSz
     checkNoOverlap maxReach (Mode d s : rest)
-      | s <= maxReach = False
+      | not (sdGt s maxReach) = False
       | otherwise = checkNoOverlap (maxReach + (d - 1) * s) rest
 
 -- | Recognizes a 2D column-major row-broadcast @[Mode m 0, Mode n 1]@ (with optional offset).
-isBroadcastRow2D :: Int -> Int -> IndexLayout -> Maybe Int
+isBroadcastRow2D :: SymDim -> SymDim -> IndexLayout -> Maybe SymDim
 isBroadcastRow2D m n lay =
   let IndexLayout off ms = normalizeLayout lay
    in case ms of
-        [Mode d0 0, Mode d1 1] | d0 == m && d1 == n -> Just off
+        [Mode d0 s0, Mode d1 s1]
+          | sdIsZero s0 && sdIsOne s1 && d0 == m && d1 == n -> Just off
         _ -> Nothing
 
 -- | Recognizes a 2D column-major col-broadcast @[Mode m 1, Mode n 0]@ (with optional offset).
-isBroadcastCol2D :: Int -> Int -> IndexLayout -> Maybe Int
+isBroadcastCol2D :: SymDim -> SymDim -> IndexLayout -> Maybe SymDim
 isBroadcastCol2D m n lay =
   let IndexLayout off ms = normalizeLayout lay
    in case ms of
-        [Mode d0 1, Mode d1 0] | d0 == m && d1 == n -> Just off
+        [Mode d0 s0, Mode d1 s1]
+          | sdIsOne s0 && sdIsZero s1 && d0 == m && d1 == n -> Just off
         _ -> Nothing
 
--- | Reference mathematical semantics of an 'IndexLayout' at logical linear index @lin@.
+-- | Evaluate a constant 'IndexLayout' at logical linear index @lin@.
 evalLayout :: IndexLayout -> Int -> Int
-evalLayout (IndexLayout off ms) = go off ms
+evalLayout = evalLayoutWith IM.empty
+
+-- | Reference mathematical semantics of a symbolic 'IndexLayout' under runtime
+-- dimension valuation @env@ at logical linear index @lin@.
+evalLayoutWith :: IntMap Int -> IndexLayout -> Int -> Int
+evalLayoutWith env (IndexLayout off ms) =
+  go (evalSymDim env off) [(evalSymDim env d, evalSymDim env s) | Mode d s <- ms]
   where
     go !acc [] _ = acc
-    go !acc [Mode _ s] !remIdx = acc + remIdx * s
-    go !acc (Mode d s : rest) !remIdx =
+    go !acc [(_, s)] !remIdx = acc + remIdx * s
+    go !acc ((d, s) : rest) !remIdx =
       let !c = remIdx `rem` d
           !q = remIdx `quot` d
        in go (acc + c * s) rest q
 
+-- | Eval an 'IndexLayout' at a symbolic scalar index when safe (used for 0-D outer point composition).
+evalLayoutSymConst :: IndexLayout -> SymDim -> Maybe SymDim
+evalLayoutSymConst (IndexLayout off ms) idx0 = go off ms idx0
+  where
+    go acc [] _ = Just acc
+    go acc [Mode _ s] remIdx = Just (acc + remIdx * s)
+    go acc (Mode d s : rest) remIdx = do
+      (q, r) <- quotRemSymDim remIdx d
+      if sdIsNonNeg r && sdLt r d
+        then go (acc + r * s) rest q
+        else Nothing
+
 -- | Bounded morphism @f : [0 .. lmDom - 1] -> [0 .. lmCod - 1]@ in the
--- Category of Finite Index Spaces, pairing an 'IndexLayout' with its
--- logical domain extent @lmDom@ and physical backing codomain extent @lmCod@.
+-- Category of Symbolic Index Spaces.
 data LayoutMorphism = LayoutMorphism
-  { lmCod :: !Int,
-    lmDom :: !Int,
+  { lmCod :: !SymDim,
+    lmDom :: !SymDim,
     lmLayout :: !IndexLayout
   }
   deriving (Eq, Ord, Show)
 
-layoutMorphism :: Int -> Int -> IndexLayout -> LayoutMorphism
+layoutMorphism :: SymDim -> SymDim -> IndexLayout -> LayoutMorphism
 layoutMorphism cod dom lay = LayoutMorphism cod dom (normalizeLayout lay)
 
 -- | True iff the morphism is an exact identity isomorphism (@lmDom == lmCod@ and @f(i) == i@).
--- Strictly rejects proper prefix inclusions (@lmDom < lmCod@).
 isIdentityIso :: LayoutMorphism -> Bool
 isIdentityIso (LayoutMorphism cod dom lay) =
   dom == cod && isIdentityLayout dom lay
@@ -313,9 +355,7 @@ composeMorphism (LayoutMorphism codG domG g) (LayoutMorphism codF domF f)
       Just (LayoutMorphism codG domF gf)
   | otherwise = Nothing
 
--- | Exact algebraic composition @(inner . outer)@ in the Category of Layouts.
--- Returns @Just composed@ iff for all @i in [0 .. layoutSize outer - 1]@,
--- @evalLayout composed i == evalLayout inner (evalLayout outer i)@.
+-- | Exact algebraic composition @(inner . outer)@ in the Category of Symbolic Layouts.
 composeLayout :: IndexLayout -> IndexLayout -> Maybe IndexLayout
 composeLayout innerRaw outerRaw =
   let inner@(IndexLayout offIn msIn) = normalizeLayout innerRaw
@@ -326,31 +366,29 @@ composeLayout innerRaw outerRaw =
           if isZeroSizeLayout inner
             then Nothing
             else case msOut of
-              -- Outer is a 0-D scalar point at offOut
-              [] -> Just (IndexLayout (evalLayout inner offOut) [])
-              -- Outer is a single zero-stride broadcast of point offOut
-              [Mode d 0] -> Just (normalizeLayout (IndexLayout (evalLayout inner offOut) [Mode d 0]))
+              [] -> do
+                pt <- evalLayoutSymConst inner offOut
+                return (IndexLayout pt [])
+              [Mode d sOut]
+                | sdIsZero sOut -> do
+                    pt <- evalLayoutSymConst inner offOut
+                    return (normalizeLayout (IndexLayout pt [Mode d 0]))
               _ -> case msIn of
-                -- Inner is constant (scalar)
-                [] -> Just (normalizeLayout (IndexLayout offIn [Mode (layoutSize outer) 0]))
-                -- Inner is a single linear/strided mode: strictly affine, always composes!
+                [] -> Just (normalizeLayout (IndexLayout offIn [Mode (symLayoutSize outer) 0]))
                 [Mode _ sIn] ->
                   Just $
                     normalizeLayout $
                       IndexLayout (offIn + sIn * offOut) [Mode d (s * sIn) | Mode d s <- msOut]
-                -- Multi-mode inner: try general multi-mode no-carry composition,
-                -- with clean leading-mode splitting for reshape/broadcast chains.
                 _ -> normalizeLayout <$> composeMulti inner offOut msOut
 
--- | Compose multi-mode @inner@ with @(offOut, msOut)@.
-composeMulti :: IndexLayout -> Int -> [Mode] -> Maybe IndexLayout
+composeMulti :: IndexLayout -> SymDim -> [Mode] -> Maybe IndexLayout
 composeMulti (IndexLayout offIn msIn) offOut msOut =
   case composeNoCarry offIn msIn offOut msOut of
     Just res -> Just res
     Nothing -> composeWithSplit offIn msIn offOut msOut
 
--- | Exact digit-wise composition when no outer mode carries across any inner mode boundary.
-composeNoCarry :: Int -> [Mode] -> Int -> [Mode] -> Maybe IndexLayout
+-- | Exact digit-wise polynomial composition when no outer mode carries across any inner mode boundary.
+composeNoCarry :: SymDim -> [Mode] -> SymDim -> [Mode] -> Maybe IndexLayout
 composeNoCarry offIn msIn offOut msOut = do
   (totalOff, totalStrides) <- go msIn offOut (map modeStride msOut)
   return (IndexLayout (offIn + totalOff) (zipWith Mode (map modeExtent msOut) totalStrides))
@@ -359,160 +397,151 @@ composeNoCarry offIn msIn offOut msOut = do
 
     go [] _ strides = Just (0, replicate (length strides) 0)
     go [Mode _ sIn] q strides = Just (q * sIn, map (* sIn) strides)
-    go (Mode d0 s0 : restIn) q strides =
-      let r0 = q `rem` d0
-          q' = q `quot` d0
-          sLos = map (`rem` d0) strides
-          sHis = map (`quot` d0) strides
-          -- Strict no-carry condition: maximum digit across all outer coords stays in [0, d0 - 1]
+    go (Mode d0 s0 : restIn) q strides = do
+      (q', r0) <- quotRemSymDim q d0
+      qrList <- traverse (`quotRemSymDim` d0) strides
+      let sHis = map fst qrList
+          sLos = map snd qrList
+          -- Strict universal no-carry condition: maximum digit across all outer coords stays in [0, d0 - 1]
           maxDigit = r0 + sum (zipWith (\d sl -> (d - 1) * sl) extents sLos)
-       in if r0 >= 0 && all (>= 0) sLos && maxDigit < d0
-            then do
-              (restOff, restStrides) <- go restIn q' sHis
-              return
-                ( r0 * s0 + restOff,
-                  zipWith (\sl sr -> sl * s0 + sr) sLos restStrides
-                )
-            else Nothing
+      if sdIsNonNeg r0 && all sdIsNonNeg sLos && all sdIsPos extents && sdLt maxDigit d0
+        then do
+          (restOff, restStrides) <- go restIn q' sHis
+          return
+            ( r0 * s0 + restOff,
+              zipWith (\sl sr -> sl * s0 + sr) sLos restStrides
+            )
+        else Nothing
 
--- | Handle clean mode splitting (e.g., @reshape@ over @broadcastRow@ or @transpose@):
--- splits an outer mode that cleanly divides the inner leading extent @d0@ while
--- all remaining outer modes are multiples of @d0@.
-composeWithSplit :: Int -> [Mode] -> Int -> [Mode] -> Maybe IndexLayout
+-- | Handle clean symbolic mode splitting (e.g. @reshape@ over @broadcastRow@ or @transpose@).
+composeWithSplit :: SymDim -> [Mode] -> SymDim -> [Mode] -> Maybe IndexLayout
 composeWithSplit offIn msIn offOut msOut = case (msIn, msOut) of
   (Mode d0 s0 : restIn, Mode d s : restOut)
-    | offOut `rem` d0 == 0,
-      s > 0,
-      d0 `rem` s == 0,
-      let q = d0 `quot` s,
-      q > 1,
-      d `rem` q == 0,
-      all (\m -> modeStride m `rem` d0 == 0) restOut -> do
+    | Just offQuot <- divExactSymDim offOut d0,
+      sdIsPos s,
+      Just q <- divExactSymDim d0 s,
+      sdGt q 1,
+      Just dQuotQ <- divExactSymDim d q,
+      Just hiRestStrides <- traverse (\m -> divExactSymDim (modeStride m) d0) restOut -> do
         let loMode = Mode q (s * s0)
-            hiMode = Mode (d `quot` q) 1
-            hiRest = [Mode dm (sm `quot` d0) | Mode dm sm <- restOut]
+            hiMode = Mode dQuotQ 1
+            hiRest = zipWith (\m sm -> Mode (modeExtent m) sm) restOut hiRestStrides
         IndexLayout restOff restModes <-
-          composeMulti (IndexLayout 0 restIn) (offOut `quot` d0) (hiMode : hiRest)
+          composeMulti (IndexLayout 0 restIn) offQuot (hiMode : hiRest)
         return (IndexLayout (offIn + restOff) (loMode : restModes))
   _ -> Nothing
 
 -- | Recognize a contiguous 2D transpose of an @origM x origN@ matrix (output shape @[origN, origM]@).
-matchTransposeLayout :: Int -> Int -> IndexLayout -> Maybe (Int, Int)
+matchTransposeLayout :: SymDim -> SymDim -> IndexLayout -> Maybe (SymDim, SymDim)
 matchTransposeLayout outRows outCols lay =
   case normalizeLayout lay of
-    IndexLayout 0 [Mode d0 s0, Mode d1 1]
-      | d0 == outRows && d1 == outCols && s0 == outCols ->
+    IndexLayout off [Mode d0 s0, Mode d1 s1]
+      | sdIsZero off && sdIsOne s1 && d0 == outRows && d1 == outCols && s0 == outCols ->
           Just (outCols, outRows)
     _ -> Nothing
 
 -- | Match an 'IndexLayout' for a logical @rows x cols@ matrix to a BLAS-compatible
 -- @(offset, trans, ld)@ descriptor.
-matchMatrixLayout :: Int -> Int -> IndexLayout -> Maybe MatrixLayout
+matchMatrixLayout :: SymDim -> SymDim -> IndexLayout -> Maybe MatrixLayout
 matchMatrixLayout rows cols lay
-  | rows == 0 || cols == 0 = Just (MatrixLayout 0 False (max 1 rows))
+  | sdIsZero rows || sdIsZero cols = Just (MatrixLayout 0 False (sdMax1 rows))
   | otherwise =
       let IndexLayout off ms = normalizeLayout lay
        in case ms of
-            -- Scalar 1x1 matrix
-            [] | rows == 1 && cols == 1 -> Just (MatrixLayout off False 1)
-            -- Contiguous 1D (covers full contiguous rows*cols matrix, 1xN, Mx1)
-            [Mode d 1]
-              | d == rows * cols -> Just (MatrixLayout off False (max 1 rows))
-            -- Strided row vector (1 x cols) with stride s >= 1 -> Trans with ld = s!
+            [] | sdIsOne rows && sdIsOne cols -> Just (MatrixLayout off False 1)
             [Mode d s]
-              | rows == 1 && d == cols && s >= 1 -> Just (MatrixLayout off True s)
-              -- Strided column vector (rows x 1) with stride 1 already matched above;
-              -- general stride > 1 on column vector cannot be represented as BLAS GEMM NoTrans
-            -- General 2D column-major strided matrix (e.g. submatrix slice): [Mode rows 1, Mode cols lda]
-            [Mode d0 1, Mode d1 lda]
-              | d0 == rows && d1 == cols && lda >= rows ->
+              | sdIsOne s && d == rows * cols -> Just (MatrixLayout off False (sdMax1 rows))
+              | sdIsOne rows && d == cols && sdGe s 1 -> Just (MatrixLayout off True s)
+            [Mode d0 s0, Mode d1 lda]
+              | sdIsOne s0 && d0 == rows && d1 == cols && sdGe lda rows ->
                   Just (MatrixLayout off False lda)
-            -- General 2D transposed strided matrix: [Mode rows lda, Mode cols 1]
-            [Mode d0 lda, Mode d1 1]
-              | d0 == rows && d1 == cols && lda >= cols ->
+            [Mode d0 lda, Mode d1 s1]
+              | sdIsOne s1 && d0 == rows && d1 == cols && sdGe lda cols ->
                   Just (MatrixLayout off True lda)
             _ -> Nothing
 
 -- | Match an 'IndexLayout' for a logical @rows x cols x batch@ batched matrix to a
 -- strided-batched BLAS descriptor.
-matchBatchedMatrixLayout :: Int -> Int -> Int -> IndexLayout -> Maybe BatchedMatrixLayout
+matchBatchedMatrixLayout :: SymDim -> SymDim -> SymDim -> IndexLayout -> Maybe BatchedMatrixLayout
 matchBatchedMatrixLayout rows cols batch lay
-  | batch == 1 = do
+  | sdIsOne batch = do
       MatrixLayout off tr ld <- matchMatrixLayout rows cols lay
       return (BatchedMatrixLayout off tr ld 0)
-  | rows == 0 || cols == 0 || batch == 0 =
-      Just (BatchedMatrixLayout 0 False (max 1 rows) 0)
+  | sdIsZero rows || sdIsZero cols || sdIsZero batch =
+      Just (BatchedMatrixLayout 0 False (sdMax1 rows) 0)
   | otherwise =
       let IndexLayout off ms = normalizeLayout lay
        in case ms of
-            -- Fully contiguous (rows * cols * batch)
-            [Mode d 1]
-              | d == rows * cols * batch ->
-                  Just (BatchedMatrixLayout off False (max 1 rows) (rows * cols))
-            -- Broadcast across batch: contiguous matrix repeated for all batches (strideB = 0)
-            [Mode d 1, Mode b 0]
-              | d == rows * cols && b == batch ->
-                  Just (BatchedMatrixLayout off False (max 1 rows) 0)
-            -- Transposed matrix broadcast across batch
-            [Mode d0 lda, Mode d1 1, Mode b 0]
-              | d0 == rows && d1 == cols && lda >= cols && b == batch ->
-                  Just (BatchedMatrixLayout off True lda 0)
-            -- Contiguous matrix with custom batch stride
-            [Mode d 1, Mode b bs]
-              | d == rows * cols && b == batch && bs >= 0 ->
-                  Just (BatchedMatrixLayout off False (max 1 rows) bs)
-            -- Strided NoTrans matrix with batch stride
-            [Mode d0 1, Mode d1 lda, Mode b bs]
-              | d0 == rows && d1 == cols && lda >= rows && b == batch && bs >= 0 ->
-                  Just (BatchedMatrixLayout off False lda bs)
-            -- Transposed matrix per batch (e.g. permute @[1, 0, 2] on [cols, rows, batch])
-            [Mode d0 lda, Mode d1 1, Mode b bs]
-              | d0 == rows && d1 == cols && lda >= cols && b == batch && bs >= 0 ->
-                  Just (BatchedMatrixLayout off True lda bs)
-            -- Special case rows == 1: [Mode cols s, Mode batch bs] -> Trans with ld = s
+            [Mode d s]
+              | sdIsOne s && d == rows * cols * batch ->
+                  Just (BatchedMatrixLayout off False (sdMax1 rows) (rows * cols))
             [Mode d s, Mode b bs]
-              | rows == 1 && d == cols && s >= 1 && b == batch && bs >= 0 ->
+              | sdIsOne s && sdIsZero bs && d == rows * cols && b == batch ->
+                  Just (BatchedMatrixLayout off False (sdMax1 rows) 0)
+              | sdIsOne s && d == rows * cols && b == batch && sdGe bs 0 ->
+                  Just (BatchedMatrixLayout off False (sdMax1 rows) bs)
+              | sdIsOne rows && d == cols && sdGe s 1 && b == batch && sdGe bs 0 ->
                   Just (BatchedMatrixLayout off True s bs)
-            -- Special case cols == 1: [Mode rows 1, Mode batch bs] -> NoTrans with ld = rows
-              | cols == 1 && d == rows && s == 1 && b == batch && bs >= 0 ->
-                  Just (BatchedMatrixLayout off False (max 1 rows) bs)
+              | sdIsOne cols && d == rows && sdIsOne s && b == batch && sdGe bs 0 ->
+                  Just (BatchedMatrixLayout off False (sdMax1 rows) bs)
+            [Mode d0 lda, Mode d1 s1, Mode b bs]
+              | sdIsOne s1 && sdIsZero bs && d0 == rows && d1 == cols && sdGe lda cols && b == batch ->
+                  Just (BatchedMatrixLayout off True lda 0)
+              | sdIsOne s1 && d0 == rows && d1 == cols && sdGe lda cols && b == batch && sdGe bs 0 ->
+                  Just (BatchedMatrixLayout off True lda bs)
+            [Mode d0 s0, Mode d1 lda, Mode b bs]
+              | sdIsOne s0 && d0 == rows && d1 == cols && sdGe lda rows && b == batch && sdGe bs 0 ->
+                  Just (BatchedMatrixLayout off False lda bs)
             _ -> Nothing
 
 -- | Emit a clean C99 / CUDA @size_t@ element offset expression for an 'IndexLayout'
--- indexed by loop variable @idxVar@ (of type @size_t@).
+-- indexed by loop variable @idxVar@ using default @d0, d1, ...@ dimension variables.
 emitLayoutIndexC :: String -> IndexLayout -> String
-emitLayoutIndexC idxVar lay =
+emitLayoutIndexC = emitLayoutIndexWithC (\(DimId k) -> "d" ++ show k)
+
+-- | Emit a clean C99 / CUDA @size_t@ element offset expression with custom dimension variable names.
+emitLayoutIndexWithC :: (DimId -> String) -> String -> IndexLayout -> String
+emitLayoutIndexWithC varExpr idxVar lay =
   let IndexLayout off ms = normalizeLayout lay
-      offTerms = [show off ++ "ULL" | off /= 0]
+      emitSD = emitSymDimC varExpr
+      offTerms = [emitSD off | not (sdIsZero off)]
       modeTerms = go 1 ms
       go _ [] = []
       go divProd [Mode _ s]
-        | s == 0 = []
+        | sdIsZero s = []
         | otherwise =
             let coord =
-                  if divProd == 1
+                  if sdIsOne divProd
                     then idxVar
-                    else idxVar ++ " / " ++ show divProd ++ "ULL"
+                    else idxVar ++ " / " ++ emitSD divProd
              in [scaleTerm coord s]
       go divProd (Mode d s : rest) =
         let here =
-              if s == 0
+              if sdIsZero s
                 then []
                 else
                   let base =
-                        if divProd == 1
+                        if sdIsOne divProd
                           then idxVar
-                          else "(" ++ idxVar ++ " / " ++ show divProd ++ "ULL)"
-                      coord = base ++ " % " ++ show d ++ "ULL"
+                          else "(" ++ idxVar ++ " / " ++ emitSD divProd ++ ")"
+                      coord = base ++ " % " ++ emitSD d
                    in [scaleTerm coord s]
          in here ++ go (divProd * d) rest
-      scaleTerm coord 1 = coord
-      scaleTerm coord s = "(" ++ coord ++ ") * " ++ show s ++ "ULL"
+      scaleTerm coord s
+        | sdIsOne s = coord
+        | otherwise = "(" ++ coord ++ ") * " ++ emitSD s
    in case offTerms ++ modeTerms of
         [] -> "0ULL"
         [t] -> t
         ts -> intercalate " + " (map wrapPlus ts)
   where
     wrapPlus t
-      | ' ' `elem` t = "(" ++ t ++ ")"
+      | ' ' `elem` t && not (isWrapped t) = "(" ++ t ++ ")"
       | otherwise = t
+    isWrapped ('(' : rest) | not (null rest) && last rest == ')' = checkBal (0 :: Int) (init rest)
+      where
+        checkBal !d [] = d == 0
+        checkBal !d ('(' : cs) = checkBal (d + 1) cs
+        checkBal !d (')' : cs) = d > 0 && checkBal (d - 1) cs
+        checkBal !d (_ : cs) = checkBal d cs
+    isWrapped _ = False

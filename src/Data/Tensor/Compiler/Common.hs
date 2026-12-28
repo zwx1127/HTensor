@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE DefaultSignatures #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE QuantifiedConstraints #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeAbstractions #-}
@@ -13,13 +14,16 @@ module Data.Tensor.Compiler.Common
     SomeTensor (..),
     SomeMutTensor (..),
     SomeTensorS,
+    someTensorDeclaredDims,
     someTensorDeclaredSize,
     someTensorActualSize,
     SymbolicInputs (..),
     SymbolicOutputs (..),
     Compilable (..),
+    RunParam (..),
     ShapeTree (..),
     newMutTree,
+    newMutTreeDyn,
     freezeTree,
     unsafeFreezeTree,
     thawTree,
@@ -27,7 +31,9 @@ module Data.Tensor.Compiler.Common
     freeTree,
     zeroTree,
     withMut,
+    withMutDyn,
     create,
+    createDyn,
     iterateMut,
     withMutHostPtrs,
     TensorTree (..),
@@ -53,18 +59,21 @@ module Data.Tensor.Compiler.Common
     defaultCacheDir,
     probeCommand,
     rangesOverlap,
+    resolveHostInputs,
     validateHostInputs,
     withConstPtrs,
     withInputPtrs,
     withPtrArrayOrNull,
+    withDimArrayOrNull,
   )
 where
 
 import Control.Exception (SomeException, bracket, catch, onException)
 import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum, toLower)
+import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
-import Data.Kind (Type)
+import Data.Kind (Constraint, Type)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Shape
 import Data.Tensor.Source
@@ -74,10 +83,13 @@ import Data.Tensor.Symbolic.Internal (SomeTensorE (..), input)
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
+import Foreign.C.Types (CSize (..))
 import Foreign.Marshal.Array (withArray)
 import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (Storable)
+import GHC.Exts (proxy#)
 import GHC.Generics (Generic (..), K1 (..), M1 (..), (:*:) (..))
+import GHC.TypeLits (KnownSymbol, symbolVal')
 import Numeric (showHex)
 import System.Directory
   ( XdgDirectory (..),
@@ -139,18 +151,21 @@ infixr 2 :&
 data a :& b = !a :& !b
   deriving (Eq, Ord, Show, Generic)
 
--- | Representation-polymorphic existential tensor wrapper.
+-- | Representation-polymorphic poly-kinded existential tensor wrapper.
 data SomeTensor (r :: Type) e where
-  SomeTensor :: (Shape sh) => !(Tensor r sh e) -> SomeTensor r e
+  SomeTensor :: (TensorShape sh) => !(Tensor r sh e) -> SomeTensor r e
 
--- | Representation-polymorphic existential mutable tensor wrapper.
+-- | Representation-polymorphic poly-kinded existential mutable tensor wrapper.
 data SomeMutTensor (r :: Type) e where
-  SomeMutTensor :: (Shape sh) => !(Tensor (Mut r) sh e) -> SomeMutTensor r e
+  SomeMutTensor :: (TensorShape sh) => !(Tensor (Mut r) sh e) -> SomeMutTensor r e
 
 type SomeTensorS e = SomeTensor S e
 
-someTensorDeclaredSize :: SomeTensor r e -> Int
-someTensorDeclaredSize (SomeTensor @sh _) = shapeSize sh
+someTensorDeclaredDims :: (TensorRepr r) => SomeTensor r e -> [Int]
+someTensorDeclaredDims (SomeTensor t) = tensorDims t
+
+someTensorDeclaredSize :: (TensorRepr r) => SomeTensor r e -> Int
+someTensorDeclaredSize = product . someTensorDeclaredDims
 
 someTensorActualSize :: (Storable e) => SomeTensor S e -> Int
 someTensorActualSize (SomeTensor t) = VS.length (toStorableVector t)
@@ -190,14 +205,22 @@ class SymbolicInputs a where
   type SymInTree a = GSymInTree (Rep a)
   type SymInElem a :: Type
   type SymInElem a = GSymInElem (Rep a)
+  type SymInCompat a (e :: Type) :: Constraint
+  type SymInCompat a e = (SymInElem a ~ e)
   mkSymbolicInputs :: Int -> (a, Int)
   default mkSymbolicInputs :: (Generic a, GSymbolicInputs (Rep a)) => Int -> (a, Int)
   mkSymbolicInputs k = let (r, k') = gMkSymbolicInputs k in (to r, k')
 
-instance (Shape sh) => SymbolicInputs (Tensor E sh e) where
+instance (TensorShape sh) => SymbolicInputs (Tensor E sh e) where
   type SymInTree (Tensor E sh e) = Sh sh
   type SymInElem (Tensor E sh e) = e
   mkSymbolicInputs k = (input k, k + 1)
+
+instance (KnownSymbol name) => SymbolicInputs (DimArg name) where
+  type SymInTree (DimArg name) = DimTag name
+  type SymInElem (DimArg name) = ()
+  type SymInCompat (DimArg name) e = ()
+  mkSymbolicInputs k = (DimArg 0, k)
 
 instance
   (SymbolicInputs a, SymbolicInputs b, SymInElem a ~ SymInElem b) =>
@@ -305,7 +328,7 @@ class SymbolicOutputs t where
     [SomeTensorE (SymOutElem t)]
   toSymbolicOutputs = gToSymbolicOutputs . from
 
-instance (TensorScalar e, Shape sh) => SymbolicOutputs (Tensor E sh e) where
+instance (TensorScalar e, TensorShape sh) => SymbolicOutputs (Tensor E sh e) where
   type SymOutTree (Tensor E sh e) = Sh sh
   type SymOutElem (Tensor E sh e) = e
   toSymbolicOutputs t = [SomeTensorE t]
@@ -396,7 +419,7 @@ class Compilable f where
     [SomeTensorE (CompiledElem f)]
   toSymbolicOutputsFn _ = toSymbolicOutputs
 
-instance (TensorScalar e, Shape sh) => Compilable (Tensor E sh e)
+instance (TensorScalar e, TensorShape sh) => Compilable (Tensor E sh e)
 
 instance
   (SymbolicOutputs a, SymbolicOutputs b, SymOutElem a ~ SymOutElem b, TensorScalar (SymOutElem a)) =>
@@ -459,7 +482,7 @@ instance
   Compilable (a, b, c, d, g, h)
 
 instance
-  (SymbolicInputs a, Compilable r, SymInElem a ~ CompiledElem r) =>
+  (SymbolicInputs a, Compilable r, SymInCompat a (CompiledElem r)) =>
   Compilable (a -> r)
   where
   type CompiledInputs (a -> r) = SymInTree a ': CompiledInputs r
@@ -473,15 +496,57 @@ instance
 -- Representation-Polymorphic Storage Trees (Unifying Host S, GPU D & Mut r)
 -- ============================================================================
 
+-- | Single input argument slot in a compiled 'Data.Tensor.Compiler.Backend.Plan'
+-- (either a tensor / tensor tree 'ShapeTree' or a runtime symbolic dimension 'DimTag').
+class RunParam (s :: Type) where
+  type RunParamVal (r :: Type) s (e :: Type) :: Type
+  collectRunParam ::
+    RunParamVal r s e ->
+    ([(String, Int)], [SomeTensor r e]) ->
+    ([(String, Int)], [SomeTensor r e])
+
+instance (KnownSymbol name) => RunParam (DimTag name) where
+  type RunParamVal r (DimTag name) e = DimArg name
+  collectRunParam (DimArg val) (dims, ts) = ((symbolVal' (proxy# @name), val) : dims, ts)
+
+instance (TensorShape sh) => RunParam (Sh sh) where
+  type RunParamVal r (Sh sh) e = Tensor r sh e
+  collectRunParam t (dims, ts) = (dims, SomeTensor t : ts)
+
+instance (ShapeTree a, ShapeTree b) => RunParam (a :& b) where
+  type RunParamVal r (a :& b) e = TreeVal r (a :& b) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
+instance (ShapeTree a, ShapeTree b) => RunParam (a, b) where
+  type RunParamVal r (a, b) e = TreeVal r (a, b) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
+instance (ShapeTree a, ShapeTree b, ShapeTree c) => RunParam (a, b, c) where
+  type RunParamVal r (a, b, c) e = TreeVal r (a, b, c) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
+instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d) => RunParam (a, b, c, d) where
+  type RunParamVal r (a, b, c, d) e = TreeVal r (a, b, c, d) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
+instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g) => RunParam (a, b, c, d, g) where
+  type RunParamVal r (a, b, c, d, g) e = TreeVal r (a, b, c, d, g) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
+instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g, ShapeTree h) => RunParam (a, b, c, d, g, h) where
+  type RunParamVal r (a, b, c, d, g, h) e = TreeVal r (a, b, c, d, g, h) e
+  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+
 -- | Unified shape-tree algebra over any storage representation @r@ (host 'S',
 -- GPU 'Data.Tensor.Compiler.CUDA.D', or mutable @Mut r@).
 -- The injective associated type family 'TreeVal' enables zero-annotation type inference
 -- across 'newMutTree', 'freezeTree', 'toDevice', 'fromDevice', 'withMut', 'create', and 'iterateMut'.
-class ShapeTree (tree :: Type) where
+class (RunParam tree) => ShapeTree (tree :: Type) where
   type TreeVal (r :: Type) tree (e :: Type) = (res :: Type) | res -> r tree e
   toTreeInputs :: TreeVal r tree e -> [SomeTensor r e]
   toMutTreeOutputs :: TreeVal (Mut r) tree e -> [SomeMutTensor r e]
   allocShapeMutTree :: (MutableRepr r e) => IO (TreeVal (Mut r) tree e)
+  allocShapeMutTreeWith :: (MutableRepr r e) => [[Int]] -> IO (TreeVal (Mut r) tree e, [[Int]])
   freezeShapeTree :: (MutableRepr r e) => TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
   unsafeFreezeShapeTree :: (MutableRepr r e) => TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
   thawShapeTree :: (MutableRepr r e) => TreeVal r tree e -> IO (TreeVal (Mut r) tree e)
@@ -489,21 +554,33 @@ class ShapeTree (tree :: Type) where
   freeShapeImmTree :: (MutableRepr r e) => TreeVal r tree e -> IO ()
   zeroShapeTree :: (Fillable r e, Num e) => TreeVal r tree e
   mapShapeTreeIO ::
-    (forall sh. (Shape sh) => Tensor r1 sh e -> IO (Tensor r2 sh e)) ->
+    (forall k (sh :: [k]). (TensorShape sh) => Tensor r1 sh e -> IO (Tensor r2 sh e)) ->
     TreeVal r1 tree e ->
     IO (TreeVal r2 tree e)
 
-instance (Shape sh) => ShapeTree (Sh sh) where
+instance (TensorShape sh) => ShapeTree (Sh sh) where
   type TreeVal r (Sh sh) e = Tensor r sh e
   toTreeInputs t = [SomeTensor t]
   toMutTreeOutputs mt = [SomeMutTensor mt]
-  allocShapeMutTree = newMut
+  allocShapeMutTree =
+    case traverse specAsStatic (shapeSpecs @sh) of
+      Just ds -> newMutWithDims ds
+      Nothing ->
+        error $
+          "Data.Tensor.Compiler.Common.newMutTree: symbolic shape "
+            ++ formatSpecs (shapeSpecs @sh)
+            ++ " requires runtime dimensions (use newMutDyn, newMutTreeDyn, withMutDyn, or createDyn)"
+  allocShapeMutTreeWith [] =
+    error "Data.Tensor.Compiler.Common.allocShapeMutTreeWith: insufficient runtime shapes supplied for tree"
+  allocShapeMutTreeWith (ds : rest) = do
+    mt <- newMutWithDims ds
+    return (mt, rest)
   freezeShapeTree = freeze
   unsafeFreezeShapeTree = unsafeFreeze
   thawShapeTree = thaw
   freeShapeMutTree = freeMut
   freeShapeImmTree = freeImm
-  zeroShapeTree = zeroTensor
+  zeroShapeTree = repeatTensorAuto 0
   mapShapeTreeIO f = f
 
 instance (ShapeTree a, ShapeTree b) => ShapeTree (a :& b) where
@@ -511,6 +588,10 @@ instance (ShapeTree a, ShapeTree b) => ShapeTree (a :& b) where
   toTreeInputs (a :& b) = toTreeInputs a ++ toTreeInputs b
   toMutTreeOutputs (ma :& mb) = toMutTreeOutputs ma ++ toMutTreeOutputs mb
   allocShapeMutTree = (:&) <$> allocShapeMutTree <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    return (ma :& mb, shs2)
   freezeShapeTree (ma :& mb) = (:&) <$> freezeShapeTree ma <*> freezeShapeTree mb
   unsafeFreezeShapeTree (ma :& mb) = (:&) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb
   thawShapeTree (a :& b) = (:&) <$> thawShapeTree a <*> thawShapeTree b
@@ -524,6 +605,10 @@ instance (ShapeTree a, ShapeTree b) => ShapeTree (a, b) where
   toTreeInputs (a, b) = toTreeInputs a ++ toTreeInputs b
   toMutTreeOutputs (ma, mb) = toMutTreeOutputs ma ++ toMutTreeOutputs mb
   allocShapeMutTree = (,) <$> allocShapeMutTree <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    return ((ma, mb), shs2)
   freezeShapeTree (ma, mb) = (,) <$> freezeShapeTree ma <*> freezeShapeTree mb
   unsafeFreezeShapeTree (ma, mb) = (,) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb
   thawShapeTree (a, b) = (,) <$> thawShapeTree a <*> thawShapeTree b
@@ -537,6 +622,11 @@ instance (ShapeTree a, ShapeTree b, ShapeTree c) => ShapeTree (a, b, c) where
   toTreeInputs (a, b, c) = toTreeInputs a ++ toTreeInputs b ++ toTreeInputs c
   toMutTreeOutputs (ma, mb, mc) = toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc
   allocShapeMutTree = (,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    (mc, shs3) <- allocShapeMutTreeWith shs2
+    return ((ma, mb, mc), shs3)
   freezeShapeTree (ma, mb, mc) = (,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc
   unsafeFreezeShapeTree (ma, mb, mc) = (,,) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb <*> unsafeFreezeShapeTree mc
   thawShapeTree (a, b, c) = (,,) <$> thawShapeTree a <*> thawShapeTree b <*> thawShapeTree c
@@ -553,6 +643,12 @@ instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d) => ShapeTree (a, b
     toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc ++ toMutTreeOutputs md
   allocShapeMutTree =
     (,,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    (mc, shs3) <- allocShapeMutTreeWith shs2
+    (md, shs4) <- allocShapeMutTreeWith shs3
+    return ((ma, mb, mc, md), shs4)
   freezeShapeTree (ma, mb, mc, md) =
     (,,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc <*> freezeShapeTree md
   unsafeFreezeShapeTree (ma, mb, mc, md) =
@@ -575,6 +671,13 @@ instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g) => Sh
     toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc ++ toMutTreeOutputs md ++ toMutTreeOutputs mg
   allocShapeMutTree =
     (,,,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    (mc, shs3) <- allocShapeMutTreeWith shs2
+    (md, shs4) <- allocShapeMutTreeWith shs3
+    (mg, shs5) <- allocShapeMutTreeWith shs4
+    return ((ma, mb, mc, md, mg), shs5)
   freezeShapeTree (ma, mb, mc, md, mg) =
     (,,,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc <*> freezeShapeTree md <*> freezeShapeTree mg
   unsafeFreezeShapeTree (ma, mb, mc, md, mg) =
@@ -608,6 +711,14 @@ instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g, Shape
       <*> allocShapeMutTree
       <*> allocShapeMutTree
       <*> allocShapeMutTree
+  allocShapeMutTreeWith shs0 = do
+    (ma, shs1) <- allocShapeMutTreeWith shs0
+    (mb, shs2) <- allocShapeMutTreeWith shs1
+    (mc, shs3) <- allocShapeMutTreeWith shs2
+    (md, shs4) <- allocShapeMutTreeWith shs3
+    (mg, shs5) <- allocShapeMutTreeWith shs4
+    (mh, shs6) <- allocShapeMutTreeWith shs5
+    return ((ma, mb, mc, md, mg, mh), shs6)
   freezeShapeTree (ma, mb, mc, md, mg, mh) =
     (,,,,,)
       <$> freezeShapeTree ma
@@ -652,6 +763,21 @@ newMutTree ::
   (ShapeTree tree, MutableRepr r e) =>
   IO (TreeVal (Mut r) tree e)
 newMutTree = allocShapeMutTree
+
+-- | Allocate an uninitialized mutable tensor or tensor tree given runtime shapes for each leaf.
+newMutTreeDyn ::
+  forall r tree e.
+  (ShapeTree tree, MutableRepr r e) =>
+  [[Int]] ->
+  IO (TreeVal (Mut r) tree e)
+newMutTreeDyn shs = do
+  (mt, rest) <- allocShapeMutTreeWith @tree @r @e shs
+  unless (null rest) $
+    error $
+      "Data.Tensor.Compiler.Common.newMutTreeDyn: too many runtime shapes supplied ("
+        ++ show (length rest)
+        ++ " unused)"
+  return mt
 
 -- | Copy a mutable tensor or tensor tree into an independent immutable tree (@S@ or @D@).
 freezeTree ::
@@ -709,6 +835,15 @@ withMut ::
   IO a
 withMut = bracket (newMutTree @r @tree @e) freeMutTree
 
+-- | Exception-safe scoped allocation of a mutable tensor or tensor tree with explicit runtime leaf shapes.
+withMutDyn ::
+  forall r tree e a.
+  (ShapeTree tree, MutableRepr r e) =>
+  [[Int]] ->
+  (TreeVal (Mut r) tree e -> IO a) ->
+  IO a
+withMutDyn shs = bracket (newMutTreeDyn @r @tree @e shs) freeMutTree
+
 -- | @Data.Vector.create@-style scoped builder: allocates a fresh mutable tensor or tree,
 -- runs the initialization action (e.g. @runInto plan x@), and zero-copy freezes the result
 -- (cleaning up automatically if an exception is thrown).
@@ -721,8 +856,20 @@ create act = do
   m <- newMutTree @r @tree @e
   (act m >> unsafeFreezeTree m) `onException` freeMutTree m
 
+-- | Dynamic-shape variant of 'create' allocating each output leaf with the given runtime shape.
+createDyn ::
+  forall r tree e.
+  (ShapeTree tree, MutableRepr r e) =>
+  [[Int]] ->
+  (TreeVal (Mut r) tree e -> IO ()) ->
+  IO (TreeVal r tree e)
+createDyn shs act = do
+  m <- newMutTreeDyn @r @tree @e shs
+  (act m >> unsafeFreezeTree m) `onException` freeMutTree m
+
 -- | Zero-allocation double-buffered (ping-pong) iterative state runner over any 'MutableRepr'
--- (@S@ on CPU or @D@ on CUDA). Pre-allocates exactly two mutable state trees and alternates
+-- (@S@ on CPU or @D@ on CUDA), supporting both static and symbolic/dynamic state shapes.
+-- Pre-allocates two mutable state trees matching @st0@'s runtime dimensions and alternates
 -- reading one and writing the other for @steps@ iterations (achieving 100% CUDA Graph replay
 -- from step 3 onward with zero per-step memory allocations and exception-safe cleanup).
 iterateMut ::
@@ -735,22 +882,23 @@ iterateMut ::
 iterateMut steps st0 stepFn
   | steps <= 0 = return st0
   | otherwise =
-      withMut @r @tree @e $ \bufA ->
-        withMut @r @tree @e $ \bufB -> do
-          let loop !t !cur curIsA
-                | t > steps =
-                    if curIsA then freezeTree bufA else freezeTree bufB
-                | otherwise = do
-                    let dst = if curIsA then bufB else bufA
-                    stepFn t cur dst
-                    nextView <- unsafeFreezeTree dst
-                    loop (t + 1) nextView (not curIsA)
-          stepFn 1 st0 bufA
-          if steps == 1
-            then freezeTree bufA
-            else do
-              viewA <- unsafeFreezeTree bufA
-              loop 2 viewA True
+      let shs = map someTensorDeclaredDims (toTreeInputs st0)
+       in withMutDyn @r @tree @e shs $ \bufA ->
+            withMutDyn @r @tree @e shs $ \bufB -> do
+              let loop !t !cur curIsA
+                    | t > steps =
+                        if curIsA then freezeTree bufA else freezeTree bufB
+                    | otherwise = do
+                        let dst = if curIsA then bufB else bufA
+                        stepFn t cur dst
+                        nextView <- unsafeFreezeTree dst
+                        loop (t + 1) nextView (not curIsA)
+              stepFn 1 st0 bufA
+              if steps == 1
+                then freezeTree bufA
+                else do
+                  viewA <- unsafeFreezeTree bufA
+                  loop 2 viewA True
 
 withMutHostPtrs :: (Storable e) => [SomeMutTensor S e] -> ([(Int, Ptr e)] -> IO a) -> IO a
 withMutHostPtrs [] cont = cont []
@@ -824,7 +972,7 @@ instance TensorTree (Tensor (Mut S) sh e) where
 -- @
 -- instance (TensorTreeRepr r) => TensorTree (MyModel r e)
 -- @
-class (forall sh e. TensorTree (Tensor r sh e)) => TensorTreeRepr r
+class (forall k (sh :: [k]) e. TensorTree (Tensor r sh e)) => TensorTreeRepr r
 
 instance TensorTreeRepr E
 
@@ -951,8 +1099,14 @@ rangesOverlap p1 len1 p2 len2
           b2 = a2 + fromIntegral len2
        in a1 < b2 && a2 < b1
 
-validateHostInputs :: (Storable e) => String -> Graph -> [SomeTensor S e] -> IO ()
-validateHostInputs caller g inputs = do
+resolveHostInputs ::
+  (Storable e) =>
+  String ->
+  Graph ->
+  [(String, Int)] ->
+  [SomeTensor S e] ->
+  IO (IntMap Int, [Int])
+resolveHostInputs caller g explicitDims inputs = do
   let expected = gNumInputs g
   unless (length inputs >= expected) $
     error $
@@ -961,25 +1115,33 @@ validateHostInputs caller g inputs = do
         ++ show expected
         ++ " inputs, got "
         ++ show (length inputs)
-  forM_ (IM.toList (gInputShapes g)) $ \(slot, reqDims) ->
-    let reqSz = product reqDims
-        inp = inputs !! slot
-        declaredSz = someTensorDeclaredSize inp
+  let slotShapes =
+        [ (slot, someTensorDeclaredDims (inputs !! slot))
+        | slot <- IM.keys (gInputShapes g)
+        ]
+      (dimEnv, dimValues) = unifyGraphInputs caller g explicitDims slotShapes
+  forM_ slotShapes $ \(slot, declDims) ->
+    let inp = inputs !! slot
+        declSz = product declDims
         actualSz = someTensorActualSize inp
-     in unless (declaredSz == reqSz && actualSz == reqSz) $
+     in unless (actualSz == declSz) $
           error $
             caller
               ++ ": input slot "
               ++ show slot
-              ++ " size mismatch (expected "
-              ++ show reqSz
-              ++ " for shape "
-              ++ show reqDims
-              ++ ", got declared="
-              ++ show declaredSz
-              ++ ", actual="
+              ++ " backing vector size mismatch (declared shape "
+              ++ show declDims
+              ++ " ["
+              ++ show declSz
+              ++ " elems], got actual="
               ++ show actualSz
               ++ ")"
+  return (dimEnv, dimValues)
+
+validateHostInputs :: (Storable e) => String -> Graph -> [SomeTensor S e] -> IO ()
+validateHostInputs caller g inputs = do
+  _ <- resolveHostInputs caller g [] inputs
+  return ()
 
 withConstPtrs :: [ConstVec] -> ([Ptr ()] -> IO a) -> IO a
 withConstPtrs [] cont = cont []
@@ -996,3 +1158,7 @@ withInputPtrs (SomeTensor t : ts) cont =
 withPtrArrayOrNull :: [Ptr ()] -> (Ptr (Ptr ()) -> IO a) -> IO a
 withPtrArrayOrNull [] cont = cont nullPtr
 withPtrArrayOrNull ps cont = withArray ps cont
+
+withDimArrayOrNull :: [Int] -> (Ptr CSize -> IO a) -> IO a
+withDimArrayOrNull [] cont = cont nullPtr
+withDimArrayOrNull ds cont = withArray (map fromIntegral ds) cont

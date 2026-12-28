@@ -7,6 +7,7 @@ module Data.Tensor.Compiler.EGraph
     cpuCostModel,
     cudaCostModel,
     graphDagCost,
+    graphDagCostWith,
 
     -- * Pure Functional Equality Saturation (E-Graph)
     EClassId,
@@ -14,6 +15,7 @@ module Data.Tensor.Compiler.EGraph
     RewriteRule (..),
     defaultRewriteRules,
     saturateAndExtract,
+    saturateAndExtractWith,
   )
 where
 
@@ -25,6 +27,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
+import Data.Tensor.Compiler.SymDim
 
 -- ============================================================================
 -- Backend-Parameterized Hardware Cost Model
@@ -77,14 +80,16 @@ cudaCostModel =
 defaultCostModel :: CostModel
 defaultCostModel = cpuCostModel
 
--- | Estimate the self execution cost of a single IR operation under a 'CostModel'.
-opSelfCost :: CostModel -> [Int] -> NodeOp -> Double
-opSelfCost cm dims op =
-  let sz = fromIntegral (product dims) :: Double
+-- | Estimate the self execution cost of a single IR operation under a 'CostModel' and dimension hints.
+opSelfCost :: IntMap Int -> CostModel -> [SymDim] -> NodeOp -> Double
+opSelfCost hints cm dims op =
+  let est sd = fromIntegral (evalSymDimHint hints defaultDimHint sd) :: Double
+      symSz = product dims
+      sz = est symSz
    in case op of
         (OpInput _; OpConst _) -> 0
         OpView (ViewRef _ lay)
-          | isIdentityLayout (product dims) lay -> 0
+          | isIdentityLayout symSz lay -> 0
           | otherwise -> cmLaunchOverhead cm + 2.0 * sz * cmMemoryElemWeight cm
         OpMapReduce xs blk Nothing ->
           let nReads = fromIntegral (length xs) :: Double
@@ -92,17 +97,17 @@ opSelfCost cm dims op =
            in cmLaunchOverhead cm
                 + sz * ((nReads + 1.0) * cmMemoryElemWeight cm + scCost * cmScalarCostWeight cm)
         OpMapReduce xs blk (Just (ReduceSpec _ rlen)) ->
-          let iterSz = sz * fromIntegral rlen
+          let iterSz = sz * est rlen
               nReads = fromIntegral (length xs) :: Double
               scCost = fromIntegral (blockCost blk) :: Double
            in cmLaunchOverhead cm
                 + (iterSz * nReads + sz) * cmMemoryElemWeight cm
                 + iterSz * (scCost + 1.0) * cmScalarCostWeight cm
         OpContract cs ->
-          let b = fromIntegral (ctBatch cs) :: Double
-              m = fromIntegral (ctM cs) :: Double
-              k = fromIntegral (ctK cs) :: Double
-              n = fromIntegral (ctN cs) :: Double
+          let b = est (ctBatch cs)
+              m = est (ctM cs)
+              k = est (ctK cs)
+              n = est (ctN cs)
               flops = 2.0 * b * m * k * n
               mem = b * (m * k + k * n + m * n)
               extraC = case ctC cs of
@@ -113,16 +118,20 @@ opSelfCost cm dims op =
                 + mem * cmMemoryElemWeight cm
                 + extraC
         OpScatter _ ps ->
-          let covered = sum [layoutSize (spDstLayout p) | p <- ps]
-              bgWrite = if covered >= product dims then 0.0 else sz
-              pieceElems = fromIntegral covered :: Double
+          let coveredSym = sum [symLayoutSize (spDstLayout p) | p <- ps]
+              covered = est coveredSym
+              bgWrite = if sdGe coveredSym symSz then 0.0 else sz
+              pieceElems = covered
            in cmLaunchOverhead cm
                 + (bgWrite + 2.0 * pieceElems) * cmMemoryElemWeight cm
 
 -- | True DAG cost of a 'Graph' (every unique node counted once).
 graphDagCost :: CostModel -> Graph -> Double
-graphDagCost cm g =
-  sum [opSelfCost cm (nodeDims n) (nodeOp n) | n <- gNodes g]
+graphDagCost cm g = graphDagCostWith (graphHintMap defaultConfig g) cm g
+
+graphDagCostWith :: IntMap Int -> CostModel -> Graph -> Double
+graphDagCostWith hints cm g =
+  sum [opSelfCost hints cm (nodeDims n) (nodeOp n) | n <- gNodes g]
 
 -- ============================================================================
 -- Pure Functional E-Graph (Union-Find + Congruence Closure)
@@ -131,14 +140,14 @@ graphDagCost cm g =
 type EClassId = Int
 
 data ENode = ENode
-  { enDims :: ![Int],
+  { enDims :: ![SymDim],
     enOp :: !NodeOp
   }
   deriving (Eq, Ord, Show)
 
 data EClass = EClass
   { ecId :: !EClassId,
-    ecDims :: ![Int],
+    ecDims :: ![SymDim],
     ecNodes :: ![ENode],
     ecParents :: ![(ENode, EClassId)]
   }
@@ -341,8 +350,8 @@ ruleContractAssocRight =
                   let p = ctK csInner
                       alpha' = mulScalarLit (ctAlpha csInner) (ctAlpha csOuter),
                   isFiniteNonZeroLit alpha',
-                  p > 0,
-                  k > 0
+                  sdIsPos p,
+                  sdIsPos k
                 ]
     }
   where
@@ -352,7 +361,7 @@ ruleContractAssocRight =
           p = ctK csInner
           k = ctK csOuter
           n = ctN csOuter
-          dimsBC = if b > 1 then [p, n, b] else [p, n]
+          dimsBC = if sdIsOne b then [p, n] else [p, n, b]
           bcSpec =
             ContractSpec
               { ctA = ctB csInner,
@@ -409,8 +418,8 @@ ruleContractAssocLeft =
                   let k = ctK csInner
                       alpha' = mulScalarLit (ctAlpha csOuter) (ctAlpha csInner),
                   isFiniteNonZeroLit alpha',
-                  p > 0,
-                  k > 0
+                  sdIsPos p,
+                  sdIsPos k
                 ]
     }
   where
@@ -420,7 +429,7 @@ ruleContractAssocLeft =
           p = ctK csOuter
           k = ctK csInner
           n = ctN csOuter
-          dimsAB = if b > 1 then [m, k, b] else [m, k]
+          dimsAB = if sdIsOne b then [m, k] else [m, k, b]
           abSpec =
             ContractSpec
               { ctA = ctA csOuter,
@@ -484,7 +493,7 @@ ruleContractDistLeft =
               ctN cs1 == ctN cs2,
               ctA cs1 == ctA cs2,
               ctAlpha cs1 == ctAlpha cs2,
-              ctK cs1 > 0
+              sdIsPos (ctK cs1)
             ]
     }
   where
@@ -492,7 +501,7 @@ ruleContractDistLeft =
       let b = ctBatch cs1
           k = ctK cs1
           n = ctN cs1
-          dimsB = if b > 1 then [k, n, b] else [k, n]
+          dimsB = if sdIsOne b then [k, n] else [k, n, b]
           combOp = if isAdd then SAdd (SArg 0) (SArg 1) else SSub (SArg 0) (SArg 1)
           (sumBId, eg1) =
             egAdd (ENode dimsB (OpMapReduce [ctB cs1, ctB cs2] (scalarBlock combOp) Nothing)) eg0
@@ -528,7 +537,7 @@ ruleContractDistRight =
               ctN cs1 == ctN cs2,
               ctB cs1 == ctB cs2,
               ctAlpha cs1 == ctAlpha cs2,
-              ctK cs1 > 0
+              sdIsPos (ctK cs1)
             ]
     }
   where
@@ -536,7 +545,7 @@ ruleContractDistRight =
       let b = ctBatch cs1
           m = ctM cs1
           k = ctK cs1
-          dimsA = if b > 1 then [m, k, b] else [m, k]
+          dimsA = if sdIsOne b then [m, k] else [m, k, b]
           combOp = if isAdd then SAdd (SArg 0) (SArg 1) else SSub (SArg 0) (SArg 1)
           (sumAId, eg1) =
             egAdd (ENode dimsA (OpMapReduce [ctA cs1, ctA cs2] (scalarBlock combOp) Nothing)) eg0
@@ -571,7 +580,7 @@ ruleContractHoistScale =
                        in snd (egUnion cid newId eg1)
                   | ENode dimsOut (OpContract cs) <- ecNodes ec,
                     Nothing <- [ctC cs],
-                    ctK cs > 0,
+                    sdIsPos (ctK cs),
                     Just aClass <- [IM.lookup (egFind eg (vrNode (ctA cs))) (egClasses eg)],
                     ENode _ (OpMapReduce [ViewRef aSrc aSrcLay] blk Nothing) <- ecNodes aClass,
                     Just kLit <- [matchPureScale dt blk],
@@ -587,7 +596,7 @@ ruleContractHoistScale =
                        in snd (egUnion cid newId eg1)
                   | ENode dimsOut (OpContract cs) <- ecNodes ec,
                     Nothing <- [ctC cs],
-                    ctK cs > 0,
+                    sdIsPos (ctK cs),
                     Just bClass <- [IM.lookup (egFind eg (vrNode (ctB cs))) (egClasses eg)],
                     ENode _ (OpMapReduce [ViewRef bSrc bSrcLay] blk Nothing) <- ecNodes bClass,
                     Just kLit <- [matchPureScale dt blk],
@@ -653,7 +662,7 @@ ruleReduceHoistScale =
                         (newId, eg2) = egAdd (ENode dimsOut scaledOp) eg1
                      in snd (egUnion cid newId eg2)
                 | ENode dimsOut (OpMapReduce [vr] blk (Just (ReduceSpec RedSum rlen))) <- ecNodes ec,
-                  rlen > 1,
+                  sdGt rlen 1,
                   Just kLit <- [matchPureScale dt blk]
                 ]
     }
@@ -685,16 +694,16 @@ ruleTraceProductToDot =
                  in snd (egUnion cid newId eg1)
             | ENode dimsOut (OpMapReduce [ViewRef mmId diagLay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum n))) <- ecNodes ec,
               null dimsOut,
-              n > 1,
+              sdGt n 1,
               normalizeLayout diagLay == diagLayout n,
               Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
               ENode _ (OpContract cs) <- ecNodes mmClass,
               Nothing <- [ctC cs],
-              ctBatch cs == 1,
+              sdIsOne (ctBatch cs),
               ctM cs == n,
               ctN cs == n,
               let k = ctK cs,
-              k > 0,
+              sdIsPos k,
               Just bT <- [composeLayout (vrLayout (ctB cs)) (transposeLayout k n)]
             ]
     }
@@ -706,7 +715,10 @@ ruleTraceProductToDot =
 -- | Run MathFlags-guarded equality saturation on @g@ and extract a strictly cheaper
 -- DAG under @cm@ (monotonic: never returns a higher-cost graph than @g@).
 saturateAndExtract :: MathFlags -> CostModel -> Graph -> (Graph, Int)
-saturateAndExtract mf cm g =
+saturateAndExtract mf cm g = saturateAndExtractWith (graphHintMap defaultConfig g) mf cm g
+
+saturateAndExtractWith :: IntMap Int -> MathFlags -> CostModel -> Graph -> (Graph, Int)
+saturateAndExtractWith hints mf cm g =
   let dt = gDType g
       activeRules = filter (\r -> rrGuard r mf dt) defaultRewriteRules
       (eg0, nodeToClass) = loadGraphIntoEGraph g
@@ -715,12 +727,12 @@ saturateAndExtract mf cm g =
    in if appliedSteps == 0
         then (g, 0)
         else
-          let bestMap = computeBestCosts cm egSat
+          let bestMap = computeBestCosts hints cm egSat
               roots = map (egFind egSat) rootClasses
-              refinedMap = refineDagChoices cm egSat roots bestMap
+              refinedMap = refineDagChoices hints cm egSat roots bestMap
               extracted = extractGraph g egSat refinedMap roots
-              origCost = graphDagCost cm g
-              newCost = graphDagCost cm extracted
+              origCost = graphDagCostWith hints cm g
+              newCost = graphDagCostWith hints cm extracted
            in if newCost + 1e-6 < origCost
                 then (extracted, appliedSteps)
                 else (g, 0)
@@ -765,8 +777,8 @@ saturate rules k eg acc
 -- | Bottom-up fixed-point cost computation over the e-graph.
 -- Only assigns finite cost to an e-node once all child e-classes have finite cost,
 -- guaranteeing acyclic extraction even when bidirectional laws create e-graph cycles.
-computeBestCosts :: CostModel -> EGraph -> IntMap (Double, ENode)
-computeBestCosts cm eg = go (IM.size (egClasses eg) + 1) IM.empty
+computeBestCosts :: IntMap Int -> CostModel -> EGraph -> IntMap (Double, ENode)
+computeBestCosts hints cm eg = go (IM.size (egClasses eg) + 1) IM.empty
   where
     classes = IM.toList (egClasses eg)
 
@@ -784,7 +796,7 @@ computeBestCosts cm eg = go (IM.size (egClasses eg) + 1) IM.empty
        in case traverse (`IM.lookup` best) deps of
             Nothing -> (best, chg)
             Just childEntries ->
-              let !cost = opSelfCost cm dims op + sum (map fst childEntries)
+              let !cost = opSelfCost hints cm dims op + sum (map fst childEntries)
                in case IM.lookup cid best of
                     Just (oldCost, _) | oldCost <= cost -> (best, chg)
                     _ -> (IM.insert cid (cost, en) best, True)
@@ -792,8 +804,8 @@ computeBestCosts cm eg = go (IM.size (egClasses eg) + 1) IM.empty
 -- | DAG-aware greedy refinement starting from the acyclic tree-cost optimum:
 -- evaluates true shared-node DAG cost (every shared e-class counted strictly once)
 -- and adopts any acyclic alternative e-node that strictly lowers total DAG cost.
-refineDagChoices :: CostModel -> EGraph -> [EClassId] -> IntMap (Double, ENode) -> IntMap (Double, ENode)
-refineDagChoices cm eg roots initChoice = go (6 :: Int) initChoice (evalChoiceDagCost initChoice)
+refineDagChoices :: IntMap Int -> CostModel -> EGraph -> [EClassId] -> IntMap (Double, ENode) -> IntMap (Double, ENode)
+refineDagChoices hints cm eg roots initChoice = go (6 :: Int) initChoice (evalChoiceDagCost initChoice)
   where
     go 0 choice _ = choice
     go iter choice curCost =
@@ -852,7 +864,7 @@ refineDagChoices cm eg roots initChoice = go (6 :: Int) initChoice (evalChoiceDa
        in IS.foldl'
             ( \acc cid ->
                 case IM.lookup cid choice of
-                  Just (_, ENode dims op) -> acc + opSelfCost cm dims op
+                  Just (_, ENode dims op) -> acc + opSelfCost hints cm dims op
                   Nothing -> acc
             )
             0.0

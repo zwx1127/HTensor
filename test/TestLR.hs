@@ -15,7 +15,7 @@ predict ::
   Matrix S n m e ->
   IO (Matrix S n 1 e)
 predict wb x' = do
-  plan <- compile $ \xE wbE -> mapTensor sigmoid (xE |*| cv wbE)
+  plan <- compile $ \xE wbE -> mapTensor sigmoid (xE |*| asCol wbE)
   run plan x' wb
 
 -- | Logistic Regression negative log-likelihood loss (compiled, shared z via letTensor).
@@ -28,9 +28,9 @@ loss ::
   IO e
 loss wb x' y = do
   plan <- compile $ \xE wbE yE ->
-    letTensor (xE |*| cv wbE) $ \z ->
+    letTensor (xE |*| asCol wbE) $ \z ->
       sumAll $
-        mapTensor negate (cv yE |⊙| z)
+        mapTensor negate (asCol yE |⊙| z)
           |+| mapTensor (\z' -> log (1 + exp z')) z
   s <- run plan x' wb y
   return (s ! Z)
@@ -47,7 +47,7 @@ train ::
   IO (Vector S m e)
 train iters rate wb0 x' y = do
   gdPlan <- compile $ \wbE xE yE ->
-    let g = cv2v $ transpose xE |*| (cv yE |-| mapTensor sigmoid (xE |*| cv wbE))
+    let g = matVec (transpose xE) (yE |-| mapTensor sigmoid (matVec xE wbE))
      in wbE |+| (rate .*| g)
   go iters wb0 gdPlan
   where

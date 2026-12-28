@@ -2,6 +2,7 @@ module Data.Tensor.Compiler
   ( module Data.Tensor.Source.Storable,
     module Data.Tensor.Symbolic,
     module Data.Tensor.AD,
+    module Data.Tensor.Compiler.SymDim,
     module Data.Tensor.Compiler.Layout,
     module Data.Tensor.Compiler.IR,
     module Data.Tensor.Compiler.EGraph,
@@ -22,5 +23,6 @@ import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Compiler.Pretty
+import Data.Tensor.Compiler.SymDim
 import Data.Tensor.Source.Storable
 import Data.Tensor.Symbolic
