@@ -1,13 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedLabels #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 module TestNewFeatures
   ( testNewFeatures,
@@ -16,14 +9,13 @@ where
 
 import Control.Monad (forM_)
 import Data.List (isInfixOf, permutations)
-import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import Data.Tensor
 import Data.Tensor.Compiler
 import Data.Tensor.NN
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
-import GHC.TypeLits (KnownNat, natVal)
+import GHC.TypeLits (KnownNat)
 import Test.Hspec
 import Test.QuickCheck hiding (generate)
 
@@ -54,7 +46,7 @@ checkGradFD ::
   Expectation
 checkGradFD tol evalLoss x0 gotGrad = do
   let eps = 1e-6 :: Double
-      n = size (Proxy @sh)
+      n = shapeSize sh
       v0 = toStorableVector x0
       vg = toStorableVector gotGrad
   forM_ [0 .. n - 1] $ \idx -> do
@@ -171,11 +163,11 @@ refConv2d ::
   Tensor S '[kH, kW, cIn, cOut] Double ->
   Tensor S '[outH, outW, cOut, batch] Double
 refConv2d x k =
-  let sHVal = fromIntegral (natVal (Proxy @sH))
-      sWVal = fromIntegral (natVal (Proxy @sW))
-      kHVal = fromIntegral (natVal (Proxy @kH))
-      kWVal = fromIntegral (natVal (Proxy @kW))
-      cInVal = fromIntegral (natVal (Proxy @cIn))
+  let sHVal = natInt sH
+      sWVal = natInt sW
+      kHVal = natInt kH
+      kWVal = natInt kW
+      cInVal = natInt cIn
    in generate $ \(oh :. ow :. co :. b :. Z) ->
         sum
           [ (x ! ((oh * sHVal + kh) :. (ow * sWVal + kw) :. ci :. b :. Z))
@@ -201,7 +193,7 @@ type MLP2 r e =
     :& Matrix r 4 12 e
     :& Vector r 4 e
 
--- | User-defined 5-state HKD record deriving SymbolicInputs, SymbolicOutputs, DiffTree, and TensorTree via GHC.Generics!
+-- | User-defined 5-state HKD record deriving SymbolicInputs, SymbolicOutputs, DiffTree, and polymorphic TensorTree via GHC.Generics!
 data AffineBlock r e = AffineBlock
   { abWeight :: !(Matrix r 4 3 e),
     abBias :: !(Vector r 4 e)
@@ -216,13 +208,7 @@ instance (TensorScalar e) => Compilable (AffineBlock E e)
 
 instance (TensorScalar e) => DiffTree (AffineBlock E e)
 
-instance TensorTree (AffineBlock S e)
-
-instance TensorTree (AffineBlock (Mut S) e)
-
-instance TensorTree (AffineBlock D e)
-
-instance TensorTree (AffineBlock (Mut D) e)
+instance (TensorTreeRepr r) => TensorTree (AffineBlock r e)
 
 testNewFeatures :: Spec
 testNewFeatures = do
@@ -953,3 +939,17 @@ testNewFeatures = do
           refSG <- run cpuSG maG mbG
           gotSG <- runHost gpuSG maG mbG
           shouldMatchS 1e-11 gotSG refSG
+
+  describe "GHC 9.14 LTS Modernization (RequiredTypeArguments Shape Reifiers)" $ do
+    it "reifies type-level naturals, shapes, and indices via visible RequiredTypeArguments without Proxy" $ do
+      natInt 42 `shouldBe` 42
+      natValsOf [2, 0, 1] `shouldBe` [2, 0, 1]
+      shapeRank [2, 3, 4] `shouldBe` 3
+      shapeSize [2, 3, 4] `shouldBe` 24
+      dimsOf [2, 3, 4] `shouldBe` [2, 3, 4]
+      shapeStr [2, 3, 4] `shouldBe` "[2×3×4]"
+      forM_ [0 .. 23] $ \lin ->
+        indexTo [2, 3, 4] (indexFrom [2, 3, 4] lin) `shouldBe` lin
+      inShapeOf [2, 3, 4] (1 :. 2 :. 3 :. Z) `shouldBe` True
+      inShapeOf [2, 3, 4] (2 :. 0 :. 0 :. Z) `shouldBe` False
+      rowMajorIndexTo [2, 3, 4] (1 :. 2 :. 3 :. Z) `shouldBe` 23

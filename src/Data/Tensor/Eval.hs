@@ -1,5 +1,3 @@
-{-# LANGUAGE FlexibleContexts #-}
-
 module Data.Tensor.Eval
   ( -- * Compilation Semantics & Configuration
     TensorScalar,
@@ -36,6 +34,7 @@ module Data.Tensor.Eval
     Compilable (..),
     ShapeTree (..),
     TensorTree (..),
+    TensorTreeRepr,
     zeroRecord,
     Runnable (..),
     RunFn,
@@ -112,6 +111,7 @@ import Data.Tensor.Compiler.Backend
     SymbolicInputs (..),
     SymbolicOutputs (..),
     TensorTree (..),
+    TensorTreeRepr,
     clonePlan,
     compileOn,
     compileOnWith,

@@ -1,17 +1,5 @@
-{-# LANGUAGE ConstraintKinds #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE EmptyDataDecls #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 -- | Unified tensor representation family ('TensorRepr'), higher-order mutable
 -- representation modifier ('Mut' / 'MutableRepr'), manifest storage interface
@@ -30,8 +18,7 @@ module Data.Tensor.Source
   )
 where
 
-import Data.Kind (Type)
-import Data.Proxy (Proxy (..))
+import Data.Kind (Constraint, Type)
 import Data.Tensor.Shape
 import qualified Data.Vector as V
 import GHC.TypeLits (Nat)
@@ -47,14 +34,16 @@ data Layout
 -- to its mutable buffer counterpart @Mut r@.
 -- Because @Mut r@ is itself a 'TensorRepr', @Tensor (Mut S) sh e@, @Matrix (Mut D) m n e@,
 -- zero-copy 'reshape', and user-defined HKD records @Model (Mut D) Float@ work uniformly.
-data Mut (r :: Type)
+type Mut :: Type -> Type
+data Mut r
 
-class TensorRepr (r :: Type) where
+type TensorRepr :: Type -> Constraint
+class TensorRepr r where
   data Tensor r (sh :: [Nat]) e
 
-  {-# INLINE extent #-}
-  extent :: forall sh e. (Shape sh) => Tensor r sh e -> Proxy sh
-  extent _ = Proxy @sh
+  {-# INLINE tensorDims #-}
+  tensorDims :: forall sh e. (Shape sh) => Tensor r sh e -> [Int]
+  tensorDims _ = shapeDims @sh
 
   reshape :: (Shape sh1, Shape sh2, Size sh1 ~ Size sh2) => Tensor r sh1 e -> Tensor r sh2 e
 
@@ -62,7 +51,8 @@ class TensorRepr (r :: Type) where
 
 -- | Lifecycle operations connecting an immutable storage representation @r@
 -- and its mutable counterpart @Mut r@ (unifying host and GPU buffer management).
-class (TensorRepr r, TensorRepr (Mut r)) => MutableRepr (r :: Type) e where
+type MutableRepr :: Type -> Type -> Constraint
+class (TensorRepr r, TensorRepr (Mut r)) => MutableRepr r e where
   -- | Allocate an uninitialized mutable tensor of compile-time shape @sh@.
   newMut :: (Shape sh) => IO (Tensor (Mut r) sh e)
 
@@ -84,19 +74,21 @@ class (TensorRepr r, TensorRepr (Mut r)) => MutableRepr (r :: Type) e where
   freeImm :: Tensor r sh e -> IO ()
   freeImm _ = return ()
 
-class (TensorRepr r) => Fillable (r :: Type) e where
+type Fillable :: Type -> Type -> Constraint
+class (TensorRepr r) => Fillable r e where
   repeatTensor :: (Shape sh) => e -> Tensor r sh e
 
-class (TensorRepr r, Fillable r e) => Source (r :: Type) e where
+type Source :: Type -> Type -> Constraint
+class (TensorRepr r, Fillable r e) => Source r e where
   (!), (!?), index, unsafeIndex :: forall sh. (Shape sh) => Tensor r sh e -> Index sh -> e
   {-# INLINE (!) #-}
   (!) = index
   {-# INLINE (!?) #-}
   (!?) = unsafeIndex
   {-# INLINE index #-}
-  index ts ix = ts `linearIndex` toIndex (Proxy @sh) ix
+  index ts ix = ts `linearIndex` indexTo sh ix
   {-# INLINE unsafeIndex #-}
-  unsafeIndex ts ix = ts `unsafeLinearIndex` toIndex (Proxy @sh) ix
+  unsafeIndex ts ix = ts `unsafeLinearIndex` indexTo sh ix
 
   linearIndex, unsafeLinearIndex :: (Shape sh) => Tensor r sh e -> Int -> e
   {-# INLINE unsafeLinearIndex #-}
@@ -124,10 +116,10 @@ fromListWith ::
   Tensor r sh e
 fromListWith ColMajor xs = fromList xs
 fromListWith RowMajor xs =
-  let n = size (Proxy @sh)
-      elems = exactList "Data.Tensor.Source.fromListWith" n (shapeToString (Proxy @sh)) xs
+  let n = shapeSize sh
+      elems = exactList "Data.Tensor.Source.fromListWith" n (shapeStr sh) xs
       vec = V.fromListN n elems
-   in generate $ \ix -> vec `V.unsafeIndex` toRowMajorIndex (Proxy @sh) ix
+   in generate $ \ix -> vec `V.unsafeIndex` rowMajorIndexTo sh ix
 
 {-# INLINE zeroTensor #-}
 zeroTensor :: (Fillable r e, Num e, Shape sh) => Tensor r sh e

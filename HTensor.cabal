@@ -1,4 +1,4 @@
-cabal-version:       2.2
+cabal-version:       3.12
 name:                HTensor
 version:             0.2.0.0
 synopsis:            Type-safe multi-dimensional tensor compiler and AD library (CPU & CUDA JIT)
@@ -32,31 +32,35 @@ maintainer:          Asuka <zwx85624374@gmail.com>
 copyright:           Copyright (c) 2026 Asuka
 category:            Math, Linear Algebra, Numerical
 build-type:          Simple
-tested-with:         GHC == 9.6.7, GHC == 9.8.4
+tested-with:         GHC == 9.14.2
 extra-doc-files:     README.md
 
 source-repository head
   type:     git
   location: https://github.com/zwx1127/HTensor.git
 
+common defaults
+  default-language:    GHC2024
+  ghc-options:         -Wall
+
 library
+  import:              defaults
   hs-source-dirs:
       src
-  ghc-options:         -Wall
   build-depends:
-      base >= 4.14 && < 5
-    , containers >= 0.6 && < 0.8
-    , directory >= 1.3 && < 1.4
-    , filepath >= 1.4 && < 1.6
-    , mtl >= 2.2.2 && < 2.4
+      base >= 4.22 && < 5
+    , containers >= 0.7 && < 0.9
+    , directory >= 1.3 && < 1.5
+    , filepath >= 1.5 && < 1.6
+    , mtl >= 2.3 && < 2.4
     , process >= 1.6 && < 1.7
-    , vector >= 0.12 && < 0.14
+    , vector >= 0.13 && < 0.14
   if os(windows)
     build-depends:
-        Win32 >= 2.12 && < 2.15
+        Win32 >= 2.13 && < 2.15
   else
     build-depends:
-        unix >= 2.7 && < 2.9
+        unix >= 2.8 && < 2.9
   exposed-modules:
       Data.Tensor
     , Data.Tensor.Shape
@@ -84,23 +88,23 @@ library
     , Data.Tensor.Compiler.CUDA.Codegen
     , Data.Tensor.Compiler.CUDA.Runtime
     , Data.Tensor.Symbolic.Internal
-  default-language:    Haskell2010
 
 test-suite HTensor-test
+  import:              defaults
   type:                exitcode-stdio-1.0
   main-is:             Main.hs
   hs-source-dirs:
       test
-  ghc-options:         -Wall -threaded -rtsopts -with-rtsopts=-N
+  ghc-options:         -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-      base >= 4.14 && < 5
-    , containers >= 0.6 && < 0.8
-    , hspec >= 2.7 && < 2.12
-    , mtl >= 2.2.2 && < 2.4
+      base >= 4.22 && < 5
+    , containers >= 0.7 && < 0.9
+    , hspec >= 2.11 && < 2.12
+    , mtl >= 2.3 && < 2.4
     , QuickCheck >= 2.14 && < 2.20
     , random >= 1.2 && < 1.4
-    , transformers >= 0.5.6 && < 0.7
-    , vector >= 0.12 && < 0.14
+    , transformers >= 0.6 && < 0.7
+    , vector >= 0.13 && < 0.14
     , HTensor
   other-modules:
       TestCompiler
@@ -110,15 +114,14 @@ test-suite HTensor-test
     , TestEF
     , Neural
     , SVM
-  default-language:    Haskell2010
 
 executable HTensor-bench
+  import:              defaults
   main-is:             Main.hs
   hs-source-dirs:
       bench
-  ghc-options:         -Wall -threaded -rtsopts -with-rtsopts=-N
+  ghc-options:         -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-      base >= 4.14 && < 5
-    , vector >= 0.12 && < 0.14
+      base >= 4.22 && < 5
+    , vector >= 0.13 && < 0.14
     , HTensor
-  default-language:    Haskell2010

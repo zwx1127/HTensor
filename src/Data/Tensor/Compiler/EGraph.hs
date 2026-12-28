@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE OrPatterns #-}
 
 module Data.Tensor.Compiler.EGraph
   ( -- * Backend-Parameterized Cost Model
@@ -20,7 +20,7 @@ where
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (foldl', nub)
+import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Tensor.Compiler.IR
@@ -82,8 +82,7 @@ opSelfCost :: CostModel -> [Int] -> NodeOp -> Double
 opSelfCost cm dims op =
   let sz = fromIntegral (product dims) :: Double
    in case op of
-        OpInput _ -> 0
-        OpConst _ -> 0
+        (OpInput _; OpConst _) -> 0
         OpView (ViewRef _ lay)
           | isIdentityLayout (product dims) lay -> 0
           | otherwise -> cmLaunchOverhead cm + 2.0 * sz * cmMemoryElemWeight cm

@@ -1,6 +1,5 @@
 {-# LANGUAGE CPP #-}
-{-# LANGUAGE ForeignFunctionInterface #-}
-{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE MultilineStrings #-}
 
 module Data.Tensor.Compiler.CUDA.Runtime
   ( RawCUDAEntryFn,
@@ -261,205 +260,208 @@ nextDeviceBufId = unsafePerformIO (newIORef 1)
 
 cudaRuntimeSource :: String
 cudaRuntimeSource =
-  unlines $
-    [ "/* HTensor CUDA runtime helper library */",
-      "#include <cuda_runtime.h>",
-      "#include <cublas_v2.h>",
-      "#include <stddef.h>",
-      "#include <stdint.h>",
-      "#include <stdlib.h>",
-      ""
-    ]
-      ++ cudaExportMacro
-      ++ [ "",
-           "typedef struct {",
-           "  cudaStream_t stream;",
-           "  cublasHandle_t handle;",
-           "  void* reduce_ws;",
-           "} HTensorCudaCtx;",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_device_count(int* out_count) {",
-           "  if (!out_count) return (int)cudaErrorInvalidValue;",
-           "  cudaError_t err = cudaGetDeviceCount(out_count);",
-           "  if (err == cudaErrorNoDevice) {",
-           "    *out_count = 0;",
-           "    return 0;",
-           "  }",
-           "  return (int)err;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_malloc(size_t bytes, void** out_ptr) {",
-           "  if (!out_ptr) return (int)cudaErrorInvalidValue;",
-           "  if (bytes == 0ULL) {",
-           "    *out_ptr = NULL;",
-           "    return 0;",
-           "  }",
-           "  return (int)cudaMalloc(out_ptr, bytes);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void htensor_cuda_free_finalizer(void* ptr) {",
-           "  if (ptr) {",
-           "    (void)cudaFree(ptr);",
-           "  }",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes) {",
-           "  if (bytes == 0ULL) return 0;",
-           "  return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) {",
-           "  if (bytes == 0ULL) return 0;",
-           "  return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes) {",
-           "  if (bytes == 0ULL) return 0;",
-           "  return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {",
-           "  if (bytes == 0ULL) return 0;",
-           "  return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {",
-           "  if (bytes == 0ULL) return 0;",
-           "  return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)stream);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_ctx_create(void** out_ctx) {",
-           "  if (!out_ctx) return (int)cudaErrorInvalidValue;",
-           "  HTensorCudaCtx* ctx = (HTensorCudaCtx*)calloc(1, sizeof(HTensorCudaCtx));",
-           "  if (!ctx) return (int)cudaErrorMemoryAllocation;",
-           "  cudaError_t err = cudaStreamCreate(&ctx->stream);",
-           "  if (err != cudaSuccess) {",
-           "    free(ctx);",
-           "    return (int)err;",
-           "  }",
-           "  cublasStatus_t st = cublasCreate(&ctx->handle);",
-           "  if (st != CUBLAS_STATUS_SUCCESS) {",
-           "    (void)cudaStreamDestroy(ctx->stream);",
-           "    free(ctx);",
-           "    return 10000 + (int)st;",
-           "  }",
-           "  st = cublasSetStream(ctx->handle, ctx->stream);",
-           "  if (st != CUBLAS_STATUS_SUCCESS) {",
-           "    (void)cublasDestroy(ctx->handle);",
-           "    (void)cudaStreamDestroy(ctx->stream);",
-           "    free(ctx);",
-           "    return 10000 + (int)st;",
-           "  }",
-           "  err = cudaMalloc(&ctx->reduce_ws, 256ULL * sizeof(double));",
-           "  if (err != cudaSuccess) {",
-           "    (void)cublasDestroy(ctx->handle);",
-           "    (void)cudaStreamDestroy(ctx->stream);",
-           "    free(ctx);",
-           "    return (int)err;",
-           "  }",
-           "  *out_ctx = (void*)ctx;",
-           "  return 0;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void htensor_cuda_ctx_destroy_finalizer(void* raw_ctx) {",
-           "  if (!raw_ctx) return;",
-           "  HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;",
-           "  if (ctx->reduce_ws) (void)cudaFree(ctx->reduce_ws);",
-           "  if (ctx->handle) (void)cublasDestroy(ctx->handle);",
-           "  if (ctx->stream) (void)cudaStreamDestroy(ctx->stream);",
-           "  free(ctx);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_handle(void* raw_ctx) {",
-           "  return raw_ctx ? (void*)(((HTensorCudaCtx*)raw_ctx)->handle) : NULL;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_stream(void* raw_ctx) {",
-           "  return raw_ctx ? (void*)(((HTensorCudaCtx*)raw_ctx)->stream) : NULL;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_reduce_ws(void* raw_ctx) {",
-           "  return raw_ctx ? ((HTensorCudaCtx*)raw_ctx)->reduce_ws : NULL;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_ctx_sync(void* raw_ctx) {",
-           "  if (!raw_ctx) return (int)cudaErrorInvalidValue;",
-           "  return (int)cudaStreamSynchronize(((HTensorCudaCtx*)raw_ctx)->stream);",
-           "}",
-           "",
-           "typedef int (*HTensorCudaEntryFn)(",
-           "    void*,",
-           "    void*,",
-           "    const void* const*,",
-           "    const void* const*,",
-           "    void* const*,",
-           "    void* const*,",
-           "    void*);",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_capture(",
-           "    void* raw_ctx,",
-           "    HTensorCudaEntryFn entry_fn,",
-           "    const void* const* raw_inputs,",
-           "    const void* const* raw_consts,",
-           "    void* const* raw_scratch,",
-           "    void* const* raw_outputs,",
-           "    void** out_exec) {",
-           "  if (!raw_ctx || !entry_fn || !out_exec) return (int)cudaErrorInvalidValue;",
-           "  HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;",
-           "  cudaError_t err = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeRelaxed);",
-           "  if (err != cudaSuccess) return (int)err;",
-           "  int rc = entry_fn(",
-           "      (void*)ctx->handle,",
-           "      (void*)ctx->stream,",
-           "      raw_inputs,",
-           "      raw_consts,",
-           "      raw_scratch,",
-           "      raw_outputs,",
-           "      ctx->reduce_ws);",
-           "  cudaGraph_t graph = NULL;",
-           "  cudaError_t end_err = cudaStreamEndCapture(ctx->stream, &graph);",
-           "  if (rc != 0) {",
-           "    if (graph) (void)cudaGraphDestroy(graph);",
-           "    return rc;",
-           "  }",
-           "  if (end_err != cudaSuccess) return (int)end_err;",
-           "  cudaGraphExec_t exec = NULL;",
-           "  err = cudaGraphInstantiateWithFlags(&exec, graph, 0ULL);",
-           "  (void)cudaGraphDestroy(graph);",
-           "  if (err != cudaSuccess) return (int)err;",
-           "  *out_exec = (void*)exec;",
-           "  return 0;",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_launch(void* raw_ctx, void* raw_exec) {",
-           "  if (!raw_ctx || !raw_exec) return (int)cudaErrorInvalidValue;",
-           "  return (int)cudaGraphLaunch((cudaGraphExec_t)raw_exec, ((HTensorCudaCtx*)raw_ctx)->stream);",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT void htensor_cuda_graph_destroy_finalizer(void* raw_exec) {",
-           "  if (raw_exec) {",
-           "    (void)cudaGraphExecDestroy((cudaGraphExec_t)raw_exec);",
-           "  }",
-           "}",
-           "",
-           "extern \"C\" HTENSOR_CUDA_EXPORT const char* htensor_cuda_error_string(int code) {",
-           "  if (code == 0) return \"success\";",
-           "  if (code >= 10000) {",
-           "    switch ((cublasStatus_t)(code - 10000)) {",
-           "      case CUBLAS_STATUS_NOT_INITIALIZED: return \"CUBLAS_STATUS_NOT_INITIALIZED\";",
-           "      case CUBLAS_STATUS_ALLOC_FAILED: return \"CUBLAS_STATUS_ALLOC_FAILED\";",
-           "      case CUBLAS_STATUS_INVALID_VALUE: return \"CUBLAS_STATUS_INVALID_VALUE\";",
-           "      case CUBLAS_STATUS_ARCH_MISMATCH: return \"CUBLAS_STATUS_ARCH_MISMATCH\";",
-           "      case CUBLAS_STATUS_MAPPING_ERROR: return \"CUBLAS_STATUS_MAPPING_ERROR\";",
-           "      case CUBLAS_STATUS_EXECUTION_FAILED: return \"CUBLAS_STATUS_EXECUTION_FAILED\";",
-           "      case CUBLAS_STATUS_INTERNAL_ERROR: return \"CUBLAS_STATUS_INTERNAL_ERROR\";",
-           "      case CUBLAS_STATUS_NOT_SUPPORTED: return \"CUBLAS_STATUS_NOT_SUPPORTED\";",
-           "      default: return \"CUBLAS_STATUS_UNKNOWN\";",
-           "    }",
-           "  }",
-           "  return cudaGetErrorString((cudaError_t)code);",
-           "}"
-         ]
+  unlines
+    ( [ "/* HTensor CUDA runtime helper library */",
+        "#include <cuda_runtime.h>",
+        "#include <cublas_v2.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#include <stdlib.h>",
+        ""
+      ]
+        ++ cudaExportMacro
+        ++ [ "",
+             """
+             typedef struct {
+               cudaStream_t stream;
+               cublasHandle_t handle;
+               void* reduce_ws;
+             } HTensorCudaCtx;
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_device_count(int* out_count) {
+               if (!out_count) return (int)cudaErrorInvalidValue;
+               cudaError_t err = cudaGetDeviceCount(out_count);
+               if (err == cudaErrorNoDevice) {
+                 *out_count = 0;
+                 return 0;
+               }
+               return (int)err;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_malloc(size_t bytes, void** out_ptr) {
+               if (!out_ptr) return (int)cudaErrorInvalidValue;
+               if (bytes == 0ULL) {
+                 *out_ptr = NULL;
+                 return 0;
+               }
+               return (int)cudaMalloc(out_ptr, bytes);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void htensor_cuda_free_finalizer(void* ptr) {
+               if (ptr) {
+                 (void)cudaFree(ptr);
+               }
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes) {
+               if (bytes == 0ULL) return 0;
+               return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) {
+               if (bytes == 0ULL) return 0;
+               return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes) {
+               if (bytes == 0ULL) return 0;
+               return (int)cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+               if (bytes == 0ULL) return 0;
+               return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
+               if (bytes == 0ULL) return 0;
+               return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)stream);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_ctx_create(void** out_ctx) {
+               if (!out_ctx) return (int)cudaErrorInvalidValue;
+               HTensorCudaCtx* ctx = (HTensorCudaCtx*)calloc(1, sizeof(HTensorCudaCtx));
+               if (!ctx) return (int)cudaErrorMemoryAllocation;
+               cudaError_t err = cudaStreamCreate(&ctx->stream);
+               if (err != cudaSuccess) {
+                 free(ctx);
+                 return (int)err;
+               }
+               cublasStatus_t st = cublasCreate(&ctx->handle);
+               if (st != CUBLAS_STATUS_SUCCESS) {
+                 (void)cudaStreamDestroy(ctx->stream);
+                 free(ctx);
+                 return 10000 + (int)st;
+               }
+               st = cublasSetStream(ctx->handle, ctx->stream);
+               if (st != CUBLAS_STATUS_SUCCESS) {
+                 (void)cublasDestroy(ctx->handle);
+                 (void)cudaStreamDestroy(ctx->stream);
+                 free(ctx);
+                 return 10000 + (int)st;
+               }
+               err = cudaMalloc(&ctx->reduce_ws, 256ULL * sizeof(double));
+               if (err != cudaSuccess) {
+                 (void)cublasDestroy(ctx->handle);
+                 (void)cudaStreamDestroy(ctx->stream);
+                 free(ctx);
+                 return (int)err;
+               }
+               *out_ctx = (void*)ctx;
+               return 0;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void htensor_cuda_ctx_destroy_finalizer(void* raw_ctx) {
+               if (!raw_ctx) return;
+               HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;
+               if (ctx->reduce_ws) (void)cudaFree(ctx->reduce_ws);
+               if (ctx->handle) (void)cublasDestroy(ctx->handle);
+               if (ctx->stream) (void)cudaStreamDestroy(ctx->stream);
+               free(ctx);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_handle(void* raw_ctx) {
+               return raw_ctx ? (void*)(((HTensorCudaCtx*)raw_ctx)->handle) : NULL;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_stream(void* raw_ctx) {
+               return raw_ctx ? (void*)(((HTensorCudaCtx*)raw_ctx)->stream) : NULL;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void* htensor_cuda_ctx_reduce_ws(void* raw_ctx) {
+               return raw_ctx ? ((HTensorCudaCtx*)raw_ctx)->reduce_ws : NULL;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_ctx_sync(void* raw_ctx) {
+               if (!raw_ctx) return (int)cudaErrorInvalidValue;
+               return (int)cudaStreamSynchronize(((HTensorCudaCtx*)raw_ctx)->stream);
+             }
+
+             typedef int (*HTensorCudaEntryFn)(
+                 void*,
+                 void*,
+                 const void* const*,
+                 const void* const*,
+                 void* const*,
+                 void* const*,
+                 void*);
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_capture(
+                 void* raw_ctx,
+                 HTensorCudaEntryFn entry_fn,
+                 const void* const* raw_inputs,
+                 const void* const* raw_consts,
+                 void* const* raw_scratch,
+                 void* const* raw_outputs,
+                 void** out_exec) {
+               if (!raw_ctx || !entry_fn || !out_exec) return (int)cudaErrorInvalidValue;
+               HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;
+               cudaError_t err = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeRelaxed);
+               if (err != cudaSuccess) return (int)err;
+               int rc = entry_fn(
+                   (void*)ctx->handle,
+                   (void*)ctx->stream,
+                   raw_inputs,
+                   raw_consts,
+                   raw_scratch,
+                   raw_outputs,
+                   ctx->reduce_ws);
+               cudaGraph_t graph = NULL;
+               cudaError_t end_err = cudaStreamEndCapture(ctx->stream, &graph);
+               if (rc != 0) {
+                 if (graph) (void)cudaGraphDestroy(graph);
+                 return rc;
+               }
+               if (end_err != cudaSuccess) return (int)end_err;
+               cudaGraphExec_t exec = NULL;
+               err = cudaGraphInstantiateWithFlags(&exec, graph, 0ULL);
+               (void)cudaGraphDestroy(graph);
+               if (err != cudaSuccess) return (int)err;
+               *out_exec = (void*)exec;
+               return 0;
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT int htensor_cuda_graph_launch(void* raw_ctx, void* raw_exec) {
+               if (!raw_ctx || !raw_exec) return (int)cudaErrorInvalidValue;
+               return (int)cudaGraphLaunch((cudaGraphExec_t)raw_exec, ((HTensorCudaCtx*)raw_ctx)->stream);
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT void htensor_cuda_graph_destroy_finalizer(void* raw_exec) {
+               if (raw_exec) {
+                 (void)cudaGraphExecDestroy((cudaGraphExec_t)raw_exec);
+               }
+             }
+
+             extern "C" HTENSOR_CUDA_EXPORT const char* htensor_cuda_error_string(int code) {
+               if (code == 0) return "success";
+               if (code >= 10000) {
+                 switch ((cublasStatus_t)(code - 10000)) {
+                   case CUBLAS_STATUS_NOT_INITIALIZED: return "CUBLAS_STATUS_NOT_INITIALIZED";
+                   case CUBLAS_STATUS_ALLOC_FAILED: return "CUBLAS_STATUS_ALLOC_FAILED";
+                   case CUBLAS_STATUS_INVALID_VALUE: return "CUBLAS_STATUS_INVALID_VALUE";
+                   case CUBLAS_STATUS_ARCH_MISMATCH: return "CUBLAS_STATUS_ARCH_MISMATCH";
+                   case CUBLAS_STATUS_MAPPING_ERROR: return "CUBLAS_STATUS_MAPPING_ERROR";
+                   case CUBLAS_STATUS_EXECUTION_FAILED: return "CUBLAS_STATUS_EXECUTION_FAILED";
+                   case CUBLAS_STATUS_INTERNAL_ERROR: return "CUBLAS_STATUS_INTERNAL_ERROR";
+                   case CUBLAS_STATUS_NOT_SUPPORTED: return "CUBLAS_STATUS_NOT_SUPPORTED";
+                   default: return "CUBLAS_STATUS_UNKNOWN";
+                 }
+               }
+               return cudaGetErrorString((cudaError_t)code);
+             }
+             """
+           ]
+    )
 
 mathFlagsToNvccFlags :: MathFlags -> [String]
 mathFlagsToNvccFlags mf

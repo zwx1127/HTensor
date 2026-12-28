@@ -1,13 +1,7 @@
-{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DefaultSignatures #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE OrPatterns #-}
+{-# LANGUAGE TypeAbstractions #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 module Data.Tensor.AD
   ( -- * Scalar Symbolic Differentiation
@@ -30,10 +24,9 @@ import Control.Monad.State.Strict
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import Data.Kind (Type)
-import Data.List (foldl', sortBy)
+import Data.List (sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Common ((:&) (..), SymbolicOutputs (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
@@ -167,12 +160,11 @@ diffScalarBlock dt nArgs blk =
         Just adj@(Adjoint _ g) ->
           let outRef = SLocal k
            in case rhs of
-                SLit _ -> st
+                (SLit _; SSignum _) -> st
                 SArg i -> addTo (SArg i) adj st
                 SLocal j -> addTo (SLocal j) adj st
                 SNeg a -> addTo a (negAdj adj) st
                 SAbs a -> addTo a (applyJacobian adj (\gv -> SMul gv (SSignum a))) st
-                SSignum _ -> st
                 SAdd a b -> addTo b adj (addTo a adj st)
                 SSub a b -> addTo b (negAdj adj) (addTo a adj st)
                 SMul a b ->
@@ -226,7 +218,7 @@ isZeroBlock _ = False
 -- | Symbolic derivative of a scalar 'Exp' function @f :: Exp e -> Exp e@.
 diffExp :: forall e. (TensorScalar e, Floating e) => (Exp e -> Exp e) -> Exp e -> Exp e
 diffExp f x =
-  let dt = dtypeOf (Proxy @e)
+  let dt = dtypeOf @e
       fwdBlk = lowerScalarExp (f (EVar 0))
       dBlk = case diffScalarBlock dt 1 fwdBlk of
         (b : _) -> b
@@ -483,8 +475,7 @@ differentiateGraph fwdG paramSlots mSeedSlots =
       case mAdj of
         Nothing -> return ()
         Just adjOut -> case nodeOp n of
-          OpInput _ -> return ()
-          OpConst _ -> return ()
+          (OpInput _; OpConst _) -> return ()
           OpView (ViewRef srcId lay) ->
             pullbackLayoutInto srcId lay outDims adjOut
           OpScatter _ pieces ->
@@ -640,7 +631,7 @@ buildAdSubGraphMulti paramExprs fwdExprs mSeedExprs =
       (fwdG0, outerRefs) = lowerTensorsForAD (fwdExprs ++ paramPlaceholders)
       paramPlaceholders =
         [ case pe of
-            SomeTensorE (_ :: Tensor E s e) -> SomeTensorE (EAdParam j :: Tensor E s e)
+            SomeTensorE @s _ -> SomeTensorE (EAdParam @s j)
         | (j, pe) <- zip [0 :: Int ..] paramExprs
         ]
       paramSlots = [adParamSlot j | j <- [0 .. nParams - 1]]
@@ -751,51 +742,13 @@ instance (TensorScalar e, Shape sh) => DiffTree (Tensor E sh e) where
   zipWithTree f x y = f x y
   zipWith3Tree f x y z = f x y z
 
-instance (DiffTree a, DiffTree b, SymOutElem a ~ SymOutElem b) => DiffTree (a :& b) where
-  makeAdParams k0 (a :& b) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-     in (a' :& b', k2)
-  reconstructSubGraph bound payload k0 (a :& b) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-     in (a' :& b', k2)
-  mapTree f (a :& b) = mapTree f a :& mapTree f b
-  zipWithTree f (a1 :& b1) (a2 :& b2) = zipWithTree f a1 a2 :& zipWithTree f b1 b2
-  zipWith3Tree f (a1 :& b1) (a2 :& b2) (a3 :& b3) = zipWith3Tree f a1 a2 a3 :& zipWith3Tree f b1 b2 b3
+instance (DiffTree a, DiffTree b, SymOutElem a ~ SymOutElem b) => DiffTree (a :& b)
 
-instance (DiffTree a, DiffTree b, SymOutElem a ~ SymOutElem b) => DiffTree (a, b) where
-  makeAdParams k0 (a, b) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-     in ((a', b'), k2)
-  reconstructSubGraph bound payload k0 (a, b) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-     in ((a', b'), k2)
-  mapTree f (a, b) = (mapTree f a, mapTree f b)
-  zipWithTree f (a1, b1) (a2, b2) = (zipWithTree f a1 a2, zipWithTree f b1 b2)
-  zipWith3Tree f (a1, b1) (a2, b2) (a3, b3) = (zipWith3Tree f a1 a2 a3, zipWith3Tree f b1 b2 b3)
+instance (DiffTree a, DiffTree b, SymOutElem a ~ SymOutElem b) => DiffTree (a, b)
 
 instance
   (DiffTree a, DiffTree b, DiffTree c, SymOutElem a ~ SymOutElem b, SymOutElem a ~ SymOutElem c) =>
   DiffTree (a, b, c)
-  where
-  makeAdParams k0 (a, b, c) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-        (c', k3) = makeAdParams k2 c
-     in ((a', b', c'), k3)
-  reconstructSubGraph bound payload k0 (a, b, c) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-        (c', k3) = reconstructSubGraph bound payload k2 c
-     in ((a', b', c'), k3)
-  mapTree f (a, b, c) = (mapTree f a, mapTree f b, mapTree f c)
-  zipWithTree f (a1, b1, c1) (a2, b2, c2) =
-    (zipWithTree f a1 a2, zipWithTree f b1 b2, zipWithTree f c1 c2)
-  zipWith3Tree f (a1, b1, c1) (a2, b2, c2) (a3, b3, c3) =
-    (zipWith3Tree f a1 a2 a3, zipWith3Tree f b1 b2 b3, zipWith3Tree f c1 c2 c3)
 
 instance
   ( DiffTree a,
@@ -807,24 +760,6 @@ instance
     SymOutElem a ~ SymOutElem d
   ) =>
   DiffTree (a, b, c, d)
-  where
-  makeAdParams k0 (a, b, c, d) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-        (c', k3) = makeAdParams k2 c
-        (d', k4) = makeAdParams k3 d
-     in ((a', b', c', d'), k4)
-  reconstructSubGraph bound payload k0 (a, b, c, d) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-        (c', k3) = reconstructSubGraph bound payload k2 c
-        (d', k4) = reconstructSubGraph bound payload k3 d
-     in ((a', b', c', d'), k4)
-  mapTree f (a, b, c, d) = (mapTree f a, mapTree f b, mapTree f c, mapTree f d)
-  zipWithTree f (a1, b1, c1, d1) (a2, b2, c2, d2) =
-    (zipWithTree f a1 a2, zipWithTree f b1 b2, zipWithTree f c1 c2, zipWithTree f d1 d2)
-  zipWith3Tree f (a1, b1, c1, d1) (a2, b2, c2, d2) (a3, b3, c3, d3) =
-    (zipWith3Tree f a1 a2 a3, zipWith3Tree f b1 b2 b3, zipWith3Tree f c1 c2 c3, zipWith3Tree f d1 d2 d3)
 
 instance
   ( DiffTree a,
@@ -838,31 +773,6 @@ instance
     SymOutElem a ~ SymOutElem g
   ) =>
   DiffTree (a, b, c, d, g)
-  where
-  makeAdParams k0 (a, b, c, d, g) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-        (c', k3) = makeAdParams k2 c
-        (d', k4) = makeAdParams k3 d
-        (g', k5) = makeAdParams k4 g
-     in ((a', b', c', d', g'), k5)
-  reconstructSubGraph bound payload k0 (a, b, c, d, g) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-        (c', k3) = reconstructSubGraph bound payload k2 c
-        (d', k4) = reconstructSubGraph bound payload k3 d
-        (g', k5) = reconstructSubGraph bound payload k4 g
-     in ((a', b', c', d', g'), k5)
-  mapTree f (a, b, c, d, g) = (mapTree f a, mapTree f b, mapTree f c, mapTree f d, mapTree f g)
-  zipWithTree f (a1, b1, c1, d1, g1) (a2, b2, c2, d2, g2) =
-    (zipWithTree f a1 a2, zipWithTree f b1 b2, zipWithTree f c1 c2, zipWithTree f d1 d2, zipWithTree f g1 g2)
-  zipWith3Tree f (a1, b1, c1, d1, g1) (a2, b2, c2, d2, g2) (a3, b3, c3, d3, g3) =
-    ( zipWith3Tree f a1 a2 a3,
-      zipWith3Tree f b1 b2 b3,
-      zipWith3Tree f c1 c2 c3,
-      zipWith3Tree f d1 d2 d3,
-      zipWith3Tree f g1 g2 g3
-    )
 
 instance
   ( DiffTree a,
@@ -878,34 +788,6 @@ instance
     SymOutElem a ~ SymOutElem h
   ) =>
   DiffTree (a, b, c, d, g, h)
-  where
-  makeAdParams k0 (a, b, c, d, g, h) =
-    let (a', k1) = makeAdParams k0 a
-        (b', k2) = makeAdParams k1 b
-        (c', k3) = makeAdParams k2 c
-        (d', k4) = makeAdParams k3 d
-        (g', k5) = makeAdParams k4 g
-        (h', k6) = makeAdParams k5 h
-     in ((a', b', c', d', g', h'), k6)
-  reconstructSubGraph bound payload k0 (a, b, c, d, g, h) =
-    let (a', k1) = reconstructSubGraph bound payload k0 a
-        (b', k2) = reconstructSubGraph bound payload k1 b
-        (c', k3) = reconstructSubGraph bound payload k2 c
-        (d', k4) = reconstructSubGraph bound payload k3 d
-        (g', k5) = reconstructSubGraph bound payload k4 g
-        (h', k6) = reconstructSubGraph bound payload k5 h
-     in ((a', b', c', d', g', h'), k6)
-  mapTree f (a, b, c, d, g, h) = (mapTree f a, mapTree f b, mapTree f c, mapTree f d, mapTree f g, mapTree f h)
-  zipWithTree f (a1, b1, c1, d1, g1, h1) (a2, b2, c2, d2, g2, h2) =
-    (zipWithTree f a1 a2, zipWithTree f b1 b2, zipWithTree f c1 c2, zipWithTree f d1 d2, zipWithTree f g1 g2, zipWithTree f h1 h2)
-  zipWith3Tree f (a1, b1, c1, d1, g1, h1) (a2, b2, c2, d2, g2, h2) (a3, b3, c3, d3, g3, h3) =
-    ( zipWith3Tree f a1 a2 a3,
-      zipWith3Tree f b1 b2 b3,
-      zipWith3Tree f c1 c2 c3,
-      zipWith3Tree f d1 d2 d3,
-      zipWith3Tree f g1 g2 g3,
-      zipWith3Tree f h1 h2 h3
-    )
 
 -- | Pure observable DAG sharing over any 'DiffTree' (single tensor, tuple, @(:&)@ chain,
 -- or 'Generic' HKD record). Lowers @t@ strictly once into a content-addressed 'AdSubGraph'

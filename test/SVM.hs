@@ -1,17 +1,10 @@
-{-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 module SVM (testSVM) where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor
 import qualified Data.Vector.Storable as VS
-import GHC.TypeLits (KnownNat, Nat, natVal)
+import GHC.TypeLits (KnownNat, Nat)
 import System.Random
 import Test.Hspec
 
@@ -23,15 +16,15 @@ computeKernelMatrix ::
   Matrix S m n a ->
   Matrix S m m a
 computeKernelMatrix gamma x =
-  let m = fromIntegral (natVal (Proxy @m))
-      n = fromIntegral (natVal (Proxy @n))
+  let mVal = natInt m
+      nVal = natInt n
       vx = toStorableVector x
    in generate $ \(i :. j :. Z) ->
         let sqDist =
               sum
-                [ let d = (vx `VS.unsafeIndex` (i + m * k)) - (vx `VS.unsafeIndex` (j + m * k))
+                [ let d = (vx `VS.unsafeIndex` (i + mVal * k)) - (vx `VS.unsafeIndex` (j + mVal * k))
                    in d * d
-                | k <- [0 .. n - 1]
+                | k <- [0 .. nVal - 1]
                 ]
          in exp (-gamma * sqDist)
 
@@ -44,17 +37,17 @@ computeCrossKernel ::
   Matrix S m n a ->
   Matrix S p m a
 computeCrossKernel gamma xTest xTrain =
-  let p = fromIntegral (natVal (Proxy @p))
-      m = fromIntegral (natVal (Proxy @m))
-      n = fromIntegral (natVal (Proxy @n))
+  let pVal = natInt p
+      mVal = natInt m
+      nVal = natInt n
       vT = toStorableVector xTest
       vX = toStorableVector xTrain
    in generate $ \(i :. j :. Z) ->
         let sqDist =
               sum
-                [ let d = (vT `VS.unsafeIndex` (i + p * k)) - (vX `VS.unsafeIndex` (j + m * k))
+                [ let d = (vT `VS.unsafeIndex` (i + pVal * k)) - (vX `VS.unsafeIndex` (j + mVal * k))
                    in d * d
-                | k <- [0 .. n - 1]
+                | k <- [0 .. nVal - 1]
                 ]
          in exp (-gamma * sqDist)
 
@@ -97,7 +90,7 @@ smo ::
 smo g0 steps trainX trainY gamma c = do
   let kMat = computeKernelMatrix gamma trainX
       a0 = repeatTensor 0 :: Vector S m a
-      mLen = fromIntegral (natVal (Proxy @m))
+      mLen = natInt m
   -- Compile decision-score vector: scores = K * (a ⊙ y)
   scorePlan <- compile $ \kE aE yE ->
     cv2v (kE |*| cv (aE |⊙| yE))

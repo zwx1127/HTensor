@@ -1,12 +1,8 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE NoStarIsType #-}
 {-# LANGUAGE OverloadedLabels #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 -- | High-level, numerically stable, 100% differentiable neural network and
 -- scientific computing building blocks compiled through HTensor's SSA IR.
@@ -55,7 +51,6 @@ module Data.Tensor.NN
   )
 where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor.AD (DiffTree (..), shareTree)
 import Data.Tensor.Compiler.Common (SymbolicOutputs (..))
 import Data.Tensor.Compiler.IR (TensorScalar)
@@ -63,7 +58,7 @@ import Data.Tensor.Linear.Base (BatchedMatrix, Matrix, Scalar, Vector)
 import Data.Tensor.Shape
 import Data.Tensor.Source (unsafeReshape)
 import Data.Tensor.Symbolic
-import GHC.TypeLits (CmpNat, KnownNat, natVal, type (*))
+import GHC.TypeLits (CmpNat, KnownNat, type (*))
 
 -- ============================================================================
 -- Reductions & Statistics
@@ -76,7 +71,7 @@ meanAll ::
   (Shape sh, Fractional e, CmpNat 0 (Size sh) ~ 'LT) =>
   Tensor E sh e ->
   Scalar E e
-meanAll x = (1 / fromIntegral (size (Proxy @sh))) .*| sumAll x
+meanAll x = (1 / fromIntegral (shapeSize sh)) .*| sumAll x
 
 -- | Arithmetic mean along compile-time verified non-empty axis @ax@.
 {-# INLINE meanAxis #-}
@@ -86,7 +81,7 @@ meanAxis ::
   Tensor E sh e ->
   Tensor E (RemoveAxis ax sh) e
 meanAxis x =
-  let invN = 1 / fromIntegral (natVal (Proxy @(AxisDim ax sh)))
+  let invN = 1 / fromIntegral (natInt (AxisDim ax sh))
    in invN .*| sumAxis @ax x
 
 -- | Arithmetic mean along a compile-time named axis label (e.g. @meanNamed \@'[\"feat\", \"batch\"] #batch x@).
@@ -346,7 +341,7 @@ scaledDotProductAttention ::
   Tensor E '[seqK, dV, heads, batch] e ->
   Tensor E '[seqQ, dV, heads, batch] e
 scaledDotProductAttention q k v =
-  let scale = 1 / sqrt (fromIntegral (natVal (Proxy @dK)))
+  let scale = 1 / sqrt (fromIntegral (natInt dK))
       kT = permute @'[1, 0, 2, 3] k
       scores = scale .*| (q |*| kT)
       attn = softmaxNamed @'["seqQ", "seqK", "heads", "batch"] #seqK scores

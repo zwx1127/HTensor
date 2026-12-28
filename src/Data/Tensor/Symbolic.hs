@@ -1,17 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE NoStarIsType #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 
 module Data.Tensor.Symbolic
@@ -95,14 +85,13 @@ module Data.Tensor.Symbolic
   )
 where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Linear.Base
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import Data.Tensor.Source.Storable (S)
 import Data.Tensor.Symbolic.Internal
 import Foreign.Storable (Storable)
-import GHC.TypeLits (CmpNat, KnownNat, Nat, natVal, type (*), type (+), type (<=))
+import GHC.TypeLits (CmpNat, KnownNat, Nat, type (*), type (+), type (<=))
 
 -- ============================================================================
 -- Standard Num / Fractional / Floating Instances on Fixed-Shape Tensor E
@@ -312,7 +301,7 @@ permute ::
   (Shape sh, Shape (PermuteShape perm sh), ValidPerm perm sh) =>
   Tensor E sh e ->
   Tensor E (PermuteShape perm sh) e
-permute = EPermute (natVals (Proxy @perm))
+permute = EPermute (natValsOf perm)
 
 -- | Zero-copy N-dimensional slice along axis @ax@ of @[start .. start + len - 1]@.
 {-# INLINE sliceAxis #-}
@@ -328,11 +317,7 @@ sliceAxis ::
   ) =>
   Tensor E sh e ->
   Tensor E (ReplaceAxis ax len sh) e
-sliceAxis =
-  ESliceAxis
-    (fromIntegral (natVal (Proxy @ax)))
-    (fromIntegral (natVal (Proxy @start)))
-    (fromIntegral (natVal (Proxy @len)))
+sliceAxis = ESliceAxis (natInt ax) (natInt start) (natInt len)
 
 -- | Zero-copy 2D submatrix slice @[r0 .. r0 + rLen - 1, c0 .. c0 + cLen - 1]@.
 {-# INLINE slice2D #-}
@@ -365,11 +350,7 @@ padAxis ::
   e ->
   Tensor E sh e ->
   Tensor E (PadAxisShape ax before after sh) e
-padAxis =
-  EPadAxis
-    (fromIntegral (natVal (Proxy @ax)))
-    (fromIntegral (natVal (Proxy @before)))
-    (fromIntegral (natVal (Proxy @after)))
+padAxis = EPadAxis (natInt ax) (natInt before) (natInt after)
 
 -- | Constant-value 2D matrix padding along rows and columns.
 {-# INLINE pad2D #-}
@@ -404,7 +385,7 @@ concatAxis ::
   Tensor E sh1 e ->
   Tensor E sh2 e ->
   Tensor E (ConcatAxisShape ax sh1 sh2) e
-concatAxis = EConcatAxis (fromIntegral (natVal (Proxy @ax)))
+concatAxis = EConcatAxis (natInt ax)
 
 -- | Type-safe 2D sliding-window patch extraction (@im2col@) lowered to a single
 -- disjoint 'OpScatter' with exact 'col2im' reverse-mode AD adjoint.
@@ -414,14 +395,7 @@ im2col ::
   (ValidIm2Col sH sW h w cIn batch kH kW outH outW) =>
   Tensor E '[h, w, cIn, batch] e ->
   BatchedMatrix E (outH * outW) (kH * kW * cIn) batch e
-im2col =
-  EIm2Col
-    (fromIntegral (natVal (Proxy @kH)))
-    (fromIntegral (natVal (Proxy @kW)))
-    (fromIntegral (natVal (Proxy @sH)))
-    (fromIntegral (natVal (Proxy @sW)))
-    (fromIntegral (natVal (Proxy @outH)))
-    (fromIntegral (natVal (Proxy @outW)))
+im2col = EIm2Col (natInt kH) (natInt kW) (natInt sH) (natInt sW) (natInt outH) (natInt outW)
 
 {-# INLINE broadcastRow #-}
 broadcastRow :: (KnownNat m, KnownNat n) => Vector E n e -> Matrix E m n e
@@ -448,10 +422,7 @@ expandAxis ::
   ) =>
   Tensor E sh e ->
   Tensor E (InsertAxis ax newD sh) e
-expandAxis =
-  EExpandAxis
-    (fromIntegral (natVal (Proxy @ax)))
-    (fromIntegral (natVal (Proxy @newD)))
+expandAxis = EExpandAxis (natInt ax) (natInt newD)
 
 {-# INLINE scaleTensor #-}
 scaleTensor :: (Shape sh, Num e) => Scalar E e -> Tensor E sh e -> Tensor E sh e
@@ -464,7 +435,7 @@ rowAt ::
   (KnownNat i, KnownNat m, KnownNat n, CmpNat i m ~ 'LT) =>
   Matrix E m n e ->
   Vector E n e
-rowAt = ERow (fromIntegral (natVal (Proxy @i)))
+rowAt = ERow (natInt i)
 
 -- | Compile-time bounds-checked column extraction (@0 <= j < n@).
 {-# INLINE columnAt #-}
@@ -473,7 +444,7 @@ columnAt ::
   (KnownNat j, KnownNat m, KnownNat n, CmpNat j n ~ 'LT) =>
   Matrix E m n e ->
   Vector E m e
-columnAt = ECol (fromIntegral (natVal (Proxy @j)))
+columnAt = ECol (natInt j)
 
 {-# INLINE diagonal #-}
 diagonal :: (KnownNat n) => Matrix E n n e -> Vector E n e
@@ -506,7 +477,7 @@ sumAxis ::
   (ValidAxis ax sh) =>
   Tensor E sh e ->
   Tensor E (RemoveAxis ax sh) e
-sumAxis = EReduceAxis SymSum (fromIntegral (natVal (Proxy @ax)))
+sumAxis = EReduceAxis SymSum (natInt ax)
 
 {-# INLINE maxAxis #-}
 maxAxis ::
@@ -514,7 +485,7 @@ maxAxis ::
   (ValidNonEmptyAxis ax sh) =>
   Tensor E sh e ->
   Tensor E (RemoveAxis ax sh) e
-maxAxis = EReduceAxis SymMax (fromIntegral (natVal (Proxy @ax)))
+maxAxis = EReduceAxis SymMax (natInt ax)
 
 {-# INLINE minAxis #-}
 minAxis ::
@@ -522,7 +493,7 @@ minAxis ::
   (ValidNonEmptyAxis ax sh) =>
   Tensor E sh e ->
   Tensor E (RemoveAxis ax sh) e
-minAxis = EReduceAxis SymMin (fromIntegral (natVal (Proxy @ax)))
+minAxis = EReduceAxis SymMin (natInt ax)
 
 -- | Sum reduction along a compile-time named axis label (e.g. @sumNamed \@'[\"row\", \"col\"] #col m@).
 {-# INLINE sumNamed #-}

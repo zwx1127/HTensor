@@ -1,14 +1,9 @@
-{-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 module Main where
 
 import Control.Monad (unless, when)
 import Data.List (sort)
-import Data.Proxy (Proxy (..))
 import Data.Tensor
 import Data.Tensor.Compiler
 import qualified Data.Vector.Storable as VS
@@ -154,7 +149,7 @@ assertFiniteTensor label t = do
     error ("Benchmark verification FAILED [" ++ label ++ "]: non-finite output detected")
 
 fastFill :: forall sh e. (Shape sh, Storable e) => (Int -> e) -> Tensor S sh e
-fastFill f = fromStorableVector (VS.generate (size (Proxy @sh)) f)
+fastFill f = fromStorableVector (VS.generate (shapeSize sh) f)
 
 sigmoid :: Floating a => a -> a
 sigmoid x = 1 / (1 + exp (-x))
@@ -211,7 +206,7 @@ mlpTrainStep lr xE w1E b1E w2E b2E yE =
   let loss (w1', b1', w2', b2') =
         letTensor (tanh ((xE |*| transpose w1') + broadcastRow b1')) $ \h ->
           letTensor (((h |*| transpose w2') + broadcastRow b2') - yE) $ \err ->
-            (0.5 / fromIntegral (size (Proxy @'[b]))) .*| sumAll (err * err)
+            (0.5 / fromIntegral (shapeSize [b])) .*| sumAll (err * err)
       (lVal, (dw1, db1, dw2, db2)) = valAndGrad loss (w1E, b1E, w2E, b2E)
    in ( lVal,
         w1E - (lr .*| dw1),

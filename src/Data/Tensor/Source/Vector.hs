@@ -1,14 +1,5 @@
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE InstanceSigs #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 module Data.Tensor.Source.Vector
   ( V,
@@ -18,7 +9,6 @@ module Data.Tensor.Source.Vector
   )
 where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import qualified Data.Vector as V
@@ -40,7 +30,7 @@ instance TensorRepr V where
 instance Fillable V e where
   {-# INLINE repeatTensor #-}
   repeatTensor :: forall sh. (Shape sh) => e -> Tensor V sh e
-  repeatTensor x = TVector @sh (V.replicate (size (Proxy @sh)) x)
+  repeatTensor x = TVector @sh (V.replicate (shapeSize sh) x)
 
 instance Source V e where
   {-# INLINE linearIndex #-}
@@ -52,22 +42,22 @@ instance Source V e where
   {-# INLINE fromList #-}
   fromList :: forall sh. (Shape sh) => [e] -> Tensor V sh e
   fromList xs =
-    let n = size (Proxy @sh)
-        elems = exactList "Data.Tensor.Source.Vector.fromList" n (shapeToString (Proxy @sh)) xs
+    let n = shapeSize sh
+        elems = exactList "Data.Tensor.Source.Vector.fromList" n (shapeStr sh) xs
      in TVector @sh (V.fromListN n elems)
 
   {-# INLINE generate #-}
   generate :: forall sh. (Shape sh) => (Index sh -> e) -> Tensor V sh e
   generate f =
-    let f' = f . fromIndex (Proxy @sh)
-     in TVector @sh (V.generate (size (Proxy @sh)) f')
+    let f' = f . indexFrom sh
+     in TVector @sh (V.generate (shapeSize sh) f')
 
   {-# INLINE seqTensor #-}
   seqTensor (TVector vec) x = vec `seq` x
 
   {-# INLINE tensorToString #-}
   tensorToString :: forall sh. (Shape sh, Show e) => Tensor V sh e -> String
-  tensorToString (TVector vec) = "(" ++ shapeToString (Proxy @sh) ++ ") " ++ show vec
+  tensorToString (TVector vec) = "(" ++ shapeStr sh ++ ") " ++ show vec
 
 {-# INLINE zeroVTensor #-}
 zeroVTensor :: (Num e, Shape sh) => Tensor V sh e

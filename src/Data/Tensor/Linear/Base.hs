@@ -1,10 +1,4 @@
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Type synonyms ('Scalar', 'Vector', 'Matrix', 'BatchedMatrix', 'RVector',
 -- 'CVector') over @sh :: [Nat]@, zero-copy vector-orientation views, and 2D row-list builders.
@@ -25,10 +19,9 @@ module Data.Tensor.Linear.Base
   )
 where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import Data.Tensor.Source
-import GHC.TypeLits (KnownNat, natVal)
+import GHC.TypeLits (KnownNat)
 
 type Scalar r e = Tensor r '[] e
 
@@ -74,9 +67,9 @@ fromLists ::
   [[e]] ->
   Matrix r m n e
 fromLists rows =
-  let m = fromIntegral (natVal (Proxy @m))
-      n = fromIntegral (natVal (Proxy @n))
-      shStr = shapeToString (Proxy @'[m, n])
-      exactRows = exactList "Data.Tensor.Linear.Base.fromLists (rows)" m shStr rows
-      checkedRows = map (exactList "Data.Tensor.Linear.Base.fromLists (cols)" n shStr) exactRows
+  let mVal = natInt m
+      nVal = natInt n
+      shStr = shapeStr [m, n]
+      exactRows = exactList "Data.Tensor.Linear.Base.fromLists (rows)" mVal shStr rows
+      checkedRows = map (exactList "Data.Tensor.Linear.Base.fromLists (cols)" nVal shStr) exactRows
    in fromListWith RowMajor (concat checkedRows)

@@ -1,3 +1,6 @@
+{-# LANGUAGE MultilineStrings #-}
+{-# LANGUAGE OrPatterns #-}
+
 module Data.Tensor.Compiler.CUDA.Codegen
   ( cudaExportMacro,
     cudaCheckMacros,
@@ -7,31 +10,35 @@ where
 
 import qualified Data.IntMap.Strict as IM
 import Data.List (intercalate)
-import Data.Tensor.Compiler.Common (isFullFastMath)
+import Data.Tensor.Compiler.Common (isFullFastMath, renderTemplate)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Compiler.Layout
 import Data.Tensor.Compiler.Optimize
 
 cudaExportMacro :: [String]
 cudaExportMacro =
-  [ "#ifdef _WIN32",
-    "#define HTENSOR_CUDA_EXPORT __declspec(dllexport)",
-    "#else",
-    "#define HTENSOR_CUDA_EXPORT __attribute__((visibility(\"default\")))",
-    "#endif"
-  ]
+  lines
+    """
+    #ifdef _WIN32
+    #define HTENSOR_CUDA_EXPORT __declspec(dllexport)
+    #else
+    #define HTENSOR_CUDA_EXPORT __attribute__((visibility("default")))
+    #endif
+    """
 
 cudaCheckMacros :: [String]
 cudaCheckMacros =
-  [ "#define HTENSOR_CUDA_CHECK(call) do { \\",
-    "  cudaError_t _err = (call); \\",
-    "  if (_err != cudaSuccess) return (int)_err; \\",
-    "} while (0)",
-    "#define HTENSOR_CUBLAS_CHECK(call) do { \\",
-    "  cublasStatus_t _st = (call); \\",
-    "  if (_st != CUBLAS_STATUS_SUCCESS) return 10000 + (int)_st; \\",
-    "} while (0)"
-  ]
+  lines
+    """
+    #define HTENSOR_CUDA_CHECK(call) do { \\
+      cudaError_t _err = (call); \\
+      if (_err != cudaSuccess) return (int)_err; \\
+    } while (0)
+    #define HTENSOR_CUBLAS_CHECK(call) do { \\
+      cublasStatus_t _st = (call); \\
+      if (_st != CUBLAS_STATUS_SUCCESS) return 10000 + (int)_st; \\
+    } while (0)
+    """
 
 emitCUDAGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
 emitCUDAGraphWith cfg g mp =
@@ -220,119 +227,139 @@ emitReduceCombineCUDA mf dt rop a b =
 -- strided leading dimensions, batched execution (blockIdx.z), and alpha/beta epilogue.
 intGemmKernel :: String -> [String]
 intGemmKernel ty =
-  [ "__global__ void htensor_int_gemm(const " ++ ty ++ "* __restrict__ A, int transA, size_t lda, size_t strideA, const " ++ ty ++ "* __restrict__ B, int transB, size_t ldb, size_t strideB, " ++ ty ++ "* __restrict__ C, size_t strideC, size_t m, size_t p, size_t n, " ++ ty ++ " alpha, " ++ ty ++ " beta, int hasBeta) {",
-    "  __shared__ " ++ ty ++ " As[16][16];",
-    "  __shared__ " ++ ty ++ " Bs[16][16];",
-    "  size_t b_idx = (size_t)blockIdx.z;",
-    "  const " ++ ty ++ "* Ab = A + b_idx * strideA;",
-    "  const " ++ ty ++ "* Bb = B + b_idx * strideB;",
-    "  " ++ ty ++ "* Cb = C + b_idx * strideC;",
-    "  size_t tx = (size_t)threadIdx.x;",
-    "  size_t ty_idx = (size_t)threadIdx.y;",
-    "  size_t row = (size_t)blockIdx.x * 16ULL + tx;",
-    "  size_t col = (size_t)blockIdx.y * 16ULL + ty_idx;",
-    "  " ++ ty ++ " acc = 0LL;",
-    "  for (size_t kt = 0ULL; kt < p; kt += 16ULL) {",
-    "    size_t a_k = kt + ty_idx;",
-    "    As[tx][ty_idx] = (row < m && a_k < p) ? (transA ? Ab[a_k + lda * row] : Ab[row + lda * a_k]) : 0LL;",
-    "    size_t b_k = kt + tx;",
-    "    Bs[tx][ty_idx] = (b_k < p && col < n) ? (transB ? Bb[col + ldb * b_k] : Bb[b_k + ldb * col]) : 0LL;",
-    "    __syncthreads();",
-    "    for (size_t k = 0ULL; k < 16ULL; ++k) {",
-    "      acc += As[tx][k] * Bs[k][ty_idx];",
-    "    }",
-    "    __syncthreads();",
-    "  }",
-    "  if (row < m && col < n) {",
-    "    size_t c_off = row + m * col;",
-    "    Cb[c_off] = hasBeta ? (alpha * acc + beta * Cb[c_off]) : (alpha * acc);",
-    "  }",
-    "}",
-    ""
-  ]
+  renderTemplate
+    [("ty", ty)]
+    """
+    __global__ void htensor_int_gemm(const {{ty}}* __restrict__ A, int transA, size_t lda, size_t strideA, const {{ty}}* __restrict__ B, int transB, size_t ldb, size_t strideB, {{ty}}* __restrict__ C, size_t strideC, size_t m, size_t p, size_t n, {{ty}} alpha, {{ty}} beta, int hasBeta) {
+      __shared__ {{ty}} As[16][16];
+      __shared__ {{ty}} Bs[16][16];
+      size_t b_idx = (size_t)blockIdx.z;
+      const {{ty}}* Ab = A + b_idx * strideA;
+      const {{ty}}* Bb = B + b_idx * strideB;
+      {{ty}}* Cb = C + b_idx * strideC;
+      size_t tx = (size_t)threadIdx.x;
+      size_t ty_idx = (size_t)threadIdx.y;
+      size_t row = (size_t)blockIdx.x * 16ULL + tx;
+      size_t col = (size_t)blockIdx.y * 16ULL + ty_idx;
+      {{ty}} acc = 0LL;
+      for (size_t kt = 0ULL; kt < p; kt += 16ULL) {
+        size_t a_k = kt + ty_idx;
+        As[tx][ty_idx] = (row < m && a_k < p) ? (transA ? Ab[a_k + lda * row] : Ab[row + lda * a_k]) : 0LL;
+        size_t b_k = kt + tx;
+        Bs[tx][ty_idx] = (b_k < p && col < n) ? (transB ? Bb[col + ldb * b_k] : Bb[b_k + ldb * col]) : 0LL;
+        __syncthreads();
+        for (size_t k = 0ULL; k < 16ULL; ++k) {
+          acc += As[tx][k] * Bs[k][ty_idx];
+        }
+        __syncthreads();
+      }
+      if (row < m && col < n) {
+        size_t c_off = row + m * col;
+        Cb[c_off] = hasBeta ? (alpha * acc + beta * Cb[c_off]) : (alpha * acc);
+      }
+    }
+    """
+    ++ [""]
 
 tiledTransposeKernel :: String -> [String]
 tiledTransposeKernel ty =
-  [ "__global__ void htensor_tiled_transpose(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t m, size_t n) {",
-    "  __shared__ " ++ ty ++ " tile[32][33];",
-    "  size_t x = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.x;",
-    "  size_t y = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.y;",
-    "  if (x < m && y < n) tile[threadIdx.y][threadIdx.x] = src[x + m * y];",
-    "  __syncthreads();",
-    "  size_t ox = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.x;",
-    "  size_t oy = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.y;",
-    "  if (ox < n && oy < m) dst[ox + n * oy] = tile[threadIdx.x][threadIdx.y];",
-    "}",
-    ""
-  ]
+  renderTemplate
+    [("ty", ty)]
+    """
+    __global__ void htensor_tiled_transpose(const {{ty}}* __restrict__ src, {{ty}}* __restrict__ dst, size_t m, size_t n) {
+      __shared__ {{ty}} tile[32][33];
+      size_t x = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.x;
+      size_t y = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.y;
+      if (x < m && y < n) tile[threadIdx.y][threadIdx.x] = src[x + m * y];
+      __syncthreads();
+      size_t ox = (size_t)blockIdx.y * 32ULL + (size_t)threadIdx.x;
+      size_t oy = (size_t)blockIdx.x * 32ULL + (size_t)threadIdx.y;
+      if (ox < n && oy < m) dst[ox + n * oy] = tile[threadIdx.x][threadIdx.y];
+    }
+    """
+    ++ [""]
 
 sumAllStrictKernel :: DType -> String -> [String]
 sumAllStrictKernel dt ty =
-  [ "__global__ void htensor_sum_all_strict(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
-    "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-    "  for (size_t i = 0ULL; i < n; ++i) acc += src[i];",
-    "  dst[0] = acc;",
-    "}",
-    ""
-  ]
+  renderTemplate
+    [("ty", ty), ("zero", cZeroLit dt)]
+    """
+    __global__ void htensor_sum_all_strict(const {{ty}}* __restrict__ src, {{ty}}* __restrict__ dst, size_t n) {
+      {{ty}} acc = {{zero}};
+      for (size_t i = 0ULL; i < n; ++i) acc += src[i];
+      dst[0] = acc;
+    }
+    """
+    ++ [""]
 
 sumAllDetKernel :: DType -> String -> [String]
 sumAllDetKernel dt ty =
-  [ "__global__ void htensor_sum_all_det(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
-    "  __shared__ " ++ ty ++ " warp_sums[8];",
-    "  size_t tid = (size_t)threadIdx.x;",
-    "  size_t bid = (size_t)blockIdx.x;",
-    "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-    "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-    "  for (size_t i = bid * (size_t)blockDim.x + tid; i < n; i += stride) acc += src[i];",
-    "  acc += __shfl_down_sync(0xffffffffu, acc, 16);",
-    "  acc += __shfl_down_sync(0xffffffffu, acc, 8);",
-    "  acc += __shfl_down_sync(0xffffffffu, acc, 4);",
-    "  acc += __shfl_down_sync(0xffffffffu, acc, 2);",
-    "  acc += __shfl_down_sync(0xffffffffu, acc, 1);",
-    "  if ((tid & 31ULL) == 0ULL) warp_sums[tid >> 5] = acc;",
-    "  __syncthreads();",
-    "  if (tid < 32ULL) {",
-    "    " ++ ty ++ " w = (tid < 8ULL) ? warp_sums[tid] : " ++ cZeroLit dt ++ ";",
-    "    w += __shfl_down_sync(0xffffffffu, w, 4);",
-    "    w += __shfl_down_sync(0xffffffffu, w, 2);",
-    "    w += __shfl_down_sync(0xffffffffu, w, 1);",
-    "    if (tid == 0ULL) dst[bid] = w;",
-    "  }",
-    "}",
-    ""
-  ]
+  renderTemplate
+    [("ty", ty), ("zero", cZeroLit dt)]
+    """
+    __global__ void htensor_sum_all_det(const {{ty}}* __restrict__ src, {{ty}}* __restrict__ dst, size_t n) {
+      __shared__ {{ty}} warp_sums[8];
+      size_t tid = (size_t)threadIdx.x;
+      size_t bid = (size_t)blockIdx.x;
+      size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;
+      {{ty}} acc = {{zero}};
+      for (size_t i = bid * (size_t)blockDim.x + tid; i < n; i += stride) acc += src[i];
+      acc += __shfl_down_sync(0xffffffffu, acc, 16);
+      acc += __shfl_down_sync(0xffffffffu, acc, 8);
+      acc += __shfl_down_sync(0xffffffffu, acc, 4);
+      acc += __shfl_down_sync(0xffffffffu, acc, 2);
+      acc += __shfl_down_sync(0xffffffffu, acc, 1);
+      if ((tid & 31ULL) == 0ULL) warp_sums[tid >> 5] = acc;
+      __syncthreads();
+      if (tid < 32ULL) {
+        {{ty}} w = (tid < 8ULL) ? warp_sums[tid] : {{zero}};
+        w += __shfl_down_sync(0xffffffffu, w, 4);
+        w += __shfl_down_sync(0xffffffffu, w, 2);
+        w += __shfl_down_sync(0xffffffffu, w, 1);
+        if (tid == 0ULL) dst[bid] = w;
+      }
+    }
+    """
+    ++ [""]
 
 extremumAllDetKernel :: MathFlags -> DType -> String -> ReduceOp -> String -> [String]
 extremumAllDetKernel mf dt ty rop kName =
   let comb = emitReduceCombineCUDA mf dt rop
-   in [ "__global__ void " ++ kName ++ "(const " ++ ty ++ "* __restrict__ src, " ++ ty ++ "* __restrict__ dst, size_t n) {",
-        "  __shared__ " ++ ty ++ " sdata[256];",
-        "  __shared__ int svalid[256];",
-        "  size_t tid = (size_t)threadIdx.x;",
-        "  size_t bid = (size_t)blockIdx.x;",
-        "  size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;",
-        "  int valid = 0;",
-        "  " ++ ty ++ " acc = " ++ cZeroLit dt ++ ";",
-        "  for (size_t i = bid * (size_t)blockDim.x + tid; i < n; i += stride) {",
-        "    " ++ ty ++ " v = src[i];",
-        "    acc = valid ? " ++ comb "acc" "v" ++ " : v;",
-        "    valid = 1;",
-        "  }",
-        "  sdata[tid] = acc;",
-        "  svalid[tid] = valid;",
-        "  __syncthreads();",
-        "  for (size_t s = 128ULL; s > 0ULL; s >>= 1) {",
-        "    if (tid < s && svalid[tid + s]) {",
-        "      sdata[tid] = svalid[tid] ? " ++ comb "sdata[tid]" "sdata[tid + s]" ++ " : sdata[tid + s];",
-        "      svalid[tid] = 1;",
-        "    }",
-        "    __syncthreads();",
-        "  }",
-        "  if (tid == 0ULL) dst[bid] = sdata[0];",
-        "}",
-        ""
-      ]
+   in renderTemplate
+        [ ("kName", kName),
+          ("ty", ty),
+          ("zero", cZeroLit dt),
+          ("combAccV", comb "acc" "v"),
+          ("combShared", comb "sdata[tid]" "sdata[tid + s]")
+        ]
+        """
+        __global__ void {{kName}}(const {{ty}}* __restrict__ src, {{ty}}* __restrict__ dst, size_t n) {
+          __shared__ {{ty}} sdata[256];
+          __shared__ int svalid[256];
+          size_t tid = (size_t)threadIdx.x;
+          size_t bid = (size_t)blockIdx.x;
+          size_t stride = (size_t)blockDim.x * (size_t)gridDim.x;
+          int valid = 0;
+          {{ty}} acc = {{zero}};
+          for (size_t i = bid * (size_t)blockDim.x + tid; i < n; i += stride) {
+            {{ty}} v = src[i];
+            acc = valid ? {{combAccV}} : v;
+            valid = 1;
+          }
+          sdata[tid] = acc;
+          svalid[tid] = valid;
+          __syncthreads();
+          for (size_t s = 128ULL; s > 0ULL; s >>= 1) {
+            if (tid < s && svalid[tid + s]) {
+              sdata[tid] = svalid[tid] ? {{combShared}} : sdata[tid + s];
+              svalid[tid] = 1;
+            }
+            __syncthreads();
+          }
+          if (tid == 0ULL) dst[bid] = sdata[0];
+        }
+        """
+        ++ [""]
 
 cappedGrid1D :: Int -> Int
 cappedGrid1D len = max 1 (min 65535 ((len + 255) `div` 256))

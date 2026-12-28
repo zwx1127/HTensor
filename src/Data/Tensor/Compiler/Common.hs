@@ -1,18 +1,11 @@
-{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE CPP #-}
-{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DefaultSignatures #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE QuantifiedConstraints #-}
+{-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeAbstractions #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeFamilyDependencies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.Common
@@ -38,6 +31,7 @@ module Data.Tensor.Compiler.Common
     iterateMut,
     withMutHostPtrs,
     TensorTree (..),
+    TensorTreeRepr,
     zeroRecord,
     DynLib,
     sharedLibExt,
@@ -46,6 +40,7 @@ module Data.Tensor.Compiler.Common
     currentProcessIdStr,
     hash128,
     padHex16,
+    renderTemplate,
     sanitizeTag,
     removeIfExists,
     isTruthy,
@@ -70,7 +65,6 @@ import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum, toLower)
 import qualified Data.IntMap.Strict as IM
 import Data.Kind (Type)
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Shape
 import Data.Tensor.Source
@@ -143,7 +137,7 @@ currentProcessIdStr = show <$> getProcessID
 infixr 2 :&
 
 data a :& b = !a :& !b
-  deriving (Eq, Ord, Show)
+  deriving (Eq, Ord, Show, Generic)
 
 -- | Representation-polymorphic existential tensor wrapper.
 data SomeTensor (r :: Type) e where
@@ -156,7 +150,7 @@ data SomeMutTensor (r :: Type) e where
 type SomeTensorS e = SomeTensor S e
 
 someTensorDeclaredSize :: SomeTensor r e -> Int
-someTensorDeclaredSize (SomeTensor (_ :: Tensor r sh e)) = size (Proxy @sh)
+someTensorDeclaredSize (SomeTensor @sh _) = shapeSize sh
 
 someTensorActualSize :: (Storable e) => SomeTensor S e -> Int
 someTensorActualSize (SomeTensor t) = VS.length (toStorableVector t)
@@ -208,13 +202,6 @@ instance (Shape sh) => SymbolicInputs (Tensor E sh e) where
 instance
   (SymbolicInputs a, SymbolicInputs b, SymInElem a ~ SymInElem b) =>
   SymbolicInputs (a :& b)
-  where
-  type SymInTree (a :& b) = SymInTree a :& SymInTree b
-  type SymInElem (a :& b) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-     in (a :& b, k2)
 
 instance
   (SymbolicInputs a, SymbolicInputs b, SymInElem a ~ SymInElem b) =>
@@ -222,10 +209,6 @@ instance
   where
   type SymInTree (a, b) = (SymInTree a, SymInTree b)
   type SymInElem (a, b) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-     in ((a, b), k2)
 
 instance
   ( SymbolicInputs a,
@@ -238,11 +221,6 @@ instance
   where
   type SymInTree (a, b, c) = (SymInTree a, SymInTree b, SymInTree c)
   type SymInElem (a, b, c) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-        (c, k3) = mkSymbolicInputs k2
-     in ((a, b, c), k3)
 
 instance
   ( SymbolicInputs a,
@@ -257,12 +235,6 @@ instance
   where
   type SymInTree (a, b, c, d) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d)
   type SymInElem (a, b, c, d) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-        (c, k3) = mkSymbolicInputs k2
-        (d, k4) = mkSymbolicInputs k3
-     in ((a, b, c, d), k4)
 
 instance
   ( SymbolicInputs a,
@@ -279,13 +251,6 @@ instance
   where
   type SymInTree (a, b, c, d, g) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d, SymInTree g)
   type SymInElem (a, b, c, d, g) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-        (c, k3) = mkSymbolicInputs k2
-        (d, k4) = mkSymbolicInputs k3
-        (g, k5) = mkSymbolicInputs k4
-     in ((a, b, c, d, g), k5)
 
 instance
   ( SymbolicInputs a,
@@ -304,14 +269,6 @@ instance
   where
   type SymInTree (a, b, c, d, g, h) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d, SymInTree g, SymInTree h)
   type SymInElem (a, b, c, d, g, h) = SymInElem a
-  mkSymbolicInputs k0 =
-    let (a, k1) = mkSymbolicInputs k0
-        (b, k2) = mkSymbolicInputs k1
-        (c, k3) = mkSymbolicInputs k2
-        (d, k4) = mkSymbolicInputs k3
-        (g, k5) = mkSymbolicInputs k4
-        (h, k6) = mkSymbolicInputs k5
-     in ((a, b, c, d, g, h), k6)
 
 class GSymbolicOutputs f where
   type GSymOutTree f :: Type
@@ -356,10 +313,6 @@ instance (TensorScalar e, Shape sh) => SymbolicOutputs (Tensor E sh e) where
 instance
   (SymbolicOutputs a, SymbolicOutputs b, SymOutElem a ~ SymOutElem b) =>
   SymbolicOutputs (a :& b)
-  where
-  type SymOutTree (a :& b) = SymOutTree a :& SymOutTree b
-  type SymOutElem (a :& b) = SymOutElem a
-  toSymbolicOutputs (a :& b) = toSymbolicOutputs a ++ toSymbolicOutputs b
 
 instance
   (SymbolicOutputs a, SymbolicOutputs b, SymOutElem a ~ SymOutElem b) =>
@@ -367,7 +320,6 @@ instance
   where
   type SymOutTree (a, b) = (SymOutTree a, SymOutTree b)
   type SymOutElem (a, b) = SymOutElem a
-  toSymbolicOutputs (a, b) = toSymbolicOutputs a ++ toSymbolicOutputs b
 
 instance
   ( SymbolicOutputs a,
@@ -380,7 +332,6 @@ instance
   where
   type SymOutTree (a, b, c) = (SymOutTree a, SymOutTree b, SymOutTree c)
   type SymOutElem (a, b, c) = SymOutElem a
-  toSymbolicOutputs (a, b, c) = toSymbolicOutputs a ++ toSymbolicOutputs b ++ toSymbolicOutputs c
 
 instance
   ( SymbolicOutputs a,
@@ -395,8 +346,6 @@ instance
   where
   type SymOutTree (a, b, c, d) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d)
   type SymOutElem (a, b, c, d) = SymOutElem a
-  toSymbolicOutputs (a, b, c, d) =
-    toSymbolicOutputs a ++ toSymbolicOutputs b ++ toSymbolicOutputs c ++ toSymbolicOutputs d
 
 instance
   ( SymbolicOutputs a,
@@ -413,12 +362,6 @@ instance
   where
   type SymOutTree (a, b, c, d, g) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d, SymOutTree g)
   type SymOutElem (a, b, c, d, g) = SymOutElem a
-  toSymbolicOutputs (a, b, c, d, g) =
-    toSymbolicOutputs a
-      ++ toSymbolicOutputs b
-      ++ toSymbolicOutputs c
-      ++ toSymbolicOutputs d
-      ++ toSymbolicOutputs g
 
 instance
   ( SymbolicOutputs a,
@@ -437,13 +380,6 @@ instance
   where
   type SymOutTree (a, b, c, d, g, h) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d, SymOutTree g, SymOutTree h)
   type SymOutElem (a, b, c, d, g, h) = SymOutElem a
-  toSymbolicOutputs (a, b, c, d, g, h) =
-    toSymbolicOutputs a
-      ++ toSymbolicOutputs b
-      ++ toSymbolicOutputs c
-      ++ toSymbolicOutputs d
-      ++ toSymbolicOutputs g
-      ++ toSymbolicOutputs h
 
 class Compilable f where
   type CompiledInputs f :: [Type]
@@ -460,29 +396,15 @@ class Compilable f where
     [SomeTensorE (CompiledElem f)]
   toSymbolicOutputsFn _ = toSymbolicOutputs
 
-instance (TensorScalar e, Shape sh) => Compilable (Tensor E sh e) where
-  type CompiledInputs (Tensor E sh e) = '[]
-  type CompiledShape (Tensor E sh e) = Sh sh
-  type CompiledElem (Tensor E sh e) = e
-  toSymbolicOutputsFn _ expr = [SomeTensorE expr]
+instance (TensorScalar e, Shape sh) => Compilable (Tensor E sh e)
 
 instance
   (SymbolicOutputs a, SymbolicOutputs b, SymOutElem a ~ SymOutElem b, TensorScalar (SymOutElem a)) =>
   Compilable (a :& b)
-  where
-  type CompiledInputs (a :& b) = '[]
-  type CompiledShape (a :& b) = SymOutTree a :& SymOutTree b
-  type CompiledElem (a :& b) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   (SymbolicOutputs a, SymbolicOutputs b, SymOutElem a ~ SymOutElem b, TensorScalar (SymOutElem a)) =>
   Compilable (a, b)
-  where
-  type CompiledInputs (a, b) = '[]
-  type CompiledShape (a, b) = (SymOutTree a, SymOutTree b)
-  type CompiledElem (a, b) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   ( SymbolicOutputs a,
@@ -493,11 +415,6 @@ instance
     TensorScalar (SymOutElem a)
   ) =>
   Compilable (a, b, c)
-  where
-  type CompiledInputs (a, b, c) = '[]
-  type CompiledShape (a, b, c) = (SymOutTree a, SymOutTree b, SymOutTree c)
-  type CompiledElem (a, b, c) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   ( SymbolicOutputs a,
@@ -510,11 +427,6 @@ instance
     TensorScalar (SymOutElem a)
   ) =>
   Compilable (a, b, c, d)
-  where
-  type CompiledInputs (a, b, c, d) = '[]
-  type CompiledShape (a, b, c, d) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d)
-  type CompiledElem (a, b, c, d) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   ( SymbolicOutputs a,
@@ -529,11 +441,6 @@ instance
     TensorScalar (SymOutElem a)
   ) =>
   Compilable (a, b, c, d, g)
-  where
-  type CompiledInputs (a, b, c, d, g) = '[]
-  type CompiledShape (a, b, c, d, g) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d, SymOutTree g)
-  type CompiledElem (a, b, c, d, g) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   ( SymbolicOutputs a,
@@ -550,11 +457,6 @@ instance
     TensorScalar (SymOutElem a)
   ) =>
   Compilable (a, b, c, d, g, h)
-  where
-  type CompiledInputs (a, b, c, d, g, h) = '[]
-  type CompiledShape (a, b, c, d, g, h) = (SymOutTree a, SymOutTree b, SymOutTree c, SymOutTree d, SymOutTree g, SymOutTree h)
-  type CompiledElem (a, b, c, d, g, h) = SymOutElem a
-  toSymbolicOutputsFn _ = toSymbolicOutputs
 
 instance
   (SymbolicInputs a, Compilable r, SymInElem a ~ CompiledElem r) =>
@@ -577,308 +479,179 @@ instance
 -- across 'newMutTree', 'freezeTree', 'toDevice', 'fromDevice', 'withMut', 'create', and 'iterateMut'.
 class ShapeTree (tree :: Type) where
   type TreeVal (r :: Type) tree (e :: Type) = (res :: Type) | res -> r tree e
-  toTreeInputs :: Proxy r -> Proxy tree -> TreeVal r tree e -> [SomeTensor r e]
-  toMutTreeOutputs :: Proxy r -> Proxy tree -> TreeVal (Mut r) tree e -> [SomeMutTensor r e]
-  allocShapeMutTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> IO (TreeVal (Mut r) tree e)
-  freezeShapeTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
-  unsafeFreezeShapeTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
-  thawShapeTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal r tree e -> IO (TreeVal (Mut r) tree e)
-  freeShapeMutTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal (Mut r) tree e -> IO ()
-  freeShapeImmTree :: (MutableRepr r e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal r tree e -> IO ()
-  zeroShapeTree :: (Fillable r e, Num e) => Proxy r -> Proxy tree -> Proxy e -> TreeVal r tree e
+  toTreeInputs :: TreeVal r tree e -> [SomeTensor r e]
+  toMutTreeOutputs :: TreeVal (Mut r) tree e -> [SomeMutTensor r e]
+  allocShapeMutTree :: (MutableRepr r e) => IO (TreeVal (Mut r) tree e)
+  freezeShapeTree :: (MutableRepr r e) => TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
+  unsafeFreezeShapeTree :: (MutableRepr r e) => TreeVal (Mut r) tree e -> IO (TreeVal r tree e)
+  thawShapeTree :: (MutableRepr r e) => TreeVal r tree e -> IO (TreeVal (Mut r) tree e)
+  freeShapeMutTree :: (MutableRepr r e) => TreeVal (Mut r) tree e -> IO ()
+  freeShapeImmTree :: (MutableRepr r e) => TreeVal r tree e -> IO ()
+  zeroShapeTree :: (Fillable r e, Num e) => TreeVal r tree e
   mapShapeTreeIO ::
     (forall sh. (Shape sh) => Tensor r1 sh e -> IO (Tensor r2 sh e)) ->
-    Proxy tree ->
     TreeVal r1 tree e ->
     IO (TreeVal r2 tree e)
 
 instance (Shape sh) => ShapeTree (Sh sh) where
   type TreeVal r (Sh sh) e = Tensor r sh e
-  toTreeInputs _ _ t = [SomeTensor t]
-  toMutTreeOutputs _ _ mt = [SomeMutTensor mt]
-  allocShapeMutTree (_ :: Proxy r) _ (_ :: Proxy e) = newMut @r @e @sh
-  freezeShapeTree _ _ _ = freeze
-  unsafeFreezeShapeTree _ _ _ = unsafeFreeze
-  thawShapeTree _ _ _ = thaw
-  freeShapeMutTree (_ :: Proxy r) _ (_ :: Proxy e) = freeMut @r @e
-  freeShapeImmTree (_ :: Proxy r) _ (_ :: Proxy e) = freeImm @r @e
-  zeroShapeTree _ _ _ = zeroTensor
-  mapShapeTreeIO f _ = f
+  toTreeInputs t = [SomeTensor t]
+  toMutTreeOutputs mt = [SomeMutTensor mt]
+  allocShapeMutTree = newMut
+  freezeShapeTree = freeze
+  unsafeFreezeShapeTree = unsafeFreeze
+  thawShapeTree = thaw
+  freeShapeMutTree = freeMut
+  freeShapeImmTree = freeImm
+  zeroShapeTree = zeroTensor
+  mapShapeTreeIO f = f
 
 instance (ShapeTree a, ShapeTree b) => ShapeTree (a :& b) where
   type TreeVal r (a :& b) e = TreeVal r a e :& TreeVal r b e
-  toTreeInputs pr _ (a :& b) = toTreeInputs pr (Proxy @a) a ++ toTreeInputs pr (Proxy @b) b
-  toMutTreeOutputs pr _ (ma :& mb) =
-    toMutTreeOutputs pr (Proxy @a) ma ++ toMutTreeOutputs pr (Proxy @b) mb
-  allocShapeMutTree pr _ pe = (:&) <$> allocShapeMutTree pr (Proxy @a) pe <*> allocShapeMutTree pr (Proxy @b) pe
-  freezeShapeTree pr _ pe (ma :& mb) =
-    (:&) <$> freezeShapeTree pr (Proxy @a) pe ma <*> freezeShapeTree pr (Proxy @b) pe mb
-  unsafeFreezeShapeTree pr _ pe (ma :& mb) =
-    (:&) <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-  thawShapeTree pr _ pe (a :& b) =
-    (:&) <$> thawShapeTree pr (Proxy @a) pe a <*> thawShapeTree pr (Proxy @b) pe b
-  freeShapeMutTree pr _ pe (ma :& mb) =
-    freeShapeMutTree pr (Proxy @a) pe ma >> freeShapeMutTree pr (Proxy @b) pe mb
-  freeShapeImmTree pr _ pe (a :& b) =
-    freeShapeImmTree pr (Proxy @a) pe a >> freeShapeImmTree pr (Proxy @b) pe b
-  zeroShapeTree pr _ pe = zeroShapeTree pr (Proxy @a) pe :& zeroShapeTree pr (Proxy @b) pe
-  mapShapeTreeIO f _ (a :& b) =
-    (:&) <$> mapShapeTreeIO f (Proxy @a) a <*> mapShapeTreeIO f (Proxy @b) b
+  toTreeInputs (a :& b) = toTreeInputs a ++ toTreeInputs b
+  toMutTreeOutputs (ma :& mb) = toMutTreeOutputs ma ++ toMutTreeOutputs mb
+  allocShapeMutTree = (:&) <$> allocShapeMutTree <*> allocShapeMutTree
+  freezeShapeTree (ma :& mb) = (:&) <$> freezeShapeTree ma <*> freezeShapeTree mb
+  unsafeFreezeShapeTree (ma :& mb) = (:&) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb
+  thawShapeTree (a :& b) = (:&) <$> thawShapeTree a <*> thawShapeTree b
+  freeShapeMutTree (ma :& mb) = freeShapeMutTree ma >> freeShapeMutTree mb
+  freeShapeImmTree (a :& b) = freeShapeImmTree a >> freeShapeImmTree b
+  zeroShapeTree = zeroShapeTree :& zeroShapeTree
+  mapShapeTreeIO f (a :& b) = (:&) <$> mapShapeTreeIO f a <*> mapShapeTreeIO f b
 
 instance (ShapeTree a, ShapeTree b) => ShapeTree (a, b) where
   type TreeVal r (a, b) e = (TreeVal r a e, TreeVal r b e)
-  toTreeInputs pr _ (a, b) = toTreeInputs pr (Proxy @a) a ++ toTreeInputs pr (Proxy @b) b
-  toMutTreeOutputs pr _ (ma, mb) =
-    toMutTreeOutputs pr (Proxy @a) ma ++ toMutTreeOutputs pr (Proxy @b) mb
-  allocShapeMutTree pr _ pe = (,) <$> allocShapeMutTree pr (Proxy @a) pe <*> allocShapeMutTree pr (Proxy @b) pe
-  freezeShapeTree pr _ pe (ma, mb) =
-    (,) <$> freezeShapeTree pr (Proxy @a) pe ma <*> freezeShapeTree pr (Proxy @b) pe mb
-  unsafeFreezeShapeTree pr _ pe (ma, mb) =
-    (,) <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-  thawShapeTree pr _ pe (a, b) =
-    (,) <$> thawShapeTree pr (Proxy @a) pe a <*> thawShapeTree pr (Proxy @b) pe b
-  freeShapeMutTree pr _ pe (ma, mb) =
-    freeShapeMutTree pr (Proxy @a) pe ma >> freeShapeMutTree pr (Proxy @b) pe mb
-  freeShapeImmTree pr _ pe (a, b) =
-    freeShapeImmTree pr (Proxy @a) pe a >> freeShapeImmTree pr (Proxy @b) pe b
-  zeroShapeTree pr _ pe = (zeroShapeTree pr (Proxy @a) pe, zeroShapeTree pr (Proxy @b) pe)
-  mapShapeTreeIO f _ (a, b) =
-    (,) <$> mapShapeTreeIO f (Proxy @a) a <*> mapShapeTreeIO f (Proxy @b) b
+  toTreeInputs (a, b) = toTreeInputs a ++ toTreeInputs b
+  toMutTreeOutputs (ma, mb) = toMutTreeOutputs ma ++ toMutTreeOutputs mb
+  allocShapeMutTree = (,) <$> allocShapeMutTree <*> allocShapeMutTree
+  freezeShapeTree (ma, mb) = (,) <$> freezeShapeTree ma <*> freezeShapeTree mb
+  unsafeFreezeShapeTree (ma, mb) = (,) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb
+  thawShapeTree (a, b) = (,) <$> thawShapeTree a <*> thawShapeTree b
+  freeShapeMutTree (ma, mb) = freeShapeMutTree ma >> freeShapeMutTree mb
+  freeShapeImmTree (a, b) = freeShapeImmTree a >> freeShapeImmTree b
+  zeroShapeTree = (zeroShapeTree, zeroShapeTree)
+  mapShapeTreeIO f (a, b) = (,) <$> mapShapeTreeIO f a <*> mapShapeTreeIO f b
 
 instance (ShapeTree a, ShapeTree b, ShapeTree c) => ShapeTree (a, b, c) where
   type TreeVal r (a, b, c) e = (TreeVal r a e, TreeVal r b e, TreeVal r c e)
-  toTreeInputs pr _ (a, b, c) =
-    toTreeInputs pr (Proxy @a) a ++ toTreeInputs pr (Proxy @b) b ++ toTreeInputs pr (Proxy @c) c
-  toMutTreeOutputs pr _ (ma, mb, mc) =
-    toMutTreeOutputs pr (Proxy @a) ma ++ toMutTreeOutputs pr (Proxy @b) mb ++ toMutTreeOutputs pr (Proxy @c) mc
-  allocShapeMutTree pr _ pe =
-    (,,) <$> allocShapeMutTree pr (Proxy @a) pe <*> allocShapeMutTree pr (Proxy @b) pe <*> allocShapeMutTree pr (Proxy @c) pe
-  freezeShapeTree pr _ pe (ma, mb, mc) =
-    (,,) <$> freezeShapeTree pr (Proxy @a) pe ma <*> freezeShapeTree pr (Proxy @b) pe mb <*> freezeShapeTree pr (Proxy @c) pe mc
-  unsafeFreezeShapeTree pr _ pe (ma, mb, mc) =
-    (,,)
-      <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma
-      <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-      <*> unsafeFreezeShapeTree pr (Proxy @c) pe mc
-  thawShapeTree pr _ pe (a, b, c) =
-    (,,) <$> thawShapeTree pr (Proxy @a) pe a <*> thawShapeTree pr (Proxy @b) pe b <*> thawShapeTree pr (Proxy @c) pe c
-  freeShapeMutTree pr _ pe (ma, mb, mc) =
-    freeShapeMutTree pr (Proxy @a) pe ma >> freeShapeMutTree pr (Proxy @b) pe mb >> freeShapeMutTree pr (Proxy @c) pe mc
-  freeShapeImmTree pr _ pe (a, b, c) =
-    freeShapeImmTree pr (Proxy @a) pe a >> freeShapeImmTree pr (Proxy @b) pe b >> freeShapeImmTree pr (Proxy @c) pe c
-  zeroShapeTree pr _ pe = (zeroShapeTree pr (Proxy @a) pe, zeroShapeTree pr (Proxy @b) pe, zeroShapeTree pr (Proxy @c) pe)
-  mapShapeTreeIO f _ (a, b, c) =
-    (,,) <$> mapShapeTreeIO f (Proxy @a) a <*> mapShapeTreeIO f (Proxy @b) b <*> mapShapeTreeIO f (Proxy @c) c
+  toTreeInputs (a, b, c) = toTreeInputs a ++ toTreeInputs b ++ toTreeInputs c
+  toMutTreeOutputs (ma, mb, mc) = toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc
+  allocShapeMutTree = (,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  freezeShapeTree (ma, mb, mc) = (,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc
+  unsafeFreezeShapeTree (ma, mb, mc) = (,,) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb <*> unsafeFreezeShapeTree mc
+  thawShapeTree (a, b, c) = (,,) <$> thawShapeTree a <*> thawShapeTree b <*> thawShapeTree c
+  freeShapeMutTree (ma, mb, mc) = freeShapeMutTree ma >> freeShapeMutTree mb >> freeShapeMutTree mc
+  freeShapeImmTree (a, b, c) = freeShapeImmTree a >> freeShapeImmTree b >> freeShapeImmTree c
+  zeroShapeTree = (zeroShapeTree, zeroShapeTree, zeroShapeTree)
+  mapShapeTreeIO f (a, b, c) = (,,) <$> mapShapeTreeIO f a <*> mapShapeTreeIO f b <*> mapShapeTreeIO f c
 
 instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d) => ShapeTree (a, b, c, d) where
   type TreeVal r (a, b, c, d) e = (TreeVal r a e, TreeVal r b e, TreeVal r c e, TreeVal r d e)
-  toTreeInputs pr _ (a, b, c, d) =
-    toTreeInputs pr (Proxy @a) a
-      ++ toTreeInputs pr (Proxy @b) b
-      ++ toTreeInputs pr (Proxy @c) c
-      ++ toTreeInputs pr (Proxy @d) d
-  toMutTreeOutputs pr _ (ma, mb, mc, md) =
-    toMutTreeOutputs pr (Proxy @a) ma
-      ++ toMutTreeOutputs pr (Proxy @b) mb
-      ++ toMutTreeOutputs pr (Proxy @c) mc
-      ++ toMutTreeOutputs pr (Proxy @d) md
-  allocShapeMutTree pr _ pe =
-    (,,,)
-      <$> allocShapeMutTree pr (Proxy @a) pe
-      <*> allocShapeMutTree pr (Proxy @b) pe
-      <*> allocShapeMutTree pr (Proxy @c) pe
-      <*> allocShapeMutTree pr (Proxy @d) pe
-  freezeShapeTree pr _ pe (ma, mb, mc, md) =
-    (,,,)
-      <$> freezeShapeTree pr (Proxy @a) pe ma
-      <*> freezeShapeTree pr (Proxy @b) pe mb
-      <*> freezeShapeTree pr (Proxy @c) pe mc
-      <*> freezeShapeTree pr (Proxy @d) pe md
-  unsafeFreezeShapeTree pr _ pe (ma, mb, mc, md) =
-    (,,,)
-      <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma
-      <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-      <*> unsafeFreezeShapeTree pr (Proxy @c) pe mc
-      <*> unsafeFreezeShapeTree pr (Proxy @d) pe md
-  thawShapeTree pr _ pe (a, b, c, d) =
-    (,,,)
-      <$> thawShapeTree pr (Proxy @a) pe a
-      <*> thawShapeTree pr (Proxy @b) pe b
-      <*> thawShapeTree pr (Proxy @c) pe c
-      <*> thawShapeTree pr (Proxy @d) pe d
-  freeShapeMutTree pr _ pe (ma, mb, mc, md) =
-    freeShapeMutTree pr (Proxy @a) pe ma
-      >> freeShapeMutTree pr (Proxy @b) pe mb
-      >> freeShapeMutTree pr (Proxy @c) pe mc
-      >> freeShapeMutTree pr (Proxy @d) pe md
-  freeShapeImmTree pr _ pe (a, b, c, d) =
-    freeShapeImmTree pr (Proxy @a) pe a
-      >> freeShapeImmTree pr (Proxy @b) pe b
-      >> freeShapeImmTree pr (Proxy @c) pe c
-      >> freeShapeImmTree pr (Proxy @d) pe d
-  zeroShapeTree pr _ pe =
-    (zeroShapeTree pr (Proxy @a) pe, zeroShapeTree pr (Proxy @b) pe, zeroShapeTree pr (Proxy @c) pe, zeroShapeTree pr (Proxy @d) pe)
-  mapShapeTreeIO f _ (a, b, c, d) =
-    (,,,)
-      <$> mapShapeTreeIO f (Proxy @a) a
-      <*> mapShapeTreeIO f (Proxy @b) b
-      <*> mapShapeTreeIO f (Proxy @c) c
-      <*> mapShapeTreeIO f (Proxy @d) d
+  toTreeInputs (a, b, c, d) =
+    toTreeInputs a ++ toTreeInputs b ++ toTreeInputs c ++ toTreeInputs d
+  toMutTreeOutputs (ma, mb, mc, md) =
+    toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc ++ toMutTreeOutputs md
+  allocShapeMutTree =
+    (,,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  freezeShapeTree (ma, mb, mc, md) =
+    (,,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc <*> freezeShapeTree md
+  unsafeFreezeShapeTree (ma, mb, mc, md) =
+    (,,,) <$> unsafeFreezeShapeTree ma <*> unsafeFreezeShapeTree mb <*> unsafeFreezeShapeTree mc <*> unsafeFreezeShapeTree md
+  thawShapeTree (a, b, c, d) =
+    (,,,) <$> thawShapeTree a <*> thawShapeTree b <*> thawShapeTree c <*> thawShapeTree d
+  freeShapeMutTree (ma, mb, mc, md) =
+    freeShapeMutTree ma >> freeShapeMutTree mb >> freeShapeMutTree mc >> freeShapeMutTree md
+  freeShapeImmTree (a, b, c, d) =
+    freeShapeImmTree a >> freeShapeImmTree b >> freeShapeImmTree c >> freeShapeImmTree d
+  zeroShapeTree = (zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree)
+  mapShapeTreeIO f (a, b, c, d) =
+    (,,,) <$> mapShapeTreeIO f a <*> mapShapeTreeIO f b <*> mapShapeTreeIO f c <*> mapShapeTreeIO f d
 
 instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g) => ShapeTree (a, b, c, d, g) where
   type TreeVal r (a, b, c, d, g) e = (TreeVal r a e, TreeVal r b e, TreeVal r c e, TreeVal r d e, TreeVal r g e)
-  toTreeInputs pr _ (a, b, c, d, g) =
-    toTreeInputs pr (Proxy @a) a
-      ++ toTreeInputs pr (Proxy @b) b
-      ++ toTreeInputs pr (Proxy @c) c
-      ++ toTreeInputs pr (Proxy @d) d
-      ++ toTreeInputs pr (Proxy @g) g
-  toMutTreeOutputs pr _ (ma, mb, mc, md, mg) =
-    toMutTreeOutputs pr (Proxy @a) ma
-      ++ toMutTreeOutputs pr (Proxy @b) mb
-      ++ toMutTreeOutputs pr (Proxy @c) mc
-      ++ toMutTreeOutputs pr (Proxy @d) md
-      ++ toMutTreeOutputs pr (Proxy @g) mg
-  allocShapeMutTree pr _ pe =
+  toTreeInputs (a, b, c, d, g) =
+    toTreeInputs a ++ toTreeInputs b ++ toTreeInputs c ++ toTreeInputs d ++ toTreeInputs g
+  toMutTreeOutputs (ma, mb, mc, md, mg) =
+    toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc ++ toMutTreeOutputs md ++ toMutTreeOutputs mg
+  allocShapeMutTree =
+    (,,,,) <$> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree <*> allocShapeMutTree
+  freezeShapeTree (ma, mb, mc, md, mg) =
+    (,,,,) <$> freezeShapeTree ma <*> freezeShapeTree mb <*> freezeShapeTree mc <*> freezeShapeTree md <*> freezeShapeTree mg
+  unsafeFreezeShapeTree (ma, mb, mc, md, mg) =
     (,,,,)
-      <$> allocShapeMutTree pr (Proxy @a) pe
-      <*> allocShapeMutTree pr (Proxy @b) pe
-      <*> allocShapeMutTree pr (Proxy @c) pe
-      <*> allocShapeMutTree pr (Proxy @d) pe
-      <*> allocShapeMutTree pr (Proxy @g) pe
-  freezeShapeTree pr _ pe (ma, mb, mc, md, mg) =
-    (,,,,)
-      <$> freezeShapeTree pr (Proxy @a) pe ma
-      <*> freezeShapeTree pr (Proxy @b) pe mb
-      <*> freezeShapeTree pr (Proxy @c) pe mc
-      <*> freezeShapeTree pr (Proxy @d) pe md
-      <*> freezeShapeTree pr (Proxy @g) pe mg
-  unsafeFreezeShapeTree pr _ pe (ma, mb, mc, md, mg) =
-    (,,,,)
-      <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma
-      <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-      <*> unsafeFreezeShapeTree pr (Proxy @c) pe mc
-      <*> unsafeFreezeShapeTree pr (Proxy @d) pe md
-      <*> unsafeFreezeShapeTree pr (Proxy @g) pe mg
-  thawShapeTree pr _ pe (a, b, c, d, g) =
-    (,,,,)
-      <$> thawShapeTree pr (Proxy @a) pe a
-      <*> thawShapeTree pr (Proxy @b) pe b
-      <*> thawShapeTree pr (Proxy @c) pe c
-      <*> thawShapeTree pr (Proxy @d) pe d
-      <*> thawShapeTree pr (Proxy @g) pe g
-  freeShapeMutTree pr _ pe (ma, mb, mc, md, mg) =
-    freeShapeMutTree pr (Proxy @a) pe ma
-      >> freeShapeMutTree pr (Proxy @b) pe mb
-      >> freeShapeMutTree pr (Proxy @c) pe mc
-      >> freeShapeMutTree pr (Proxy @d) pe md
-      >> freeShapeMutTree pr (Proxy @g) pe mg
-  freeShapeImmTree pr _ pe (a, b, c, d, g) =
-    freeShapeImmTree pr (Proxy @a) pe a
-      >> freeShapeImmTree pr (Proxy @b) pe b
-      >> freeShapeImmTree pr (Proxy @c) pe c
-      >> freeShapeImmTree pr (Proxy @d) pe d
-      >> freeShapeImmTree pr (Proxy @g) pe g
-  zeroShapeTree pr _ pe =
-    ( zeroShapeTree pr (Proxy @a) pe,
-      zeroShapeTree pr (Proxy @b) pe,
-      zeroShapeTree pr (Proxy @c) pe,
-      zeroShapeTree pr (Proxy @d) pe,
-      zeroShapeTree pr (Proxy @g) pe
-    )
-  mapShapeTreeIO f _ (a, b, c, d, g) =
-    (,,,,)
-      <$> mapShapeTreeIO f (Proxy @a) a
-      <*> mapShapeTreeIO f (Proxy @b) b
-      <*> mapShapeTreeIO f (Proxy @c) c
-      <*> mapShapeTreeIO f (Proxy @d) d
-      <*> mapShapeTreeIO f (Proxy @g) g
+      <$> unsafeFreezeShapeTree ma
+      <*> unsafeFreezeShapeTree mb
+      <*> unsafeFreezeShapeTree mc
+      <*> unsafeFreezeShapeTree md
+      <*> unsafeFreezeShapeTree mg
+  thawShapeTree (a, b, c, d, g) =
+    (,,,,) <$> thawShapeTree a <*> thawShapeTree b <*> thawShapeTree c <*> thawShapeTree d <*> thawShapeTree g
+  freeShapeMutTree (ma, mb, mc, md, mg) =
+    freeShapeMutTree ma >> freeShapeMutTree mb >> freeShapeMutTree mc >> freeShapeMutTree md >> freeShapeMutTree mg
+  freeShapeImmTree (a, b, c, d, g) =
+    freeShapeImmTree a >> freeShapeImmTree b >> freeShapeImmTree c >> freeShapeImmTree d >> freeShapeImmTree g
+  zeroShapeTree = (zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree)
+  mapShapeTreeIO f (a, b, c, d, g) =
+    (,,,,) <$> mapShapeTreeIO f a <*> mapShapeTreeIO f b <*> mapShapeTreeIO f c <*> mapShapeTreeIO f d <*> mapShapeTreeIO f g
 
 instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g, ShapeTree h) => ShapeTree (a, b, c, d, g, h) where
   type TreeVal r (a, b, c, d, g, h) e = (TreeVal r a e, TreeVal r b e, TreeVal r c e, TreeVal r d e, TreeVal r g e, TreeVal r h e)
-  toTreeInputs pr _ (a, b, c, d, g, h) =
-    toTreeInputs pr (Proxy @a) a
-      ++ toTreeInputs pr (Proxy @b) b
-      ++ toTreeInputs pr (Proxy @c) c
-      ++ toTreeInputs pr (Proxy @d) d
-      ++ toTreeInputs pr (Proxy @g) g
-      ++ toTreeInputs pr (Proxy @h) h
-  toMutTreeOutputs pr _ (ma, mb, mc, md, mg, mh) =
-    toMutTreeOutputs pr (Proxy @a) ma
-      ++ toMutTreeOutputs pr (Proxy @b) mb
-      ++ toMutTreeOutputs pr (Proxy @c) mc
-      ++ toMutTreeOutputs pr (Proxy @d) md
-      ++ toMutTreeOutputs pr (Proxy @g) mg
-      ++ toMutTreeOutputs pr (Proxy @h) mh
-  allocShapeMutTree pr _ pe =
+  toTreeInputs (a, b, c, d, g, h) =
+    toTreeInputs a ++ toTreeInputs b ++ toTreeInputs c ++ toTreeInputs d ++ toTreeInputs g ++ toTreeInputs h
+  toMutTreeOutputs (ma, mb, mc, md, mg, mh) =
+    toMutTreeOutputs ma ++ toMutTreeOutputs mb ++ toMutTreeOutputs mc ++ toMutTreeOutputs md ++ toMutTreeOutputs mg ++ toMutTreeOutputs mh
+  allocShapeMutTree =
     (,,,,,)
-      <$> allocShapeMutTree pr (Proxy @a) pe
-      <*> allocShapeMutTree pr (Proxy @b) pe
-      <*> allocShapeMutTree pr (Proxy @c) pe
-      <*> allocShapeMutTree pr (Proxy @d) pe
-      <*> allocShapeMutTree pr (Proxy @g) pe
-      <*> allocShapeMutTree pr (Proxy @h) pe
-  freezeShapeTree pr _ pe (ma, mb, mc, md, mg, mh) =
+      <$> allocShapeMutTree
+      <*> allocShapeMutTree
+      <*> allocShapeMutTree
+      <*> allocShapeMutTree
+      <*> allocShapeMutTree
+      <*> allocShapeMutTree
+  freezeShapeTree (ma, mb, mc, md, mg, mh) =
     (,,,,,)
-      <$> freezeShapeTree pr (Proxy @a) pe ma
-      <*> freezeShapeTree pr (Proxy @b) pe mb
-      <*> freezeShapeTree pr (Proxy @c) pe mc
-      <*> freezeShapeTree pr (Proxy @d) pe md
-      <*> freezeShapeTree pr (Proxy @g) pe mg
-      <*> freezeShapeTree pr (Proxy @h) pe mh
-  unsafeFreezeShapeTree pr _ pe (ma, mb, mc, md, mg, mh) =
+      <$> freezeShapeTree ma
+      <*> freezeShapeTree mb
+      <*> freezeShapeTree mc
+      <*> freezeShapeTree md
+      <*> freezeShapeTree mg
+      <*> freezeShapeTree mh
+  unsafeFreezeShapeTree (ma, mb, mc, md, mg, mh) =
     (,,,,,)
-      <$> unsafeFreezeShapeTree pr (Proxy @a) pe ma
-      <*> unsafeFreezeShapeTree pr (Proxy @b) pe mb
-      <*> unsafeFreezeShapeTree pr (Proxy @c) pe mc
-      <*> unsafeFreezeShapeTree pr (Proxy @d) pe md
-      <*> unsafeFreezeShapeTree pr (Proxy @g) pe mg
-      <*> unsafeFreezeShapeTree pr (Proxy @h) pe mh
-  thawShapeTree pr _ pe (a, b, c, d, g, h) =
+      <$> unsafeFreezeShapeTree ma
+      <*> unsafeFreezeShapeTree mb
+      <*> unsafeFreezeShapeTree mc
+      <*> unsafeFreezeShapeTree md
+      <*> unsafeFreezeShapeTree mg
+      <*> unsafeFreezeShapeTree mh
+  thawShapeTree (a, b, c, d, g, h) =
     (,,,,,)
-      <$> thawShapeTree pr (Proxy @a) pe a
-      <*> thawShapeTree pr (Proxy @b) pe b
-      <*> thawShapeTree pr (Proxy @c) pe c
-      <*> thawShapeTree pr (Proxy @d) pe d
-      <*> thawShapeTree pr (Proxy @g) pe g
-      <*> thawShapeTree pr (Proxy @h) pe h
-  freeShapeMutTree pr _ pe (ma, mb, mc, md, mg, mh) =
-    freeShapeMutTree pr (Proxy @a) pe ma
-      >> freeShapeMutTree pr (Proxy @b) pe mb
-      >> freeShapeMutTree pr (Proxy @c) pe mc
-      >> freeShapeMutTree pr (Proxy @d) pe md
-      >> freeShapeMutTree pr (Proxy @g) pe mg
-      >> freeShapeMutTree pr (Proxy @h) pe mh
-  freeShapeImmTree pr _ pe (a, b, c, d, g, h) =
-    freeShapeImmTree pr (Proxy @a) pe a
-      >> freeShapeImmTree pr (Proxy @b) pe b
-      >> freeShapeImmTree pr (Proxy @c) pe c
-      >> freeShapeImmTree pr (Proxy @d) pe d
-      >> freeShapeImmTree pr (Proxy @g) pe g
-      >> freeShapeImmTree pr (Proxy @h) pe h
-  zeroShapeTree pr _ pe =
-    ( zeroShapeTree pr (Proxy @a) pe,
-      zeroShapeTree pr (Proxy @b) pe,
-      zeroShapeTree pr (Proxy @c) pe,
-      zeroShapeTree pr (Proxy @d) pe,
-      zeroShapeTree pr (Proxy @g) pe,
-      zeroShapeTree pr (Proxy @h) pe
-    )
-  mapShapeTreeIO f _ (a, b, c, d, g, h) =
+      <$> thawShapeTree a
+      <*> thawShapeTree b
+      <*> thawShapeTree c
+      <*> thawShapeTree d
+      <*> thawShapeTree g
+      <*> thawShapeTree h
+  freeShapeMutTree (ma, mb, mc, md, mg, mh) =
+    freeShapeMutTree ma >> freeShapeMutTree mb >> freeShapeMutTree mc >> freeShapeMutTree md >> freeShapeMutTree mg >> freeShapeMutTree mh
+  freeShapeImmTree (a, b, c, d, g, h) =
+    freeShapeImmTree a >> freeShapeImmTree b >> freeShapeImmTree c >> freeShapeImmTree d >> freeShapeImmTree g >> freeShapeImmTree h
+  zeroShapeTree = (zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree, zeroShapeTree)
+  mapShapeTreeIO f (a, b, c, d, g, h) =
     (,,,,,)
-      <$> mapShapeTreeIO f (Proxy @a) a
-      <*> mapShapeTreeIO f (Proxy @b) b
-      <*> mapShapeTreeIO f (Proxy @c) c
-      <*> mapShapeTreeIO f (Proxy @d) d
-      <*> mapShapeTreeIO f (Proxy @g) g
-      <*> mapShapeTreeIO f (Proxy @h) h
+      <$> mapShapeTreeIO f a
+      <*> mapShapeTreeIO f b
+      <*> mapShapeTreeIO f c
+      <*> mapShapeTreeIO f d
+      <*> mapShapeTreeIO f g
+      <*> mapShapeTreeIO f h
 
 -- | Allocate an uninitialized mutable tensor or tensor tree across any 'MutableRepr' (@S@ or @D@).
 newMutTree ::
   forall r tree e.
   (ShapeTree tree, MutableRepr r e) =>
   IO (TreeVal (Mut r) tree e)
-newMutTree = allocShapeMutTree (Proxy @r) (Proxy @tree) (Proxy @e)
+newMutTree = allocShapeMutTree
 
 -- | Copy a mutable tensor or tensor tree into an independent immutable tree (@S@ or @D@).
 freezeTree ::
@@ -886,7 +659,7 @@ freezeTree ::
   (ShapeTree tree, MutableRepr r e) =>
   TreeVal (Mut r) tree e ->
   IO (TreeVal r tree e)
-freezeTree = freezeShapeTree (Proxy @r) (Proxy @tree) (Proxy @e)
+freezeTree = freezeShapeTree
 
 -- | Zero-copy conversion of a mutable tensor or tensor tree into an immutable tree (@S@ or @D@).
 unsafeFreezeTree ::
@@ -894,7 +667,7 @@ unsafeFreezeTree ::
   (ShapeTree tree, MutableRepr r e) =>
   TreeVal (Mut r) tree e ->
   IO (TreeVal r tree e)
-unsafeFreezeTree = unsafeFreezeShapeTree (Proxy @r) (Proxy @tree) (Proxy @e)
+unsafeFreezeTree = unsafeFreezeShapeTree
 
 -- | Copy an immutable tensor or tensor tree into a fresh mutable tree (@S@ or @D@).
 thawTree ::
@@ -902,7 +675,7 @@ thawTree ::
   (ShapeTree tree, MutableRepr r e) =>
   TreeVal r tree e ->
   IO (TreeVal (Mut r) tree e)
-thawTree = thawShapeTree (Proxy @r) (Proxy @tree) (Proxy @e)
+thawTree = thawShapeTree
 
 -- | Deterministically release all mutable buffers in a tree (no-op on host @S@, frees VRAM on @D@).
 freeMutTree ::
@@ -910,7 +683,7 @@ freeMutTree ::
   (ShapeTree tree, MutableRepr r e) =>
   TreeVal (Mut r) tree e ->
   IO ()
-freeMutTree = freeShapeMutTree (Proxy @r) (Proxy @tree) (Proxy @e)
+freeMutTree = freeShapeMutTree
 
 -- | Deterministically release all immutable buffers in a tree (no-op on host @S@, frees VRAM on @D@).
 freeTree ::
@@ -918,14 +691,14 @@ freeTree ::
   (ShapeTree tree, MutableRepr r e) =>
   TreeVal r tree e ->
   IO ()
-freeTree = freeShapeImmTree (Proxy @r) (Proxy @tree) (Proxy @e)
+freeTree = freeShapeImmTree
 
 -- | Construct a zero-initialized tensor or tensor tree (@S@ or @E@).
 zeroTree ::
   forall r tree e.
   (ShapeTree tree, Fillable r e, Num e) =>
   TreeVal r tree e
-zeroTree = zeroShapeTree (Proxy @r) (Proxy @tree) (Proxy @e)
+zeroTree = zeroShapeTree
 
 -- | Exception-safe scoped allocation of a mutable tensor or tensor tree:
 -- deterministically releases backing VRAM on exit or exception.
@@ -1043,10 +816,23 @@ instance TensorTree (Tensor (Mut S) sh e) where
   toTree = id
   fromTree = id
 
-instance (TensorTree a, TensorTree b) => TensorTree (a :& b) where
-  type AsTree (a :& b) = AsTree a :& AsTree b
-  toTree (a :& b) = toTree a :& toTree b
-  fromTree (a :& b) = fromTree a :& fromTree b
+-- | Representation-polymorphic constraint witnessing that every @Tensor r sh e@
+-- is a leaf of 'TensorTree'. Allows any user-defined HKD record (of any field count
+-- or nesting depth) to derive all 5 storage states (@E@, @S@, @Mut S@, @D@, @Mut D@)
+-- with a single one-line instance:
+--
+-- @
+-- instance (TensorTreeRepr r) => TensorTree (MyModel r e)
+-- @
+class (forall sh e. TensorTree (Tensor r sh e)) => TensorTreeRepr r
+
+instance TensorTreeRepr E
+
+instance TensorTreeRepr S
+
+instance TensorTreeRepr (Mut S)
+
+instance (TensorTree a, TensorTree b) => TensorTree (a :& b)
 
 instance (TensorTree a, TensorTree b) => TensorTree (a, b) where
   type AsTree (a, b) = (AsTree a, AsTree b)
@@ -1067,6 +853,17 @@ padHex16 :: Word64 -> String
 padHex16 w =
   let s = showHex w ""
    in replicate (16 - length s) '0' ++ s
+
+-- | Substitute @{{key}}@ placeholders in a multiline codegen template and split into lines.
+renderTemplate :: [(String, String)] -> String -> [String]
+renderTemplate subs = lines . go
+  where
+    go [] = []
+    go ('{' : '{' : rest)
+      | (key, '}' : '}' : after) <- span (/= '}') rest,
+        Just val <- lookup key subs =
+          val ++ go after
+    go (c : cs) = c : go cs
 
 sanitizeTag :: String -> String
 sanitizeTag = filter isAlphaNum

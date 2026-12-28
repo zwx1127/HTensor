@@ -1,8 +1,4 @@
-{-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 module TestCompiler
   ( testCompiler,
@@ -15,7 +11,6 @@ import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, replicateM, unless)
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
-import Data.Proxy (Proxy (..))
 import Data.Tensor
 import Data.Tensor.Compiler
 import qualified Data.Tensor.Source.Unbox as UT
@@ -23,7 +18,7 @@ import qualified Data.Tensor.Source.Vector as VT
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
-import GHC.TypeLits (KnownNat, natVal)
+import GHC.TypeLits (KnownNat)
 import Test.Hspec
 
 input :: (Shape sh) => Int -> Tensor E sh e
@@ -42,7 +37,7 @@ refMatMul ::
   Matrix S p n e ->
   Matrix S m n e
 refMatMul a b =
-  let pVal = fromIntegral (natVal (Proxy @p))
+  let pVal = natInt p
    in generate $ \(i :. j :. Z) ->
         sum [(a ! (i :. k :. Z)) * (b ! (k :. j :. Z)) | k <- [0 .. pVal - 1]]
 
@@ -811,10 +806,10 @@ testCompiler = do
       let t3d :: Tensor S '[2, 3, 4] Double
           t3d = generate (\(i :. j :. k :. Z) -> fromIntegral (i * 100 + j * 10 + k))
       forM_ [0 .. 23] $ \lin ->
-        toIndex (Proxy @'[2, 3, 4]) (fromIndex (Proxy @'[2, 3, 4]) lin) `shouldBe` lin
-      inShape (Proxy @'[2, 3, 4]) (1 :. 2 :. 3 :. Z) `shouldBe` True
-      inShape (Proxy @'[2, 3, 4]) (2 :. 0 :. 0 :. Z) `shouldBe` False
-      inShape (Proxy @'[2, 3, 4]) (-1 :. 0 :. 0 :. Z) `shouldBe` False
+        toIndex @'[2, 3, 4] (fromIndex @'[2, 3, 4] lin) `shouldBe` lin
+      inShape @'[2, 3, 4] (1 :. 2 :. 3 :. Z) `shouldBe` True
+      inShape @'[2, 3, 4] (2 :. 0 :. 0 :. Z) `shouldBe` False
+      inShape @'[2, 3, 4] (-1 :. 0 :. 0 :. Z) `shouldBe` False
       got3d <- compute (mapTensor (\x -> x * 2 + 1) (constTensor t3d))
       let ref3d :: Tensor S '[2, 3, 4] Double
           ref3d = generate (\ix -> (t3d ! ix) * 2 + 1)
@@ -1130,7 +1125,7 @@ testCompiler = do
             Tensor S sh Double ->
             Expectation
           checkGradFD tol evalLoss x0 gotGrad = do
-            let n = size (Proxy @sh)
+            let n = shapeSize sh
                 v0 = toStorableVector x0
                 vg = toStorableVector gotGrad
             forM_ [0 .. n - 1] $ \idx -> do
@@ -1368,7 +1363,7 @@ testCompiler = do
       let (_, mp, _) = optimizeGraph (lowerTensor expr)
       IM.size (mpNodeLoc mp) `shouldSatisfy` (> 0)
       length (mpSlotSizes mp) `shouldBe` 1
-      size (Proxy @'[64, 32]) `shouldBe` 2048
+      size @'[64, 32] `shouldBe` 2048
 
     it "emits exact 64-bit integer helpers for I64 CUDA max/min" $ do
       let expr :: Vector E 16 Int

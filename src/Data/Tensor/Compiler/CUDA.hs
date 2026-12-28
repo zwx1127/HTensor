@@ -1,16 +1,6 @@
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE InstanceSigs #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE OrPatterns #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.CUDA
@@ -46,7 +36,6 @@ import Control.Monad (forM, forM_, unless, when)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Backend
 import Data.Tensor.Compiler.CUDA.Codegen (emitCUDAGraphWith)
 import Data.Tensor.Compiler.CUDA.Runtime
@@ -63,7 +52,7 @@ import Data.Word (Word64)
 import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr)
-import Foreign.Storable (Storable, peek, sizeOf)
+import Foreign.Storable (Storable, peek)
 
 -- | Backend tag for CUDA JIT + cuBLAS execution.
 -- With @NativeRepr CUDA = D@, 'run', 'runInto', and 'runIntoAsync' execute directly
@@ -77,7 +66,7 @@ data CUDA
 
 -- | Immutable GPU-resident tensor representation tag.
 -- Implements 'TensorRepr' and 'MutableRepr' (giving @Matrix D@, @Matrix (Mut D)@,
--- @Vector D@, 'extent', zero-copy 'reshape', 'newMut', 'freeze', 'unsafeFreeze',
+-- @Vector D@, 'tensorDims', zero-copy 'reshape', 'newMut', 'freeze', 'unsafeFreeze',
 -- 'withMut', 'create', and 'iterateMut') while intentionally omitting 'Source'
 -- so accidental CPU per-element indexing is rejected at compile time.
 data D
@@ -110,8 +99,8 @@ instance (TensorScalar e) => MutableRepr D e where
   newMut :: forall sh. (Shape sh) => IO (Tensor (Mut D) sh e)
   newMut = do
     rt <- loadCUDARuntime
-    let n = size (Proxy @sh)
-        elemBytes = sizeOf (undefined :: e)
+    let n = shapeSize sh
+        elemBytes = dtypeBytes (dtypeOf @e)
     buf <- allocDeviceBuf rt n elemBytes
     return (TMDevice rt buf)
 
@@ -146,6 +135,10 @@ instance TensorTree (Tensor (Mut D) sh e) where
   toTree = id
   fromTree = id
 
+instance TensorTreeRepr D
+
+instance TensorTreeRepr (Mut D)
+
 someDeviceTensorBuf :: SomeTensor D e -> DeviceBuf
 someDeviceTensorBuf (SomeTensor (TDevice _ buf)) = buf
 
@@ -155,7 +148,7 @@ someMutDeviceTensorBuf (SomeMutTensor (TMDevice _ buf)) = buf
 -- | Copy a host 'Tensor S' into an existing mutable GPU @Tensor (Mut D)@ (in-place H2D transfer, zero GPU allocation).
 copyToDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor S sh e -> Tensor (Mut D) sh e -> IO ()
 copyToDevice t (TMDevice rt buf) = do
-  let n = size (Proxy @sh)
+  let n = shapeSize sh
       vec = toStorableVector t
   unless (VS.length vec == n) $
     error $
@@ -180,7 +173,7 @@ copyToDevice t (TMDevice rt buf) = do
 -- | Copy an immutable GPU 'Tensor D' into an existing mutable host @Tensor (Mut S)@ (in-place D2H transfer, zero host allocation).
 copyFromDevice :: forall sh e. (Shape sh, TensorScalar e) => Tensor D sh e -> Tensor (Mut S) sh e -> IO ()
 copyFromDevice (TDevice rt buf) mt = do
-  let n = size (Proxy @sh)
+  let n = shapeSize sh
       mv = toMStorableVector mt
   unless (VSM.length mv == n) $
     error $
@@ -215,7 +208,7 @@ toDevice ::
   (ShapeTree tree, TensorScalar e) =>
   TreeVal S tree e ->
   IO (TreeVal D tree e)
-toDevice = mapShapeTreeIO uploadSingleTensor (Proxy @tree)
+toDevice = mapShapeTreeIO uploadSingleTensor
 
 -- | Download a GPU-resident tensor or heterogeneous tensor tree ('Tensor D', tuple, or @(:&)@ tree)
 -- back to host 'Tensor S' buffers.
@@ -224,7 +217,7 @@ fromDevice ::
   (ShapeTree tree, TensorScalar e) =>
   TreeVal D tree e ->
   IO (TreeVal S tree e)
-fromDevice = mapShapeTreeIO downloadSingleTensor (Proxy @tree)
+fromDevice = mapShapeTreeIO downloadSingleTensor
 
 -- | Upload a host HKD tensor record (@S@) to GPU device memory, returning the matching @D@ record.
 toDeviceRecord ::
@@ -292,8 +285,7 @@ data CUDAExecState = CUDAExecState
 
 isComputeNode :: IRNode -> Bool
 isComputeNode n = case nodeOp n of
-  OpInput _ -> False
-  OpConst _ -> False
+  (OpInput _; OpConst _) -> False
   _ -> nodeSize n > 0
 
 allocExecState :: CUDARuntime -> Graph -> MemoryPlan -> [Int] -> Int -> IO CUDAExecState
@@ -322,14 +314,13 @@ allocExecState rt g mp outSzs elemBytes = do
 
 uploadConstVec :: CUDARuntime -> ConstVec -> IO DeviceBuf
 uploadConstVec rt cv = case cv of
-  ConstF32 v -> uploadVec v
-  ConstF64 v -> uploadVec v
-  ConstI64 v -> uploadVec v
+  ConstF32 v -> uploadVec (dtypeBytes F32) v
+  ConstF64 v -> uploadVec (dtypeBytes F64) v
+  ConstI64 v -> uploadVec (dtypeBytes I64) v
   where
-    uploadVec :: forall a. (Storable a) => VS.Vector a -> IO DeviceBuf
-    uploadVec v = do
+    uploadVec :: (Storable a) => Int -> VS.Vector a -> IO DeviceBuf
+    uploadVec eb v = do
       let n = VS.length v
-          eb = sizeOf (undefined :: a)
       buf <- allocDeviceBuf rt n eb
       when (dbBytes buf > 0) $
         withDeviceBuf "Data.Tensor.Compiler.CUDA.uploadConstVec" buf $ \dPtr ->
@@ -349,25 +340,24 @@ instance Backend CUDA where
       cbsElemBytes :: !Int
     }
 
-  backendCostModel _ = cudaCostModel
+  backendCostModel = cudaCostModel
 
-  backendEmitGraphWith _ = emitCUDAGraphWith
+  backendEmitGraphWith = emitCUDAGraphWith
 
-  backendResolveConfig _ = resolveCUDAConfig
+  backendResolveConfig = resolveCUDAConfig
 
   backendBuildState ::
     forall e.
     (TensorScalar e) =>
-    Proxy CUDA ->
     CompileConfig ->
     Graph ->
     MemoryPlan ->
     [Int] ->
     IO (String, BackendState CUDA e)
-  backendBuildState _ compileCfg optG mp outSzs = do
+  backendBuildState compileCfg optG mp outSzs = do
     jitCfg <- loadCUDAJitConfig compileCfg
     let srcCu = emitCUDAGraphWith compileCfg optG mp
-        elemBytes = sizeOf (undefined :: e)
+        elemBytes = dtypeBytes (dtypeOf @e)
     rt <- loadCUDARuntime
     (entryPtr, entryFn) <- compileAndLoadCUDAWithPtr jitCfg srcCu
     constBufs <- mapM (uploadConstVec rt) (gConsts optG)
@@ -385,17 +375,17 @@ instance Backend CUDA where
           }
       )
 
-  backendCloneState _ g mp outSzs st = do
+  backendCloneState g mp outSzs st = do
     execSt <- allocExecState (cbsRuntime st) g mp outSzs (cbsElemBytes st)
     stVar <- newMVar execSt
     return st {cbsState = stVar}
 
-  backendCreateNative _ = create
+  backendCreateNative = create
 
-  backendRunNativeInto _ doSync plan inputs mutOuts =
+  backendRunNativeInto doSync plan inputs mutOuts =
     runDeviceNIntoBufsWithSync doSync plan inputs (map someMutDeviceTensorBuf mutOuts)
 
-  backendRunHostIntoPtrs _ g outSzs cbs inputs outPtrs = do
+  backendRunHostIntoPtrs g outSzs cbs inputs outPtrs = do
     let rt = cbsRuntime cbs
         elemBytes = cbsElemBytes cbs
         outBytesList = map (* elemBytes) outSzs

@@ -1,14 +1,5 @@
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE InstanceSigs #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 module Data.Tensor.Source.Storable
   ( S,
@@ -26,7 +17,6 @@ module Data.Tensor.Source.Storable
   )
 where
 
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import qualified Data.Tensor.Source.Unbox as UT
@@ -65,7 +55,7 @@ instance TensorRepr (Mut S) where
 instance (Storable e) => MutableRepr S e where
   {-# INLINE newMut #-}
   newMut :: forall sh. (Shape sh) => IO (Tensor (Mut S) sh e)
-  newMut = TMStorable @sh <$> VSM.new (size (Proxy @sh))
+  newMut = TMStorable @sh <$> VSM.new (shapeSize sh)
 
   {-# INLINE freeze #-}
   freeze :: forall sh. (Shape sh) => Tensor (Mut S) sh e -> IO (Tensor S sh e)
@@ -82,7 +72,7 @@ instance (Storable e) => MutableRepr S e where
 instance (Storable e) => Fillable S e where
   {-# INLINE repeatTensor #-}
   repeatTensor :: forall sh. (Shape sh) => e -> Tensor S sh e
-  repeatTensor x = TStorable @sh (VS.replicate (size (Proxy @sh)) x)
+  repeatTensor x = TStorable @sh (VS.replicate (shapeSize sh) x)
 
 instance (Storable e) => Source S e where
   {-# INLINE linearIndex #-}
@@ -94,22 +84,22 @@ instance (Storable e) => Source S e where
   {-# INLINE fromList #-}
   fromList :: forall sh. (Shape sh) => [e] -> Tensor S sh e
   fromList xs =
-    let n = size (Proxy @sh)
-        elems = exactList "Data.Tensor.Source.Storable.fromList" n (shapeToString (Proxy @sh)) xs
+    let n = shapeSize sh
+        elems = exactList "Data.Tensor.Source.Storable.fromList" n (shapeStr sh) xs
      in TStorable @sh (VS.fromListN n elems)
 
   {-# INLINE generate #-}
   generate :: forall sh. (Shape sh) => (Index sh -> e) -> Tensor S sh e
   generate f =
-    let f' = f . fromIndex (Proxy @sh)
-     in TStorable @sh (VS.generate (size (Proxy @sh)) f')
+    let f' = f . indexFrom sh
+     in TStorable @sh (VS.generate (shapeSize sh) f')
 
   {-# INLINE seqTensor #-}
   seqTensor (TStorable vec) x = vec `seq` x
 
   {-# INLINE tensorToString #-}
   tensorToString :: forall sh. (Shape sh, Show e) => Tensor S sh e -> String
-  tensorToString (TStorable vec) = "(" ++ shapeToString (Proxy @sh) ++ ") " ++ show vec
+  tensorToString (TStorable vec) = "(" ++ shapeStr sh ++ ") " ++ show vec
 
 {-# INLINE fromStorableVector #-}
 fromStorableVector :: forall sh e. (Shape sh, Storable e) => VS.Vector e -> Tensor S sh e
@@ -120,11 +110,11 @@ fromStorableVector vec
         "fromStorableVector: expected length "
           ++ show n
           ++ " for shape "
-          ++ shapeToString (Proxy @sh)
+          ++ shapeStr sh
           ++ ", got "
           ++ show (VS.length vec)
   where
-    n = size (Proxy @sh)
+    n = shapeSize sh
 
 {-# INLINE toStorableVector #-}
 toStorableVector :: Tensor S sh e -> VS.Vector e
@@ -144,7 +134,7 @@ unsafeWithMutTensor (TMStorable mv) = VSM.unsafeWith mv
 
 {-# INLINE fromSource #-}
 fromSource :: forall r sh e. (Source r e, Shape sh, Storable e) => Tensor r sh e -> Tensor S sh e
-fromSource t = TStorable @sh (VS.generate (size (Proxy @sh)) (unsafeLinearIndex t))
+fromSource t = TStorable @sh (VS.generate (shapeSize sh) (unsafeLinearIndex t))
 
 {-# INLINE fromUnbox #-}
 fromUnbox :: forall sh e. (Shape sh, U.Unbox e, Storable e) => Tensor UT.U sh e -> Tensor S sh e

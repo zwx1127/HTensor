@@ -1,50 +1,38 @@
-{-# LANGUAGE ConstraintKinds #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE EmptyDataDecls #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE NoStarIsType #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeAbstractions #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | Type-level N-dimensional tensor shapes (@sh :: [Nat]@), named axis labels
--- (@#axis@ via 'IsLabel'), axis proofs, and column-major coordinate indexing.
+-- (@#axis@ via 'IsLabel'), axis proofs, visible @RequiredTypeArguments@ shape
+-- reifiers, and column-major coordinate indexing (100% @Proxy@-free).
 module Data.Tensor.Shape where
 
-import Data.Kind (Type)
-import Data.Proxy (Proxy (..))
+import Data.Kind (Constraint, Type)
 import Data.Type.Bool (If)
 import Data.Type.Equality (type (==))
-import GHC.Base
-  ( quotInt,
-    remInt,
-  )
+import GHC.Base (quotInt, remInt)
 import GHC.OverloadedLabels (IsLabel (..))
+import GHC.TypeError (ErrorMessage (..), TypeError, Unsatisfiable)
 import GHC.TypeLits
   ( CmpNat,
     Div,
-    ErrorMessage (..),
     KnownNat,
     Nat,
     Symbol,
-    TypeError,
-    natVal,
     type (*),
     type (+),
     type (-),
     type (<=),
   )
+import GHC.TypeNats (fromSNat, natSing)
 
 -- | Kind-bridging wrapper lifting a type-level shape list @sh :: [Nat]@ into 'Type'
 -- for heterogeneous tensor trees (@(:&)@ and tuples).
-data Sh (sh :: [Nat])
+type Sh :: [Nat] -> Type
+data Sh sh
 
 -- | Zero-dimensional coordinate terminator for value-level 'Index'.
 data Z = Z
@@ -57,57 +45,68 @@ data m :. n = !m :. !n
   deriving (Show, Read, Eq, Ord)
 
 -- | First-class compile-time axis label token constructed via @OverloadedLabels@ (e.g. @#seqK@).
-data Axis (name :: Symbol) = Axis
+type Axis :: Symbol -> Type
+data Axis name = Axis
   deriving (Show, Eq, Ord)
 
 instance (name ~ name') => IsLabel name (Axis name') where
   fromLabel = Axis
 
 -- | Total number of scalar elements in shape @sh :: [Nat]@.
-type family Size (sh :: [Nat]) :: Nat where
+type Size :: [Nat] -> Nat
+type family Size sh where
   Size '[] = 1
   Size (d ': sh) = d * Size sh
 
 -- | Compile-time tensor rank (number of axes).
-type family Rank (sh :: [Nat]) :: Nat where
+type Rank :: [Nat] -> Nat
+type family Rank sh where
   Rank '[] = 0
   Rank (_ ': sh) = 1 + Rank sh
 
 -- | Compile-time extent of axis @ax@ (0-indexed).
-type family AxisDim (ax :: Nat) (sh :: [Nat]) :: Nat where
+type AxisDim :: Nat -> [Nat] -> Nat
+type family AxisDim ax sh where
   AxisDim 0 (d ': _) = d
   AxisDim n (_ ': sh) = AxisDim (n - 1) sh
 
 -- | Remove axis @ax@ from shape @sh@ (used for axis reductions).
-type family RemoveAxis (ax :: Nat) (sh :: [Nat]) :: [Nat] where
+type RemoveAxis :: Nat -> [Nat] -> [Nat]
+type family RemoveAxis ax sh where
   RemoveAxis 0 (_ ': sh) = sh
   RemoveAxis n (d ': sh) = d ': RemoveAxis (n - 1) sh
 
 -- | Insert a new axis of extent @newD@ at position @ax@ (adjoint of 'RemoveAxis').
-type family InsertAxis (ax :: Nat) (newD :: Nat) (sh :: [Nat]) :: [Nat] where
+type InsertAxis :: Nat -> Nat -> [Nat] -> [Nat]
+type family InsertAxis ax newD sh where
   InsertAxis 0 newD sh = newD ': sh
   InsertAxis n newD (d ': sh) = d ': InsertAxis (n - 1) newD sh
 
 -- | Replace extent of axis @ax@ with @newD@ (used for zero-copy axis slicing).
-type family ReplaceAxis (ax :: Nat) (newD :: Nat) (sh :: [Nat]) :: [Nat] where
+type ReplaceAxis :: Nat -> Nat -> [Nat] -> [Nat]
+type family ReplaceAxis ax newD sh where
   ReplaceAxis 0 newD (_ ': sh) = newD ': sh
   ReplaceAxis n newD (d ': sh) = d ': ReplaceAxis (n - 1) newD sh
 
 -- | Shape produced by padding axis @ax@ by @before@ elements before and @after@ elements after.
-type PadAxisShape (ax :: Nat) (before :: Nat) (after :: Nat) (sh :: [Nat]) =
+type PadAxisShape :: Nat -> Nat -> Nat -> [Nat] -> [Nat]
+type PadAxisShape ax before after sh =
   ReplaceAxis ax (before + AxisDim ax sh + after) sh
 
 -- | Shape produced by concatenating @sh1@ and @sh2@ along axis @ax@.
-type ConcatAxisShape (ax :: Nat) (sh1 :: [Nat]) (sh2 :: [Nat]) =
+type ConcatAxisShape :: Nat -> [Nat] -> [Nat] -> [Nat]
+type ConcatAxisShape ax sh1 sh2 =
   ReplaceAxis ax (AxisDim ax sh1 + AxisDim ax sh2) sh1
 
 -- | Permute shape @sh@ according to a type-level axis permutation @perm@.
-type family PermuteShape (perm :: [Nat]) (sh :: [Nat]) :: [Nat] where
+type PermuteShape :: [Nat] -> [Nat] -> [Nat]
+type family PermuteShape perm sh where
   PermuteShape '[] _ = '[]
   PermuteShape (p ': ps) sh = AxisDim p sh ': PermuteShape ps sh
 
 -- | Resolve a named axis @name@ against an axis-name list @names :: [Symbol]@ at compile time.
-type family LookupAxis (name :: Symbol) (names :: [Symbol]) :: Nat where
+type LookupAxis :: Symbol -> [Symbol] -> Nat
+type family LookupAxis name names where
   LookupAxis name (name ': _) = 0
   LookupAxis name (_ ': rest) = 1 + LookupAxis name rest
   LookupAxis name '[] =
@@ -117,112 +116,227 @@ type family LookupAxis (name :: Symbol) (names :: [Symbol]) :: Nat where
           ':<>: 'Text " was not found in the declared axis list"
       )
 
-type family LengthSymbols (xs :: [Symbol]) :: Nat where
+type LengthSymbols :: [Symbol] -> Nat
+type family LengthSymbols xs where
   LengthSymbols '[] = 0
   LengthSymbols (_ ': xs) = 1 + LengthSymbols xs
 
-type family ElemSymbol (x :: Symbol) (xs :: [Symbol]) :: Bool where
+type ElemSymbol :: Symbol -> [Symbol] -> Bool
+type family ElemSymbol x xs where
   ElemSymbol _ '[] = 'False
   ElemSymbol x (x ': _) = 'True
   ElemSymbol x (_ ': xs) = ElemSymbol x xs
 
-type family AllUniqueSymbols (xs :: [Symbol]) :: Bool where
+type AllUniqueSymbols :: [Symbol] -> Bool
+type family AllUniqueSymbols xs where
   AllUniqueSymbols '[] = 'True
   AllUniqueSymbols (x ': xs) = If (ElemSymbol x xs) 'False (AllUniqueSymbols xs)
 
-type family ElemNat (x :: Nat) (xs :: [Nat]) :: Bool where
+type ElemNat :: Nat -> [Nat] -> Bool
+type family ElemNat x xs where
   ElemNat _ '[] = 'False
   ElemNat x (x ': _) = 'True
   ElemNat x (_ ': xs) = ElemNat x xs
 
-type family AllUniqueNats (xs :: [Nat]) :: Bool where
+type AllUniqueNats :: [Nat] -> Bool
+type family AllUniqueNats xs where
   AllUniqueNats '[] = 'True
   AllUniqueNats (x ': xs) = If (ElemNat x xs) 'False (AllUniqueNats xs)
 
-type family AllLessThan (n :: Nat) (xs :: [Nat]) :: Bool where
+type AllLessThan :: Nat -> [Nat] -> Bool
+type family AllLessThan n xs where
   AllLessThan _ '[] = 'True
   AllLessThan n (x ': xs) = If (CmpNat x n == 'LT) (AllLessThan n xs) 'False
 
-type family LengthNats (xs :: [Nat]) :: Nat where
+type LengthNats :: [Nat] -> Nat
+type family LengthNats xs where
   LengthNats '[] = 0
   LengthNats (_ ': xs) = 1 + LengthNats xs
 
+-- | Reify a type-level 'Nat' to an 'Int' via GHC 9.10+ @RequiredTypeArguments@ and 'SNat'.
+{-# INLINE natInt #-}
+natInt :: forall n -> (KnownNat n) => Int
+natInt n = fromIntegral (fromSNat (natSing @n))
+
 -- | Reify a type-level list of 'Nat's to a value-level @[Int]@.
-class KnownNats (ns :: [Nat]) where
-  natVals :: Proxy ns -> [Int]
+type KnownNats :: [Nat] -> Constraint
+class KnownNats ns where
+  natVals :: [Int]
 
 instance KnownNats '[] where
   {-# INLINE natVals #-}
-  natVals _ = []
+  natVals = []
 
 instance (KnownNat n, KnownNats ns) => KnownNats (n ': ns) where
   {-# INLINE natVals #-}
-  natVals _ = fromIntegral (natVal (Proxy @n)) : natVals (Proxy @ns)
+  natVals = natInt n : natVals @ns
+
+-- | Reify a type-level @[Nat]@ list via @RequiredTypeArguments@.
+{-# INLINE natValsOf #-}
+natValsOf :: forall ns -> (KnownNats ns) => [Int]
+natValsOf ns = natVals @ns
+
+-- | Constraint-level type assertion powered by GHC 9.8+ 'Unsatisfiable'.
+-- Reduces to @()@ when @cond ~ 'True@ and emits a custom compile-time error
+-- when @cond ~ 'False@ without polluting polymorphic type-family reduction.
+type Assert :: Bool -> ErrorMessage -> Constraint
+type family Assert cond msg where
+  Assert 'True _ = ()
+  Assert 'False msg = Unsatisfiable msg
+
+-- | Custom compile-time check that permutation @perm@ has the same length as @Rank sh@.
+type CheckPermLength :: [Nat] -> [Nat] -> Constraint
+type CheckPermLength perm sh =
+  Assert
+    (LengthNats perm == Rank sh)
+    ( 'Text "Invalid axis permutation "
+        ':<>: 'ShowType perm
+        ':<>: 'Text " for shape "
+        ':<>: 'ShowType sh
+        ':<>: 'Text ": expected length "
+        ':<>: 'ShowType (Rank sh)
+        ':<>: 'Text ", got "
+        ':<>: 'ShowType (LengthNats perm)
+    )
+
+-- | Custom compile-time check that permutation @perm@ contains no duplicate axis indices.
+type CheckPermUnique :: [Nat] -> Constraint
+type CheckPermUnique perm =
+  Assert
+    (AllUniqueNats perm)
+    ( 'Text "Invalid axis permutation "
+        ':<>: 'ShowType perm
+        ':<>: 'Text ": contains duplicate axis indices"
+    )
+
+-- | Custom compile-time check that every index in @perm@ is strictly less than @Rank sh@.
+type CheckPermInBounds :: [Nat] -> [Nat] -> Constraint
+type CheckPermInBounds perm sh =
+  Assert
+    (AllLessThan (Rank sh) perm)
+    ( 'Text "Invalid axis permutation "
+        ':<>: 'ShowType perm
+        ':<>: 'Text " for shape "
+        ':<>: 'ShowType sh
+        ':<>: 'Text ": axis index out of bounds for rank "
+        ':<>: 'ShowType (Rank sh)
+    )
+
+-- | Custom compile-time check that axis @ax@ is strictly less than @Rank sh@.
+type CheckAxisInBounds :: Nat -> [Nat] -> Constraint
+type CheckAxisInBounds ax sh =
+  Assert
+    (CmpNat ax (Rank sh) == 'LT)
+    ( 'Text "Axis "
+        ':<>: 'ShowType ax
+        ':<>: 'Text " is out of bounds for shape "
+        ':<>: 'ShowType sh
+        ':<>: 'Text " (rank "
+        ':<>: 'ShowType (Rank sh)
+        ':<>: 'Text ")"
+    )
+
+-- | Custom compile-time check that axis @ax@ of shape @sh@ has non-zero extent.
+type CheckAxisNonEmpty :: Nat -> [Nat] -> Constraint
+type CheckAxisNonEmpty ax sh =
+  Assert
+    (CmpNat 0 (AxisDim ax sh) == 'LT)
+    ( 'Text "Axis "
+        ':<>: 'ShowType ax
+        ':<>: 'Text " of shape "
+        ':<>: 'ShowType sh
+        ':<>: 'Text " must be non-empty (extent > 0)"
+    )
+
+-- | Custom compile-time check that named axis labels @names@ are unique and match @Rank sh@.
+type CheckNamedAxes :: [Symbol] -> [Nat] -> Constraint
+type CheckNamedAxes names sh =
+  ( Assert
+      (LengthSymbols names == Rank sh)
+      ( 'Text "Named axes "
+          ':<>: 'ShowType names
+          ':<>: 'Text " do not match rank "
+          ':<>: 'ShowType (Rank sh)
+          ':<>: 'Text " of shape "
+          ':<>: 'ShowType sh
+      ),
+    Assert
+      (AllUniqueSymbols names)
+      ( 'Text "Named axes "
+          ':<>: 'ShowType names
+          ':<>: 'Text " contain duplicate axis labels"
+      )
+  )
+
+-- | Custom compile-time check that a positive dimension/stride parameter @n@ is strictly greater than 0.
+type CheckPositive :: Symbol -> Nat -> Constraint
+type CheckPositive label n =
+  Assert
+    (CmpNat 0 n == 'LT)
+    ( 'Text label
+        ':<>: 'Text " must be positive (> 0), got "
+        ':<>: 'ShowType n
+    )
 
 -- | Compile-time proof that @perm@ is a valid bijection on @[0 .. Rank sh - 1]@.
-type ValidPerm (perm :: [Nat]) (sh :: [Nat]) =
-  ( LengthNats perm ~ Rank sh,
-    AllUniqueNats perm ~ 'True,
-    AllLessThan (Rank sh) perm ~ 'True,
+type ValidPerm :: [Nat] -> [Nat] -> Constraint
+type ValidPerm perm sh =
+  ( CheckPermLength perm sh,
+    CheckPermUnique perm,
+    CheckPermInBounds perm sh,
     KnownNats perm
   )
 
 -- | Compile-time proof that @ax@ is a valid axis index in @sh@ with a valid reduced shape.
-type ValidAxis (ax :: Nat) (sh :: [Nat]) =
+type ValidAxis :: Nat -> [Nat] -> Constraint
+type ValidAxis ax sh =
   ( Shape sh,
     Shape (RemoveAxis ax sh),
     KnownNat ax,
-    CmpNat ax (Rank sh) ~ 'LT
+    CheckAxisInBounds ax sh
   )
 
 -- | Compile-time proof that @ax@ is a valid non-empty axis in @sh@.
-type ValidNonEmptyAxis (ax :: Nat) (sh :: [Nat]) =
+type ValidNonEmptyAxis :: Nat -> [Nat] -> Constraint
+type ValidNonEmptyAxis ax sh =
   ( ValidAxis ax sh,
     KnownNat (AxisDim ax sh),
-    CmpNat 0 (AxisDim ax sh) ~ 'LT
+    CheckAxisNonEmpty ax sh
   )
 
 -- | Compile-time proof that axis @ax@ can be reduced and expanded back to @sh@
 -- (used by @varAxis@, @softmaxAxis@, @logSoftmaxAxis@, @layerNormAxis@, @rmsNormAxis@).
-type ValidNormAxis (ax :: Nat) (sh :: [Nat]) =
+type ValidNormAxis :: Nat -> [Nat] -> Constraint
+type ValidNormAxis ax sh =
   ( ValidNonEmptyAxis ax sh,
     ax <= Rank (RemoveAxis ax sh),
     InsertAxis ax (AxisDim ax sh) (RemoveAxis ax sh) ~ sh
   )
 
 -- | Compile-time proof that @names@ uniquely labels every axis of @sh@ and @name@ is a valid axis.
-type ValidNamedAxis (names :: [Symbol]) (name :: Symbol) (sh :: [Nat]) =
-  ( LengthSymbols names ~ Rank sh,
-    AllUniqueSymbols names ~ 'True,
+type ValidNamedAxis :: [Symbol] -> Symbol -> [Nat] -> Constraint
+type ValidNamedAxis names name sh =
+  ( CheckNamedAxes names sh,
     ValidAxis (LookupAxis name names) sh
   )
 
 -- | Compile-time proof for non-empty named axis reductions.
-type ValidNamedNonEmptyAxis (names :: [Symbol]) (name :: Symbol) (sh :: [Nat]) =
-  ( LengthSymbols names ~ Rank sh,
-    AllUniqueSymbols names ~ 'True,
+type ValidNamedNonEmptyAxis :: [Symbol] -> Symbol -> [Nat] -> Constraint
+type ValidNamedNonEmptyAxis names name sh =
+  ( CheckNamedAxes names sh,
     ValidNonEmptyAxis (LookupAxis name names) sh
   )
 
 -- | Compile-time proof for named axis normalization / softmax.
-type ValidNamedNormAxis (names :: [Symbol]) (name :: Symbol) (sh :: [Nat]) =
-  ( LengthSymbols names ~ Rank sh,
-    AllUniqueSymbols names ~ 'True,
+type ValidNamedNormAxis :: [Symbol] -> Symbol -> [Nat] -> Constraint
+type ValidNamedNormAxis names name sh =
+  ( CheckNamedAxes names sh,
     ValidNormAxis (LookupAxis name names) sh
   )
 
 -- | Compile-time proof of a valid 2D sliding-window @im2col@ geometry with strides @(sH, sW)@.
-type ValidIm2Col
-  (sH :: Nat)
-  (sW :: Nat)
-  (h :: Nat)
-  (w :: Nat)
-  (cIn :: Nat)
-  (batch :: Nat)
-  (kH :: Nat)
-  (kW :: Nat)
-  (outH :: Nat)
-  (outW :: Nat) =
+type ValidIm2Col :: Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Constraint
+type ValidIm2Col sH sW h w cIn batch kH kW outH outW =
   ( KnownNat sH,
     KnownNat sW,
     KnownNat h,
@@ -235,10 +349,10 @@ type ValidIm2Col
     KnownNat outW,
     KnownNat (outH * outW),
     KnownNat (kH * kW * cIn),
-    CmpNat 0 sH ~ 'LT,
-    CmpNat 0 sW ~ 'LT,
-    CmpNat 0 kH ~ 'LT,
-    CmpNat 0 kW ~ 'LT,
+    CheckPositive "strideH" sH,
+    CheckPositive "strideW" sW,
+    CheckPositive "kernelH" kH,
+    CheckPositive "kernelW" kW,
     kH <= h,
     kW <= w,
     outH ~ (Div (h - kH) sH + 1),
@@ -246,106 +360,118 @@ type ValidIm2Col
   )
 
 -- | Compile-time proof of a valid 2D convolution geometry with strides @(sH, sW)@.
-type ValidConv2D
-  (sH :: Nat)
-  (sW :: Nat)
-  (h :: Nat)
-  (w :: Nat)
-  (cIn :: Nat)
-  (cOut :: Nat)
-  (batch :: Nat)
-  (kH :: Nat)
-  (kW :: Nat)
-  (outH :: Nat)
-  (outW :: Nat) =
+type ValidConv2D :: Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Constraint
+type ValidConv2D sH sW h w cIn cOut batch kH kW outH outW =
   ( ValidIm2Col sH sW h w cIn batch kH kW outH outW,
     KnownNat cOut
   )
 
-class Shape (sh :: [Nat]) where
+type Shape :: [Nat] -> Constraint
+class Shape sh where
   type Index sh :: Type
 
-  rank :: Proxy sh -> Int
-  size :: Proxy sh -> Int
-  shapeDims :: Proxy sh -> [Int]
+  rank :: Int
+  size :: Int
+  shapeDims :: [Int]
 
-  toIndex :: Proxy sh -> Index sh -> Int
-  toRowMajorIndex :: Proxy sh -> Index sh -> Int
-  fromIndex :: Proxy sh -> Int -> Index sh
+  toIndex :: Index sh -> Int
+  toRowMajorIndex :: Index sh -> Int
+  fromIndex :: Int -> Index sh
 
-  inShape :: Proxy sh -> Index sh -> Bool
-  shapeToString :: Proxy sh -> String
+  inShape :: Index sh -> Bool
+  shapeToString :: String
+
+-- | Visible @RequiredTypeArguments@ shape reifiers (zero-@Proxy@, zero-@\@@ ergonomics).
+{-# INLINE shapeRank #-}
+shapeRank :: forall sh -> (Shape sh) => Int
+shapeRank sh = rank @sh
+
+{-# INLINE shapeSize #-}
+shapeSize :: forall sh -> (Shape sh) => Int
+shapeSize sh = size @sh
+
+{-# INLINE dimsOf #-}
+dimsOf :: forall sh -> (Shape sh) => [Int]
+dimsOf sh = shapeDims @sh
+
+{-# INLINE indexTo #-}
+indexTo :: forall sh -> (Shape sh) => Index sh -> Int
+indexTo sh = toIndex @sh
+
+{-# INLINE rowMajorIndexTo #-}
+rowMajorIndexTo :: forall sh -> (Shape sh) => Index sh -> Int
+rowMajorIndexTo sh = toRowMajorIndex @sh
+
+{-# INLINE indexFrom #-}
+indexFrom :: forall sh -> (Shape sh) => Int -> Index sh
+indexFrom sh = fromIndex @sh
+
+{-# INLINE inShapeOf #-}
+inShapeOf :: forall sh -> (Shape sh) => Index sh -> Bool
+inShapeOf sh = inShape @sh
+
+{-# INLINE shapeStr #-}
+shapeStr :: forall sh -> (Shape sh) => String
+shapeStr sh = shapeToString @sh
 
 instance Shape '[] where
   type Index '[] = Z
 
   {-# INLINE [1] rank #-}
-  rank _ = 0
+  rank = 0
 
   {-# INLINE [1] size #-}
-  size _ = 1
+  size = 1
 
   {-# INLINE [1] shapeDims #-}
-  shapeDims _ = []
+  shapeDims = []
 
   {-# INLINE [1] toIndex #-}
-  toIndex _ Z = 0
+  toIndex Z = 0
 
   {-# INLINE [1] toRowMajorIndex #-}
-  toRowMajorIndex _ Z = 0
+  toRowMajorIndex Z = 0
 
   {-# INLINE [1] fromIndex #-}
-  fromIndex _ _ = Z
+  fromIndex _ = Z
 
   {-# INLINE [1] inShape #-}
-  inShape _ Z = True
+  inShape Z = True
 
   {-# INLINE [1] shapeToString #-}
-  shapeToString _ = "[]"
+  shapeToString = "[]"
 
 instance (Shape sh, KnownNat d) => Shape (d ': sh) where
   type Index (d ': sh) = Int :. Index sh
 
   {-# INLINE [1] rank #-}
-  rank _ = rank (Proxy @sh) + 1
+  rank = rank @sh + 1
 
   {-# INLINE [1] size #-}
-  size _ = dd * size (Proxy @sh)
-    where
-      dd = fromIntegral (natVal (Proxy @d))
+  size = natInt d * size @sh
 
   {-# INLINE [1] shapeDims #-}
-  shapeDims _ = dd : shapeDims (Proxy @sh)
-    where
-      dd = fromIntegral (natVal (Proxy @d))
+  shapeDims = natInt d : shapeDims @sh
 
   {-# INLINE [1] toIndex #-}
-  toIndex _ (x :. xs) = x + dd * toIndex (Proxy @sh) xs
-    where
-      dd = fromIntegral (natVal (Proxy @d))
+  toIndex (x :. xs) = x + natInt d * toIndex @sh xs
 
   {-# INLINE [1] toRowMajorIndex #-}
-  toRowMajorIndex _ (x :. xs) = x * size (Proxy @sh) + toRowMajorIndex (Proxy @sh) xs
+  toRowMajorIndex (x :. xs) = x * size @sh + toRowMajorIndex @sh xs
 
   {-# INLINE [1] fromIndex #-}
-  fromIndex _ x = r :. fromIndex (Proxy @sh) (x `quotInt` dd)
+  fromIndex x = r :. fromIndex @sh (x `quotInt` dd)
     where
-      dd = fromIntegral (natVal (Proxy @d))
+      dd = natInt d
       r
-        | rank (Proxy @sh) == 0 = x
+        | rank @sh == 0 = x
         | otherwise = x `remInt` dd
 
   {-# INLINE [1] inShape #-}
-  inShape _ (x :. xs)
-    | x >= 0 && x < dd = inShape (Proxy @sh) xs
-    | otherwise = False
-    where
-      dd = fromIntegral (natVal (Proxy @d))
+  inShape (x :. xs) = x >= 0 && x < natInt d && inShape @sh xs
 
   {-# INLINE [1] shapeToString #-}
-  shapeToString _ =
-    case shapeDims (Proxy @(d ': sh)) of
-      ds -> "[" ++ go ds ++ "]"
+  shapeToString = "[" ++ go (natInt d : shapeDims @sh) ++ "]"
     where
       go [] = ""
       go [k] = show k

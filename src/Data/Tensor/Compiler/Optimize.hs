@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE OrPatterns #-}
 
 module Data.Tensor.Compiler.Optimize
   ( OptStats (..),
@@ -15,7 +15,7 @@ where
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (foldl', sortBy)
+import Data.List (sortBy)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
 import Data.Tensor.Compiler.EGraph
@@ -181,9 +181,7 @@ passAlgebraicAndViews mf g =
                                   let changed = xs' /= xs || blk' /= blk
                                       n' = n {nodeOp = OpMapReduce xs' blk' mRed}
                                    in (n' : acc, cnt + if changed then 1 else 0, aliases)
-                            RedMax ->
-                              (n {nodeOp = OpView (ViewRef x tailLay)} : acc, cnt + 1, aliases)
-                            RedMin ->
+                            (RedMax; RedMin) ->
                               (n {nodeOp = OpView (ViewRef x tailLay)} : acc, cnt + 1, aliases)
                     _ ->
                       let changed = xs' /= xs || blk' /= blk
@@ -775,8 +773,7 @@ planMemoryWithNaive g =
               collectDirectAccumChain nmap uses rootOf outIdx cRoot (IM.insert cRoot outIdx dom)
         _ -> dom
 
-    canWriteDirect (IRNode _ _ _ (OpInput _)) = False
-    canWriteDirect (IRNode _ _ _ (OpConst _)) = False
+    canWriteDirect (IRNode _ _ _ (OpInput _; OpConst _)) = False
     canWriteDirect _ = True
 
     assignStep nmap uses rootOf directOutMap lastUse (locMap, slotSizes, freeSlots) (stepIdx, n) =

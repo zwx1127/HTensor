@@ -1,15 +1,6 @@
-{-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE ForeignFunctionInterface #-}
-{-# LANGUAGE GADTs #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE MultilineStrings #-}
+{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 module Data.Tensor.Compiler.CPU
@@ -56,7 +47,6 @@ import qualified Data.IntMap.Strict as IM
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Backend
 import Data.Tensor.Compiler.Common
 import Data.Tensor.Compiler.EGraph (cpuCostModel)
@@ -67,7 +57,7 @@ import Data.Tensor.Source.Storable (S)
 import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
 import Foreign.Ptr (FunPtr, Ptr, castPtr)
-import Foreign.Storable (Storable, sizeOf)
+import Foreign.Storable (Storable)
 import System.Directory
   ( createDirectoryIfMissing,
     doesFileExist,
@@ -269,64 +259,67 @@ detSumHelperC dt =
         F64 -> "f64"
         I64 -> error "detSumHelperC: only for floating-point dtypes"
       zero = cZeroLit dt
-   in [ "static inline " ++ ty ++ " htensor_sum_block_" ++ sfx ++ "(const " ++ ty ++ "* restrict src, size_t len) {",
-        "  " ++ ty ++ " a0 = " ++ zero ++ ", a1 = " ++ zero ++ ", a2 = " ++ zero ++ ", a3 = " ++ zero ++ ";",
-        "  " ++ ty ++ " a4 = " ++ zero ++ ", a5 = " ++ zero ++ ", a6 = " ++ zero ++ ", a7 = " ++ zero ++ ";",
-        "  size_t i = 0;",
-        "  for (; i + 8ULL <= len; i += 8ULL) {",
-        "    a0 += src[i + 0ULL]; a1 += src[i + 1ULL]; a2 += src[i + 2ULL]; a3 += src[i + 3ULL];",
-        "    a4 += src[i + 4ULL]; a5 += src[i + 5ULL]; a6 += src[i + 6ULL]; a7 += src[i + 7ULL];",
-        "  }",
-        "  if (i + 0ULL < len) a0 += src[i + 0ULL];",
-        "  if (i + 1ULL < len) a1 += src[i + 1ULL];",
-        "  if (i + 2ULL < len) a2 += src[i + 2ULL];",
-        "  if (i + 3ULL < len) a3 += src[i + 3ULL];",
-        "  if (i + 4ULL < len) a4 += src[i + 4ULL];",
-        "  if (i + 5ULL < len) a5 += src[i + 5ULL];",
-        "  if (i + 6ULL < len) a6 += src[i + 6ULL];",
-        "  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));",
-        "}",
-        "static " ++ ty ++ " htensor_sum_det_" ++ sfx ++ "(const " ++ ty ++ "* restrict src, size_t len) {",
-        "  if (len == 0ULL) return " ++ zero ++ ";",
-        "  const size_t BLK = 1024ULL;",
-        "  if (len <= BLK) return htensor_sum_block_" ++ sfx ++ "(src, len);",
-        "  size_t nblocks = (len + BLK - 1ULL) / BLK;",
-        "  " ++ ty ++ " stack_buf[256];",
-        "  " ++ ty ++ "* partials = (nblocks <= 256ULL) ? stack_buf : (" ++ ty ++ "*)malloc(nblocks * sizeof(" ++ ty ++ "));",
-        "  if (!partials) {",
-        "    " ++ ty ++ " acc = " ++ zero ++ ";",
-        "    for (size_t b = 0; b < nblocks; ++b) {",
-        "      size_t off = b * BLK;",
-        "      size_t blen = (len - off < BLK) ? (len - off) : BLK;",
-        "      acc += htensor_sum_block_" ++ sfx ++ "(src + off, blen);",
-        "    }",
-        "    return acc;",
-        "  }",
-        "  #pragma omp parallel for schedule(static) if(nblocks >= 16ULL)",
-        "  for (size_t b = 0; b < nblocks; ++b) {",
-        "    size_t off = b * BLK;",
-        "    size_t blen = (len - off < BLK) ? (len - off) : BLK;",
-        "    partials[b] = htensor_sum_block_" ++ sfx ++ "(src + off, blen);",
-        "  }",
-        "  size_t count = nblocks;",
-        "  while (count > 1ULL) {",
-        "    size_t pairs = count / 2ULL;",
-        "    for (size_t p = 0; p < pairs; ++p) {",
-        "      partials[p] = partials[2ULL * p] + partials[2ULL * p + 1ULL];",
-        "    }",
-        "    if (count & 1ULL) {",
-        "      partials[pairs] = partials[count - 1ULL];",
-        "      count = pairs + 1ULL;",
-        "    } else {",
-        "      count = pairs;",
-        "    }",
-        "  }",
-        "  " ++ ty ++ " total = partials[0];",
-        "  if (partials != stack_buf) free(partials);",
-        "  return total;",
-        "}",
-        ""
-      ]
+   in renderTemplate
+        [("ty", ty), ("sfx", sfx), ("zero", zero)]
+        """
+        static inline {{ty}} htensor_sum_block_{{sfx}}(const {{ty}}* restrict src, size_t len) {
+          {{ty}} a0 = {{zero}}, a1 = {{zero}}, a2 = {{zero}}, a3 = {{zero}};
+          {{ty}} a4 = {{zero}}, a5 = {{zero}}, a6 = {{zero}}, a7 = {{zero}};
+          size_t i = 0;
+          for (; i + 8ULL <= len; i += 8ULL) {
+            a0 += src[i + 0ULL]; a1 += src[i + 1ULL]; a2 += src[i + 2ULL]; a3 += src[i + 3ULL];
+            a4 += src[i + 4ULL]; a5 += src[i + 5ULL]; a6 += src[i + 6ULL]; a7 += src[i + 7ULL];
+          }
+          if (i + 0ULL < len) a0 += src[i + 0ULL];
+          if (i + 1ULL < len) a1 += src[i + 1ULL];
+          if (i + 2ULL < len) a2 += src[i + 2ULL];
+          if (i + 3ULL < len) a3 += src[i + 3ULL];
+          if (i + 4ULL < len) a4 += src[i + 4ULL];
+          if (i + 5ULL < len) a5 += src[i + 5ULL];
+          if (i + 6ULL < len) a6 += src[i + 6ULL];
+          return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+        }
+        static {{ty}} htensor_sum_det_{{sfx}}(const {{ty}}* restrict src, size_t len) {
+          if (len == 0ULL) return {{zero}};
+          const size_t BLK = 1024ULL;
+          if (len <= BLK) return htensor_sum_block_{{sfx}}(src, len);
+          size_t nblocks = (len + BLK - 1ULL) / BLK;
+          {{ty}} stack_buf[256];
+          {{ty}}* partials = (nblocks <= 256ULL) ? stack_buf : ({{ty}}*)malloc(nblocks * sizeof({{ty}}));
+          if (!partials) {
+            {{ty}} acc = {{zero}};
+            for (size_t b = 0; b < nblocks; ++b) {
+              size_t off = b * BLK;
+              size_t blen = (len - off < BLK) ? (len - off) : BLK;
+              acc += htensor_sum_block_{{sfx}}(src + off, blen);
+            }
+            return acc;
+          }
+          #pragma omp parallel for schedule(static) if(nblocks >= 16ULL)
+          for (size_t b = 0; b < nblocks; ++b) {
+            size_t off = b * BLK;
+            size_t blen = (len - off < BLK) ? (len - off) : BLK;
+            partials[b] = htensor_sum_block_{{sfx}}(src + off, blen);
+          }
+          size_t count = nblocks;
+          while (count > 1ULL) {
+            size_t pairs = count / 2ULL;
+            for (size_t p = 0; p < pairs; ++p) {
+              partials[p] = partials[2ULL * p] + partials[2ULL * p + 1ULL];
+            }
+            if (count & 1ULL) {
+              partials[pairs] = partials[count - 1ULL];
+              count = pairs + 1ULL;
+            } else {
+              count = pairs;
+            }
+          }
+          {{ty}} total = partials[0];
+          if (partials != stack_buf) free(partials);
+          return total;
+        }
+        """
+        ++ [""]
 
 emitCGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
 emitCGraphWith cfg g mp =
@@ -364,30 +357,31 @@ emitCGraphWith cfg g mp =
         cMathHelpers "" mf dt (graphScalarFeatures g)
           ++ (if needsDetSum then detSumHelperC dt else [])
    in unlines $
-        [ "#if defined(__has_include)",
-          "#if __has_include(<cblas.h>)",
-          "#include <cblas.h>",
-          "#elif __has_include(<openblas/cblas.h>)",
-          "#include <openblas/cblas.h>",
-          "#else",
-          "#include <cblas.h>",
-          "#endif",
-          "#else",
-          "#include <cblas.h>",
-          "#endif",
-          "#include <math.h>",
-          "#include <stddef.h>",
-          "#include <stdint.h>",
-          "#include <stdlib.h>",
-          "#include <string.h>",
-          "#include <omp.h>",
-          "",
-          "#ifdef _WIN32",
-          "#define HTENSOR_CPU_EXPORT __declspec(dllexport)",
-          "#else",
-          "#define HTENSOR_CPU_EXPORT __attribute__((visibility(\"default\")))",
-          "#endif",
-          ""
+        [ """
+          #if defined(__has_include)
+          #if __has_include(<cblas.h>)
+          #include <cblas.h>
+          #elif __has_include(<openblas/cblas.h>)
+          #include <openblas/cblas.h>
+          #else
+          #include <cblas.h>
+          #endif
+          #else
+          #include <cblas.h>
+          #endif
+          #include <math.h>
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <omp.h>
+
+          #ifdef _WIN32
+          #define HTENSOR_CPU_EXPORT __declspec(dllexport)
+          #else
+          #define HTENSOR_CPU_EXPORT __attribute__((visibility("default")))
+          #endif
+          """
         ]
           ++ typeHelpers
           ++ [ "HTENSOR_CPU_EXPORT void htensor_kernel(const void* const* raw_inputs,",
@@ -455,8 +449,7 @@ emitNodeC mf dt ty nodePtr n =
       sz = nodeSize n
       nidStr = show (nodeId n)
    in case nodeOp n of
-        OpInput _ -> []
-        OpConst _ -> []
+        (OpInput _; OpConst _) -> []
         OpView (ViewRef src lay)
           | sz == 0 || dst == nodePtr src -> []
           | isContiguousLayout sz lay ->
@@ -1196,13 +1189,13 @@ instance Backend CPU where
       cpuConsts :: ![ConstVec]
     }
 
-  backendCostModel _ = cpuCostModel
+  backendCostModel = cpuCostModel
 
-  backendEmitGraphWith _ = emitCGraphWith
+  backendEmitGraphWith = emitCGraphWith
 
-  backendResolveConfig _ = resolveCPUConfig
+  backendResolveConfig = resolveCPUConfig
 
-  backendBuildState _ compileCfg optG mp _outSzs = do
+  backendBuildState compileCfg optG mp _outSzs = do
     jitCfg <- loadJitConfig compileCfg
     let srcC = emitCGraphWith compileCfg optG mp
     fn <- compileAndLoadC jitCfg srcC
@@ -1217,14 +1210,14 @@ instance Backend CPU where
           }
       )
 
-  backendCloneState _ _ mp _ st = do
+  backendCloneState _ mp _ st = do
     scratches <- mapM VSM.new (mpSlotSizes mp)
     scratchLock <- newMVar scratches
     return st {cpuScratch = scratchLock}
 
-  backendCreateNative _ = create
+  backendCreateNative = create
 
-  backendRunNativeInto _ _ plan inputs mutOuts =
+  backendRunNativeInto _ plan inputs mutOuts =
     withMutHostPtrs mutOuts $ \lenPtrs -> do
       let expectedSzs = planOutputSizes plan
       unless (length lenPtrs == length expectedSzs) $
@@ -1244,9 +1237,9 @@ instance Backend CPU where
               ++ ", got "
               ++ show actual
               ++ ")"
-      backendRunHostIntoPtrs (Proxy @CPU) (planGraph plan) expectedSzs (planBackendState plan) inputs (map snd lenPtrs)
+      backendRunHostIntoPtrs (planGraph plan) expectedSzs (planBackendState plan) inputs (map snd lenPtrs)
 
-  backendRunHostIntoPtrs _ g outSzs st inputs (outPtrs :: [Ptr e]) = do
+  backendRunHostIntoPtrs g outSzs st inputs (outPtrs :: [Ptr e]) = do
     validateHostInputs "Data.Tensor.Compiler.CPU.runHostNIntoPtrs" g inputs
     unless (length outPtrs == length outSzs) $
       error $
@@ -1255,7 +1248,7 @@ instance Backend CPU where
           ++ ", got "
           ++ show (length outPtrs)
           ++ ")"
-    let elemBytes = sizeOf (undefined :: e)
+    let elemBytes = dtypeBytes (gDType g)
         outRaws = map castPtr outPtrs
         outBytesList = map (* elemBytes) outSzs
     withMVar (cpuScratch st) $ \scratches ->

@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE OrPatterns #-}
 
 module Data.Tensor.Compiler.Layout
   ( Mode (..),
@@ -231,8 +231,7 @@ isIdentityLayout sz lay =
 -- | True when every logical coordinate maps to the exact same physical offset.
 isScalarLayout :: IndexLayout -> Bool
 isScalarLayout lay = case normalizeLayout lay of
-  IndexLayout _ [] -> True
-  IndexLayout _ [Mode _ 0] -> True
+  (IndexLayout _ []; IndexLayout _ [Mode _ 0]) -> True
   _ -> False
 
 -- | True when the layout accesses a contiguous slice starting at @layOffset@.

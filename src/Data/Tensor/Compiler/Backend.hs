@@ -1,12 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE TypeOperators #-}
 
 module Data.Tensor.Compiler.Backend
   ( -- * Backend Typeclass (with Associated 'NativeRepr') & Compiled Plan
@@ -33,6 +26,7 @@ module Data.Tensor.Compiler.Backend
     create,
     iterateMut,
     TensorTree (..),
+    TensorTreeRepr,
     zeroRecord,
     envConfig,
 
@@ -68,7 +62,6 @@ where
 
 import Control.Monad (forM_, unless)
 import Data.Kind (Type)
-import Data.Proxy (Proxy (..))
 import Data.Tensor.Compiler.Common
 import Data.Tensor.Compiler.EGraph
 import Data.Tensor.Compiler.IR
@@ -97,16 +90,15 @@ class (TensorRepr (NativeRepr b), TensorRepr (Mut (NativeRepr b))) => Backend (b
   type NativeRepr b :: Type
   data BackendState b e
 
-  backendCostModel :: Proxy b -> CostModel
-  backendCostModel _ = defaultCostModel
+  backendCostModel :: CostModel
+  backendCostModel = defaultCostModel
 
-  backendEmitGraphWith :: Proxy b -> CompileConfig -> Graph -> MemoryPlan -> String
+  backendEmitGraphWith :: CompileConfig -> Graph -> MemoryPlan -> String
 
-  backendResolveConfig :: Proxy b -> Maybe CompileConfig -> IO CompileConfig
+  backendResolveConfig :: Maybe CompileConfig -> IO CompileConfig
 
   backendBuildState ::
     (TensorScalar e) =>
-    Proxy b ->
     CompileConfig ->
     Graph ->
     MemoryPlan ->
@@ -115,7 +107,6 @@ class (TensorRepr (NativeRepr b), TensorRepr (Mut (NativeRepr b))) => Backend (b
 
   backendCloneState ::
     (Storable e) =>
-    Proxy b ->
     Graph ->
     MemoryPlan ->
     [Int] ->
@@ -125,14 +116,12 @@ class (TensorRepr (NativeRepr b), TensorRepr (Mut (NativeRepr b))) => Backend (b
   -- | Allocate a mutable native output tree, run the action, and zero-copy freeze it.
   backendCreateNative ::
     (ShapeTree out, TensorScalar e) =>
-    Proxy b ->
     (TreeVal (Mut (NativeRepr b)) out e -> IO ()) ->
     IO (TreeVal (NativeRepr b) out e)
 
   -- | Execute directly on the backend's 'NativeRepr' buffers (@doSync = False@ enables async stream enqueue on GPU).
   backendRunNativeInto ::
     (TensorScalar e) =>
-    Proxy b ->
     Bool ->
     Plan b ins out e ->
     [SomeTensor (NativeRepr b) e] ->
@@ -142,7 +131,6 @@ class (TensorRepr (NativeRepr b), TensorRepr (Mut (NativeRepr b))) => Backend (b
   -- | Execute from host 'S' inputs into caller-provided host output pointers (explicit cross-bus path on GPU).
   backendRunHostIntoPtrs ::
     (Storable e) =>
-    Proxy b ->
     Graph ->
     [Int] ->
     BackendState b e ->
@@ -171,8 +159,8 @@ emitOnWith ::
   String
 emitOnWith cfg f =
   let rawG = lowerTensors (toSymbolicOutputsFn 0 f)
-      (optG, mp, _stats) = optimizeGraphWithCost cfg (backendCostModel (Proxy @b)) rawG
-   in backendEmitGraphWith (Proxy @b) cfg optG mp
+      (optG, mp, _stats) = optimizeGraphWithCost cfg (backendCostModel @b) rawG
+   in backendEmitGraphWith @b cfg optG mp
 
 compileOutputsOnWithMaybe ::
   forall b ins out e.
@@ -181,11 +169,11 @@ compileOutputsOnWithMaybe ::
   [SomeTensorE e] ->
   IO (Plan b ins out e)
 compileOutputsOnWithMaybe mCfg arrs = do
-  cfg <- backendResolveConfig (Proxy @b) mCfg
+  cfg <- backendResolveConfig @b mCfg
   let rawG = lowerTensors arrs
-      (optG, mp, stats) = optimizeGraphWithCost cfg (backendCostModel (Proxy @b)) rawG
+      (optG, mp, stats) = optimizeGraphWithCost cfg (backendCostModel @b) rawG
       outSzs = map nodeSize (findOutputNodes optG)
-  (src, st) <- backendBuildState (Proxy @b) cfg optG mp outSzs
+  (src, st) <- backendBuildState @b cfg optG mp outSzs
   return
     Plan
       { planGraph = optG,
@@ -233,7 +221,7 @@ compileOnWith cfg f = compileOutputsOnWithMaybe @b (Just cfg) (toSymbolicOutputs
 -- sharing compiled code and immutable constants, with fresh per-instance execution state.
 clonePlan :: forall b ins out e. (Backend b, Storable e) => Plan b ins out e -> IO (Plan b ins out e)
 clonePlan p = do
-  st' <- backendCloneState (Proxy @b) (planGraph p) (planMemoryPlan p) (planOutputSizes p) (planBackendState p)
+  st' <- backendCloneState (planGraph p) (planMemoryPlan p) (planOutputSizes p) (planBackendState p)
   return p {planBackendState = st'}
 
 -- | Synchronize any pending 'runIntoAsync' work on this plan.
@@ -249,7 +237,7 @@ runHostNIntoPtrs ::
   [Ptr e] ->
   IO ()
 runHostNIntoPtrs p =
-  backendRunHostIntoPtrs (Proxy @b) (planGraph p) (planOutputSizes p) (planBackendState p)
+  backendRunHostIntoPtrs (planGraph p) (planOutputSizes p) (planBackendState p)
 
 -- | Execute a 'Plan' in-place on a dynamic list of native 'SomeTensor' inputs into mutable native output tree.
 runNInto ::
@@ -260,7 +248,7 @@ runNInto ::
   TreeVal (Mut (NativeRepr b)) out e ->
   IO ()
 runNInto p inputs mutOut =
-  backendRunNativeInto (Proxy @b) True p inputs (toMutTreeOutputs (Proxy @(NativeRepr b)) (Proxy @out) mutOut)
+  backendRunNativeInto True p inputs (toMutTreeOutputs mutOut)
 
 -- | Asynchronous stream variant of 'runNInto' (pair with 'syncPlan').
 runNIntoAsync ::
@@ -271,7 +259,7 @@ runNIntoAsync ::
   TreeVal (Mut (NativeRepr b)) out e ->
   IO ()
 runNIntoAsync p inputs mutOut =
-  backendRunNativeInto (Proxy @b) False p inputs (toMutTreeOutputs (Proxy @(NativeRepr b)) (Proxy @out) mutOut)
+  backendRunNativeInto False p inputs (toMutTreeOutputs mutOut)
 
 -- | Execute a 'Plan' on a dynamic list of native 'SomeTensor' inputs, allocating fresh native outputs.
 runN ::
@@ -280,7 +268,7 @@ runN ::
   Plan b ins out e ->
   [SomeTensor (NativeRepr b) e] ->
   IO (TreeVal (NativeRepr b) out e)
-runN p inputs = backendCreateNative (Proxy @b) (runNInto p inputs)
+runN p inputs = backendCreateNative @b (runNInto p inputs)
 
 -- | Execute any 'Plan' in-place on host 'S' inputs and mutable host @Tensor (Mut S)@ outputs.
 runHostNInto ::
@@ -291,7 +279,7 @@ runHostNInto ::
   TreeVal (Mut S) out e ->
   IO ()
 runHostNInto p inputs mutOut =
-  withMutHostPtrs (toMutTreeOutputs (Proxy @S) (Proxy @out) mutOut) $ \lenPtrs -> do
+  withMutHostPtrs (toMutTreeOutputs mutOut) $ \lenPtrs -> do
     let expectedSzs = planOutputSizes p
     unless (length lenPtrs == length expectedSzs) $
       error $
@@ -334,46 +322,38 @@ type family RunIntoFn (r :: Type) (ins :: [Type]) (out :: Type) (e :: Type) :: T
 class Runnable (ins :: [Type]) where
   runNativeGo ::
     (Backend b, ShapeTree out, TensorScalar e) =>
-    Proxy ins ->
     Plan b anyIns out e ->
     [SomeTensor (NativeRepr b) e] ->
     RunFn (NativeRepr b) ins out e
   runNativeIntoGo ::
     (Backend b, ShapeTree out, TensorScalar e) =>
     Bool ->
-    Proxy ins ->
     Plan b anyIns out e ->
     [SomeTensor (NativeRepr b) e] ->
     RunIntoFn (NativeRepr b) ins out e
   runHostGo ::
     (Backend b, ShapeTree out, Storable e) =>
-    Proxy ins ->
     Plan b anyIns out e ->
     [SomeTensor S e] ->
     RunFn S ins out e
   runHostIntoGo ::
     (Backend b, ShapeTree out, Storable e) =>
-    Proxy ins ->
     Plan b anyIns out e ->
     [SomeTensor S e] ->
     RunIntoFn S ins out e
 
 instance Runnable '[] where
-  runNativeGo _ p acc = runN p (reverse acc)
-  runNativeIntoGo True _ p acc = runNInto p (reverse acc)
-  runNativeIntoGo False _ p acc = runNIntoAsync p (reverse acc)
-  runHostGo _ p acc = runHostN p (reverse acc)
-  runHostIntoGo _ p acc = runHostNInto p (reverse acc)
+  runNativeGo p acc = runN p (reverse acc)
+  runNativeIntoGo True p acc = runNInto p (reverse acc)
+  runNativeIntoGo False p acc = runNIntoAsync p (reverse acc)
+  runHostGo p acc = runHostN p (reverse acc)
+  runHostIntoGo p acc = runHostNInto p (reverse acc)
 
 instance (ShapeTree s, Runnable ss) => Runnable (s ': ss) where
-  runNativeGo (_ :: Proxy (s ': ss)) (p :: Plan b anyIns out e) acc x =
-    runNativeGo (Proxy @ss) p (reverse (toTreeInputs (Proxy @(NativeRepr b)) (Proxy @s) x) ++ acc)
-  runNativeIntoGo doSync (_ :: Proxy (s ': ss)) (p :: Plan b anyIns out e) acc x =
-    runNativeIntoGo doSync (Proxy @ss) p (reverse (toTreeInputs (Proxy @(NativeRepr b)) (Proxy @s) x) ++ acc)
-  runHostGo (_ :: Proxy (s ': ss)) p acc x =
-    runHostGo (Proxy @ss) p (reverse (toTreeInputs (Proxy @S) (Proxy @s) x) ++ acc)
-  runHostIntoGo (_ :: Proxy (s ': ss)) p acc x =
-    runHostIntoGo (Proxy @ss) p (reverse (toTreeInputs (Proxy @S) (Proxy @s) x) ++ acc)
+  runNativeGo p acc x = runNativeGo @ss p (reverse (toTreeInputs x) ++ acc)
+  runNativeIntoGo doSync p acc x = runNativeIntoGo @ss doSync p (reverse (toTreeInputs x) ++ acc)
+  runHostGo p acc x = runHostGo @ss p (reverse (toTreeInputs x) ++ acc)
+  runHostIntoGo p acc x = runHostIntoGo @ss p (reverse (toTreeInputs x) ++ acc)
 
 -- | Execute a compiled 'Plan' on its backend's native storage ('Tensor S' on 'CPU',
 -- zero-copy VRAM-resident 'Tensor D' on 'CUDA').
@@ -382,7 +362,7 @@ run ::
   (Backend b, Runnable ins, ShapeTree out, TensorScalar e) =>
   Plan b ins out e ->
   RunFn (NativeRepr b) ins out e
-run p = runNativeGo (Proxy @ins) p []
+run p = runNativeGo @ins p []
 
 -- | Execute a compiled 'Plan' in-place into pre-allocated mutable native buffers
 -- (@Tensor (Mut S)@ on 'CPU', @Tensor (Mut D)@ with automatic CUDA Graph replay on 'CUDA').
@@ -391,7 +371,7 @@ runInto ::
   (Backend b, Runnable ins, ShapeTree out, TensorScalar e) =>
   Plan b ins out e ->
   RunIntoFn (NativeRepr b) ins out e
-runInto p = runNativeIntoGo True (Proxy @ins) p []
+runInto p = runNativeIntoGo @ins True p []
 
 -- | Asynchronous stream-enqueued variant of 'runInto' (pair with 'syncPlan').
 runIntoAsync ::
@@ -399,7 +379,7 @@ runIntoAsync ::
   (Backend b, Runnable ins, ShapeTree out, TensorScalar e) =>
   Plan b ins out e ->
   RunIntoFn (NativeRepr b) ins out e
-runIntoAsync p = runNativeIntoGo False (Proxy @ins) p []
+runIntoAsync p = runNativeIntoGo @ins False p []
 
 -- | Explicitly execute any compiled 'Plan' ('CPU' or 'CUDA') on host 'Tensor S' tensors
 -- (performing H2D -> GPU -> D2H transfers when @b ~ CUDA@).
@@ -408,7 +388,7 @@ runHost ::
   (Backend b, Runnable ins, ShapeTree out, Storable e) =>
   Plan b ins out e ->
   RunFn S ins out e
-runHost p = runHostGo (Proxy @ins) p []
+runHost p = runHostGo @ins p []
 
 -- | Explicitly execute any compiled 'Plan' ('CPU' or 'CUDA') into mutable host @Tensor (Mut S)@ buffers.
 runHostInto ::
@@ -416,7 +396,7 @@ runHostInto ::
   (Backend b, Runnable ins, ShapeTree out, Storable e) =>
   Plan b ins out e ->
   RunIntoFn S ins out e
-runHostInto p = runHostIntoGo (Proxy @ins) p []
+runHostInto p = runHostIntoGo @ins p []
 
 -- | Compile and immediately evaluate a closed symbolic tensor or output tree on backend @b@,
 -- returning host 'Tensor S' results.

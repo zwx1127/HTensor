@@ -1,5 +1,3 @@
-{-# LANGUAGE FlexibleContexts #-}
-
 module Data.Tensor.Compiler.Pretty
   ( prettyGraph,
     prettyLayout,
