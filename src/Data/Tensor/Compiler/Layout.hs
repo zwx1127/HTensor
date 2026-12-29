@@ -25,6 +25,7 @@ module Data.Tensor.Compiler.Layout
     permuteLayout,
     sliceAxisLayout,
     expandAxisLayout,
+    coordAxisLayout,
     reduceAxisLayout,
     batchedTransposeLayout,
     symLayoutSize,
@@ -199,6 +200,19 @@ expandAxisLayout srcDims ax newD
           srcModes = zipWith Mode srcDims strides
           (before, after) = splitAt ax srcModes
        in normalizeLayout (IndexLayout 0 (before ++ [Mode newD 0] ++ after))
+
+-- | Zero-memory coordinate layout evaluating to the 0-based coordinate @c_ax@
+-- along axis @ax@ of shape @dims@ for every column-major linear index @lin@.
+coordAxisLayout :: [SymDim] -> Int -> IndexLayout
+coordAxisLayout dims ax
+  | any sdIsZero dims = emptyLayout
+  | otherwise =
+      normalizeLayout $
+        IndexLayout
+          0
+          [ Mode d (if k == ax then 1 else 0)
+          | (k, d) <- zip [0 :: Int ..] dims
+          ]
 
 -- | Move axis @ax@ to mode 0 (innermost reduction index @r@) while preserving
 -- the relative order of all kept axes (outer index @o@).

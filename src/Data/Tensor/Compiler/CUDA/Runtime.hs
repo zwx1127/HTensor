@@ -16,6 +16,7 @@ module Data.Tensor.Compiler.CUDA.Runtime
     cudaDeviceCount,
     cudaAvailable,
     allocDeviceBuf,
+    sliceDeviceBuf,
     cloneDeviceBuf,
     withDeviceBuf,
     withDeviceBufList,
@@ -49,7 +50,7 @@ import Foreign.ForeignPtr
     withForeignPtr,
   )
 import Foreign.Marshal.Alloc (alloca)
-import Foreign.Ptr (FunPtr, Ptr, nullPtr)
+import Foreign.Ptr (FunPtr, Ptr, nullPtr, plusPtr)
 import Foreign.Storable (peek)
 import System.Directory
   ( createDirectoryIfMissing,
@@ -59,8 +60,9 @@ import System.Directory
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO (IOMode (..), hGetContents, openFile, withFile)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, readCreateProcessWithExitCode, waitForProcess)
 #ifdef mingw32_HOST_OS
 import Data.Char (toUpper)
 import Data.List (isPrefixOf)
@@ -238,7 +240,7 @@ getNvccProcessEnv =
                   (ec, out, _) <- readCreateProcessWithExitCode (shell cmdStr) ""
                   case ec of
                     ExitSuccess ->
-                      let parsed = parseEnvLines (lines out)
+                      let parsed = ("VSCMD_SKIP_SENDTELEMETRY", "1") : parseEnvLines (lines out)
                        in if any (\(k, _) -> map toUpper k == "INCLUDE") parsed
                             then return (Just parsed)
                             else return Nothing
@@ -410,6 +412,7 @@ cudaRuntimeSource =
                  void** out_exec) {
                if (!raw_ctx || !entry_fn || !out_exec) return (int)cudaErrorInvalidValue;
                HTensorCudaCtx* ctx = (HTensorCudaCtx*)raw_ctx;
+               (void)cudaStreamSynchronize(ctx->stream);
                cudaError_t err = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeRelaxed);
                if (err != cudaSuccess) return (int)err;
                int rc = entry_fn(
@@ -583,17 +586,40 @@ compileCUDAShared cfg prefix src = do
         tmpBase = cacheDir </> (prefix ++ "_" ++ tag ++ "_" ++ uniq)
         tmpCu = tmpBase ++ ".cu"
         tmpLib = tmpBase ++ sharedLibExt
+        tmpLog = tmpBase ++ ".log"
         args = cjcNvccFlags cfg ++ [tmpCu, "-o", tmpLib] ++ cjcLDFlags cfg
     writeFile tmpCu src
-    let cleanupSidecars =
-          removeIfExists (tmpBase ++ ".lib")
-            >> removeIfExists (tmpBase ++ ".exp")
-        cleanup = removeIfExists tmpCu >> removeIfExists tmpLib >> cleanupSidecars
-    (ec, out, err) <-
+    let removeQuiet p = removeIfExists p `catch` (\(_ :: SomeException) -> return ())
+        cleanupSidecars =
+          removeQuiet (tmpBase ++ ".lib")
+            >> removeQuiet (tmpBase ++ ".exp")
+            >> removeQuiet tmpLog
+        cleanup = removeQuiet tmpCu >> removeQuiet tmpLib >> cleanupSidecars
+    (ec, out) <-
       do
         nvccEnv <- getNvccProcessEnv
-        let cp = (proc (cjcNvcc cfg) args) {env = nvccEnv}
-        readCreateProcessWithExitCode cp ""
+        ec0 <- withFile tmpLog WriteMode $ \hLog -> do
+          let cp =
+                (proc (cjcNvcc cfg) args)
+                  { env = nvccEnv,
+                    std_in = NoStream,
+                    std_out = UseHandle hLog,
+                    std_err = UseHandle hLog,
+                    close_fds = True
+                  }
+          (_, _, _, ph) <- createProcess cp
+          waitForProcess ph
+        logTxt <-
+          if ec0 == ExitSuccess
+            then return ""
+            else
+              ( do
+                  hIn <- openFile tmpLog ReadMode
+                  txt <- hGetContents hIn
+                  length txt `seq` return txt
+              )
+                `catch` (\(_ :: SomeException) -> return "")
+        return (ec0, logTxt)
         `onException` cleanup
     case ec of
       ExitSuccess -> do
@@ -601,10 +627,10 @@ compileCUDAShared cfg prefix src = do
           `catch` ( \(e :: SomeException) -> do
                       alreadyThere <- doesFileExist libPath
                       if alreadyThere
-                        then removeIfExists tmpLib
+                        then removeQuiet tmpLib
                         else cleanup >> error ("CUDA JIT cache install failed: " ++ show e)
                   )
-        removeIfExists tmpCu
+        removeQuiet tmpCu
         cleanupSidecars
       ExitFailure code -> do
         cleanup
@@ -614,8 +640,7 @@ compileCUDAShared cfg prefix src = do
             ++ " exit "
             ++ show code
             ++ "):\n"
-            ++ err
-            ++ (if null out then "" else "\n" ++ out)
+            ++ out
             ++ "\n--- Generated CUDA ---\n"
             ++ src
   return (libPath, h)
@@ -754,9 +779,11 @@ cudaAvailable = (> 0) <$> cudaDeviceCount
 data DeviceBuf = DeviceBuf
   { dbId :: !Word64,
     dbForeignPtr :: !(ForeignPtr ()),
+    dbByteOffset :: !Int,
     dbElemCount :: !Int,
     dbBytes :: !Int,
-    dbFreed :: !(IORef Bool)
+    dbFreed :: !(IORef Bool),
+    dbIsSlice :: !Bool
   }
 
 allocDeviceBuf :: CUDARuntime -> Int -> Int -> IO DeviceBuf
@@ -767,13 +794,40 @@ allocDeviceBuf rt elemCount elemBytes = do
   if totalBytes <= 0
     then do
       fp <- newForeignPtr_ nullPtr
-      return (DeviceBuf bufId fp elemCount 0 freedRef)
+      return (DeviceBuf bufId fp 0 elemCount 0 freedRef False)
     else alloca $ \pDev -> do
       rc <- rtMalloc rt (fromIntegral totalBytes) pDev
       checkCUDA rt "allocDeviceBuf" rc
       devPtr <- peek pDev
       fp <- newForeignPtr (rtFreeFinalizer rt) devPtr
-      return (DeviceBuf bufId fp elemCount totalBytes freedRef)
+      return (DeviceBuf bufId fp 0 elemCount totalBytes freedRef False)
+
+-- | O(1) zero-copy sub-range view sharing the parent 'DeviceBuf' lifetime and 'dbFreed' flag.
+sliceDeviceBuf :: String -> DeviceBuf -> Int -> Int -> Int -> IO DeviceBuf
+sliceDeviceBuf caller parent elemOff sliceElems elemBytes = do
+  assertDeviceBufAlive caller parent
+  let byteOff = elemOff * elemBytes
+      sliceBytes = sliceElems * elemBytes
+  unless (elemOff >= 0 && sliceElems >= 0 && elemOff + sliceElems <= dbElemCount parent && byteOff + sliceBytes <= dbBytes parent) $
+    error $
+      caller
+        ++ ": device slice [offset="
+        ++ show elemOff
+        ++ ", len="
+        ++ show sliceElems
+        ++ "] exceeds parent buffer of "
+        ++ show (dbElemCount parent)
+        ++ " elements"
+  return
+    DeviceBuf
+      { dbId = dbId parent,
+        dbForeignPtr = dbForeignPtr parent,
+        dbByteOffset = dbByteOffset parent + byteOff,
+        dbElemCount = sliceElems,
+        dbBytes = sliceBytes,
+        dbFreed = dbFreed parent,
+        dbIsSlice = True
+      }
 
 assertDeviceBufAlive :: String -> DeviceBuf -> IO ()
 assertDeviceBufAlive caller buf = do
@@ -784,7 +838,9 @@ assertDeviceBufAlive caller buf = do
 withDeviceBuf :: String -> DeviceBuf -> (Ptr () -> IO a) -> IO a
 withDeviceBuf caller buf cont = do
   assertDeviceBufAlive caller buf
-  withForeignPtr (dbForeignPtr buf) cont
+  withForeignPtr (dbForeignPtr buf) $ \basePtr ->
+    let p = if basePtr == nullPtr then nullPtr else basePtr `plusPtr` dbByteOffset buf
+     in cont p
 
 withDeviceBufList :: String -> [DeviceBuf] -> ([Ptr ()] -> IO a) -> IO a
 withDeviceBufList _ [] cont = cont []
@@ -807,7 +863,9 @@ cloneDeviceBuf caller rt srcBuf = do
   return dstBuf
 
 freeDeviceBuf :: DeviceBuf -> IO ()
-freeDeviceBuf buf = do
-  already <- atomicModifyIORef' (dbFreed buf) (\f -> (True, f))
-  unless already $
-    finalizeForeignPtr (dbForeignPtr buf)
+freeDeviceBuf buf
+  | dbIsSlice buf = return ()
+  | otherwise = do
+      already <- atomicModifyIORef' (dbFreed buf) (\f -> (True, f))
+      unless already $
+        finalizeForeignPtr (dbForeignPtr buf)

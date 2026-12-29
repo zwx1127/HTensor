@@ -11,6 +11,7 @@ module Data.Tensor.AD
     DiffTree (..),
     shareTree,
     letTree,
+    stopGrad,
 
     -- * Unified Reverse-Mode Automatic Differentiation
     vjp,
@@ -23,6 +24,7 @@ import Control.Monad (foldM, forM, forM_, when)
 import Control.Monad.State.Strict
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.Kind (Type)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as Map
@@ -40,11 +42,15 @@ import GHC.Generics (Generic (..), K1 (..), M1 (..), (:*:) (..))
 -- ============================================================================
 
 litTwo :: DType -> ScalarLit
+litTwo F16 = LitF16 2
+litTwo BF16 = LitBF16 2
 litTwo F32 = LitF32 2
 litTwo F64 = LitF64 2
 litTwo I64 = LitI64 2
 
 subLitOne :: ScalarLit -> ScalarLit
+subLitOne (LitF16 x) = LitF16 (x - 1)
+subLitOne (LitBF16 x) = LitBF16 (x - 1)
 subLitOne (LitF32 x) = LitF32 (x - 1)
 subLitOne (LitF64 x) = LitF64 (x - 1)
 subLitOne (LitI64 n) = LitI64 (n - 1)
@@ -103,6 +109,11 @@ flattenScalarBlock (ScalarBlock bs res) =
         xc <- emitAtom env c
         xv <- emitAtom env v
         emitBinding (SGuardNz xc xv)
+      SIota lay -> emitBinding (SIota lay)
+      SRandU01 salt a lay -> do
+        xa <- emitAtom env a
+        emitBinding (SRandU01 salt xa lay)
+      SCast dt a -> emitAtom env a >>= emitBinding . SCast dt
 
 -- | Cotangent semimodule element tracking whether an adjoint has passed through
 -- a discrete branch mask ('SSelectGt' / 'SMax' / 'SMin').
@@ -161,7 +172,7 @@ diffScalarBlock dt nArgs blk =
         Just adj@(Adjoint _ g) ->
           let outRef = SLocal k
            in case rhs of
-                (SLit _; SDimVar _; SSignum _) -> st
+                (SLit _; SDimVar _; SSignum _; SIota _; SRandU01 {}) -> st
                 SArg i -> addTo (SArg i) adj st
                 SLocal j -> addTo (SLocal j) adj st
                 SNeg a -> addTo a (negAdj adj) st
@@ -211,6 +222,9 @@ diffScalarBlock dt nArgs blk =
                    in addTo b dB (addTo a dA st)
                 SGuardNz c a ->
                   addTo a (Adjoint True (SGuardNz c g)) st
+                SCast targetDt a
+                  | isFloatDType targetDt -> addTo a adj st
+                  | otherwise -> st
 
 isZeroBlock :: ScalarBlock -> Bool
 isZeroBlock (ScalarBlock [] (SLit lit)) = isAnyZeroLit lit
@@ -235,6 +249,8 @@ diffExp f x =
    in scalarBlockToExp x dBlkUnit
 
 scalarLitToExp :: (Fractional e) => ScalarLit -> Exp e
+scalarLitToExp (LitF16 v) = ELit (realToFrac (float16ToFloat v))
+scalarLitToExp (LitBF16 v) = ELit (realToFrac (bfloat16ToFloat v))
 scalarLitToExp (LitF32 v) = ELit (realToFrac v)
 scalarLitToExp (LitF64 v) = ELit (realToFrac v)
 scalarLitToExp (LitI64 n) = ELit (fromIntegral n)
@@ -272,17 +288,20 @@ scalarBlockToExp x (ScalarBlock bs res) =
       SMin a b -> EMin (go env a) (go env b)
       SSelectGt l r a b -> ESelectGt (go env l) (go env r) (go env a) (go env b)
       SGuardNz c v -> EGuardNz (go env c) (go env v)
+      SIota _ -> ELinearIdx
+      SRandU01 salt a _ -> ERandU01 salt (go env a)
+      SCast _ a -> go env a
 
 -- ============================================================================
--- Closed Reverse-Mode AD on the 5-Primitive Orthogonal Graph IR
+-- Closed Reverse-Mode AD on the Orthogonal Multi-DType Graph IR
 -- ============================================================================
 
 data ADState = ADState
-  { adDType :: !DType,
-    adNextId :: !NodeId,
+  { adNextId :: !NodeId,
     adNodesRev :: ![IRNode],
     adNodeDims :: !(IntMap [SymDim]),
-    adCse :: !(Map.Map (NodeOp, [SymDim]) NodeId),
+    adNodeDTypes :: !(IntMap DType),
+    adCse :: !(Map.Map (DType, NodeOp, [SymDim]) NodeId),
     adAdjs :: !(IntMap NodeId)
   }
 
@@ -291,39 +310,42 @@ initADState g =
   let ns = gNodes g
       maxId = foldl' (\m n -> max m (nodeId n)) (-1) ns
    in ADState
-        { adDType = gDType g,
-          adNextId = maxId + 1,
+        { adNextId = maxId + 1,
           adNodesRev = reverse ns,
           adNodeDims = IM.fromList [(nodeId n, nodeDims n) | n <- ns],
-          adCse = Map.fromList [((nodeOp n, nodeDims n), nodeId n) | n <- ns],
+          adNodeDTypes = IM.fromList [(nodeId n, nodeDType n) | n <- ns],
+          adCse = Map.fromList [((nodeDType n, nodeOp n, nodeDims n), nodeId n) | n <- ns],
           adAdjs = IM.empty
         }
 
-adEmit :: [SymDim] -> NodeOp -> State ADState NodeId
-adEmit dims op = do
+adEmit :: DType -> [SymDim] -> NodeOp -> State ADState NodeId
+adEmit dt dims op = do
   st <- get
   let sz = product dims
-  case Map.lookup (op, dims) (adCse st) of
+  case Map.lookup (dt, op, dims) (adCse st) of
     Just existing -> return existing
     Nothing -> do
       let nid = adNextId st
-          node = IRNode nid dims sz op
+          node = IRNode nid dt dims sz op
       put
         st
           { adNextId = nid + 1,
             adNodesRev = node : adNodesRev st,
             adNodeDims = IM.insert nid dims (adNodeDims st),
-            adCse = Map.insert (op, dims) nid (adCse st)
+            adNodeDTypes = IM.insert nid dt (adNodeDTypes st),
+            adCse = Map.insert (dt, op, dims) nid (adCse st)
           }
       return nid
 
 adDimsOf :: NodeId -> State ADState [SymDim]
 adDimsOf nid = gets (\st -> adNodeDims st IM.! nid)
 
-adZeroTensor :: [SymDim] -> State ADState NodeId
-adZeroTensor dims = do
-  dt <- gets adDType
-  adEmit dims (OpMapReduce [] (scalarBlock (SLit (litZero dt))) Nothing)
+adDTypeOf :: NodeId -> State ADState DType
+adDTypeOf nid = gets (\st -> adNodeDTypes st IM.! nid)
+
+adZeroTensor :: DType -> [SymDim] -> State ADState NodeId
+adZeroTensor dt dims =
+  adEmit dt dims (OpMapReduce [] (scalarBlock (SLit (litZero dt))) Nothing)
 
 adAccum :: NodeId -> NodeId -> State ADState ()
 adAccum target contrib = do
@@ -332,9 +354,11 @@ adAccum target contrib = do
     Nothing -> put st {adAdjs = IM.insert target contrib (adAdjs st)}
     Just prev -> do
       dims <- adDimsOf target
+      dt <- adDTypeOf target
       let lay = idLayout dims
       summed <-
         adEmit
+          dt
           dims
           (OpMapReduce [ViewRef prev lay, ViewRef contrib lay] (scalarBlock (SAdd (SArg 0) (SArg 1))) Nothing)
       modify' (\s -> s {adAdjs = IM.insert target summed (adAdjs s)})
@@ -355,11 +379,11 @@ cmpAdjStride a b
 pullbackLayoutInto :: NodeId -> IndexLayout -> [SymDim] -> NodeId -> State ADState ()
 pullbackLayoutInto srcId layRaw outDims adjOut = do
   srcDims <- adDimsOf srcId
-  dt <- gets adDType
+  dt <- adDTypeOf srcId
   let srcSz = product srcDims
       outSz = product outDims
       lay@(IndexLayout off ms) = normalizeLayout layRaw
-  when (not (sdIsZero srcSz)) $
+  when (isFloatDType dt && not (sdIsZero srcSz)) $
     if sdIsZero outSz
       then return ()
       else
@@ -368,13 +392,14 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
             contrib <-
               if srcDims == outDims
                 then return adjOut
-                else adEmit srcDims (OpView (ViewRef adjOut (idLayout srcDims)))
+                else adEmit dt srcDims (OpView (ViewRef adjOut (idLayout srcDims)))
             adAccum srcId contrib
           else
             if isScalarLayout lay && sdIsZero off && sdIsOne srcSz
               then do
                 contrib <-
                   adEmit
+                    dt
                     srcDims
                     (OpMapReduce [ViewRef adjOut (idLayout outDims)] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum outSz)))
                 adAccum srcId contrib
@@ -402,9 +427,10 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                   then do
                     contrib <-
                       if sdIsOne redLen
-                        then adEmit srcDims (OpView (ViewRef adjOut pullLay))
+                        then adEmit dt srcDims (OpView (ViewRef adjOut pullLay))
                         else
                           adEmit
+                            dt
                             srcDims
                             (OpMapReduce [ViewRef adjOut pullLay] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum redLen)))
                     adAccum srcId contrib
@@ -417,10 +443,11 @@ pullbackLayoutInto srcId layRaw outDims adjOut = do
                             else do
                               adjRed <-
                                 adEmit
+                                  dt
                                   posDims
                                   (OpMapReduce [ViewRef adjOut pullLay] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum redLen)))
                               return (ViewRef adjRed (idLayout posDims))
-                        contrib <- adEmit srcDims (OpScatter (litZero dt) [ScatterPiece adjPosRef posDstLay])
+                        contrib <- adEmit dt srcDims (OpScatter (litZero dt) [ScatterPiece adjPosRef posDstLay])
                         adAccum srcId contrib
                       else
                         error $
@@ -439,7 +466,6 @@ differentiateGraph fwdG paramSlots mSeedSlots =
           gOutputs = outIds
         }
   where
-    dt = gDType fwdG
     slotToNode =
       IM.fromList
         [ (slot, nodeId n)
@@ -453,7 +479,8 @@ differentiateGraph fwdG paramSlots mSeedSlots =
           case fwdOuts of
             [fwdOut] -> do
               outDims <- adDimsOf fwdOut
-              seedNode <- adEmit outDims (OpMapReduce [] (scalarBlock (SLit (litOne dt))) Nothing)
+              outDt <- adDTypeOf fwdOut
+              seedNode <- adEmit outDt outDims (OpMapReduce [] (scalarBlock (SLit (litOne outDt))) Nothing)
               adAccum fwdOut seedNode
             _ ->
               error "Data.Tensor.AD.differentiateGraph: implicit unit seed requires a single scalar output"
@@ -462,9 +489,10 @@ differentiateGraph fwdG paramSlots mSeedSlots =
             error "Data.Tensor.AD.differentiateGraph: cotangent seed count mismatch"
           forM_ (zip fwdOuts seedSlots) $ \(fwdOut, seedSlot) -> do
             outDims <- adDimsOf fwdOut
+            outDt <- adDTypeOf fwdOut
             seedNode <- case IM.lookup seedSlot slotToNode of
               Just sid -> return sid
-              Nothing -> adEmit outDims (OpInput seedSlot)
+              Nothing -> adEmit outDt outDims (OpInput seedSlot)
             adAccum fwdOut seedNode
       forM_ (reverse (gNodes fwdG)) backpropNode
       gradNodes <- forM paramSlots $ \pSlot ->
@@ -475,18 +503,34 @@ differentiateGraph fwdG paramSlots mSeedSlots =
             adjs <- gets adAdjs
             case IM.lookup pNid adjs of
               Just gNid -> return gNid
-              Nothing -> adDimsOf pNid >>= adZeroTensor
+              Nothing -> do
+                pDt <- adDTypeOf pNid
+                pDims <- adDimsOf pNid
+                adZeroTensor pDt pDims
       return (fwdOuts ++ gradNodes)
+
+    emitLocalGrad dtSrc compDt dims vrs dBlk
+      | computeDType dtSrc == compDt =
+          adEmit dtSrc dims (OpMapReduce vrs dBlk Nothing)
+      | otherwise = do
+          rawGrad <- adEmit compDt dims (OpMapReduce vrs dBlk Nothing)
+          adEmit
+            dtSrc
+            dims
+            (OpMapReduce [ViewRef rawGrad (idLayout dims)] (scalarBlock (SCast dtSrc (SArg 0))) Nothing)
 
     backpropNode n = do
       let nid = nodeId n
+          dtOut = nodeDType n
+          compDt = computeDType dtOut
           outDims = nodeDims n
           outSz = nodeSize n
       mAdj <- gets (IM.lookup nid . adAdjs)
       case mAdj of
         Nothing -> return ()
+        Just _ | not (isFloatDType dtOut) || IS.member nid (gStopGradNodes fwdG) -> return ()
         Just adjOut -> case nodeOp n of
-          (OpInput _; OpConst _) -> return ()
+          (OpInput _; OpConst _; OpArgExtremum {}) -> return ()
           OpView (ViewRef srcId lay) ->
             pullbackLayoutInto srcId lay outDims adjOut
           OpScatter _ pieces ->
@@ -494,14 +538,39 @@ differentiateGraph fwdG paramSlots mSeedSlots =
               let pSz = symLayoutSize dstLay
               when (not (sdIsZero pSz)) $ do
                 let pDims = [pSz]
-                adjPiece <- adEmit pDims (OpView (ViewRef adjOut dstLay))
+                adjPiece <- adEmit dtOut pDims (OpView (ViewRef adjOut dstLay))
                 pullbackLayoutInto srcId srcLay pDims adjPiece
+          OpGather gs -> do
+            let ViewRef srcId dataLay = gsData gs
+                data3DDims = [gsInner gs, gsAxisLen gs, gsOuter gs]
+                out3DDims = [gsInner gs, gsIdxLen gs, gsOuter gs]
+            dtSrc <- adDTypeOf srcId
+            when (isFloatDType dtSrc && not (sdIsZero (product data3DDims))) $ do
+              dDataLocal <-
+                adEmit
+                  dtOut
+                  data3DDims
+                  (OpScatterAdd gs {gsData = ViewRef adjOut (idLayout out3DDims)})
+              pullbackLayoutInto srcId dataLay data3DDims dDataLocal
+          OpScatterAdd gs -> do
+            let ViewRef srcId srcLay = gsData gs
+                src3DDims = [gsInner gs, gsIdxLen gs, gsOuter gs]
+                out3DDims = [gsInner gs, gsAxisLen gs, gsOuter gs]
+            dtSrc <- adDTypeOf srcId
+            when (isFloatDType dtSrc && not (sdIsZero (product src3DDims))) $ do
+              dSrcLocal <-
+                adEmit
+                  dtOut
+                  src3DDims
+                  (OpGather gs {gsData = ViewRef adjOut (idLayout out3DDims)})
+              pullbackLayoutInto srcId srcLay src3DDims dSrcLocal
           OpMapReduce xs blk Nothing -> do
-            let dBlks = diffScalarBlock dt (length xs) blk
+            let dBlks = diffScalarBlock compDt (length xs) blk
                 adjRef = ViewRef adjOut (idLayout outDims)
-            forM_ (zip xs dBlks) $ \(ViewRef srcId lay, dBlk) ->
-              unless (isZeroBlock dBlk) $ do
-                localGrad <- adEmit outDims (OpMapReduce (xs ++ [adjRef]) dBlk Nothing)
+            forM_ (zip xs dBlks) $ \(ViewRef srcId lay, dBlk) -> do
+              dtSrc <- adDTypeOf srcId
+              when (isFloatDType dtSrc && not (isZeroBlock dBlk)) $ do
+                localGrad <- emitLocalGrad dtSrc compDt outDims (xs ++ [adjRef]) dBlk
                 pullbackLayoutInto srcId lay outDims localGrad
           OpMapReduce _ _ (Just (ReduceSpec _ rlen)) | sdIsZero rlen -> return ()
           OpMapReduce xs blk (Just (ReduceSpec rop rlen)) -> do
@@ -511,15 +580,16 @@ differentiateGraph fwdG paramSlots mSeedSlots =
             -- Compute per-iteration upstream adjoint dVal (shape: rlen : outDims):
             --   RedSum: dVal = adjOut[o]
             --   RedMax: mask = (y[o] - val > 0 ? 0 : 1); dVal = mask * (adjOut[o] / sum_r mask)
-            --   RedMin: mask = (val - y[o] > 0 ? 0 : 1); dVal = mask * (adjOut[o] / sum_r mask)
+            --   RedMin: mask = (val - y[o] > 0 ? 1 : 0); dVal = mask * (adjOut[o] / sum_r mask)
             dValRef <- case rop of
               RedSum -> return bcastAdjRef
-              RedMax -> emitExtremumAdjoint True iterDims outDims bcastLay nid xs blk rlen adjOut
-              RedMin -> emitExtremumAdjoint False iterDims outDims bcastLay nid xs blk rlen adjOut
-            let dBlks = diffScalarBlock dt (length xs) blk
-            forM_ (zip xs dBlks) $ \(ViewRef srcId lay, dBlk) ->
-              unless (isZeroBlock dBlk) $ do
-                localGrad <- adEmit iterDims (OpMapReduce (xs ++ [dValRef]) dBlk Nothing)
+              RedMax -> emitExtremumAdjoint dtOut compDt True iterDims outDims bcastLay nid xs blk rlen adjOut
+              RedMin -> emitExtremumAdjoint dtOut compDt False iterDims outDims bcastLay nid xs blk rlen adjOut
+            let dBlks = diffScalarBlock compDt (length xs) blk
+            forM_ (zip xs dBlks) $ \(ViewRef srcId lay, dBlk) -> do
+              dtSrc <- adDTypeOf srcId
+              when (isFloatDType dtSrc && not (isZeroBlock dBlk)) $ do
+                localGrad <- emitLocalGrad dtSrc compDt iterDims (xs ++ [dValRef]) dBlk
                 pullbackLayoutInto srcId lay iterDims localGrad
           OpContract cs -> do
             let batch = ctBatch cs
@@ -533,9 +603,10 @@ differentiateGraph fwdG paramSlots mSeedSlots =
                 dimsOut = if sdIsOne batch then [m, n'] else [m, n', batch]
                 adjRef = ViewRef adjOut (idLayout dimsOut)
             when (not (sdIsZero k)) $ do
-              bTransRef <- transposedViewRef (ctB cs) k n' batch
+              bTransRef <- transposedViewRef dtOut (ctB cs) k n' batch
               dALocal <-
                 adEmit
+                  dtOut
                   dimsA
                   ( OpContract
                       ContractSpec
@@ -546,15 +617,16 @@ differentiateGraph fwdG paramSlots mSeedSlots =
                           ctK = n',
                           ctN = k,
                           ctAlpha = alpha,
-                          ctBeta = litZero dt,
+                          ctBeta = litZero dtOut,
                           ctC = Nothing
                         }
                   )
               pullbackLayoutInto (vrNode (ctA cs)) (vrLayout (ctA cs)) dimsA dALocal
 
-              aTransRef <- transposedViewRef (ctA cs) m k batch
+              aTransRef <- transposedViewRef dtOut (ctA cs) m k batch
               dBLocal <-
                 adEmit
+                  dtOut
                   dimsB
                   ( OpContract
                       ContractSpec
@@ -565,7 +637,7 @@ differentiateGraph fwdG paramSlots mSeedSlots =
                           ctK = m,
                           ctN = n',
                           ctAlpha = alpha,
-                          ctBeta = litZero dt,
+                          ctBeta = litZero dtOut,
                           ctC = Nothing
                         }
                   )
@@ -578,26 +650,30 @@ differentiateGraph fwdG paramSlots mSeedSlots =
                     then return adjOut
                     else
                       adEmit
+                        dtOut
                         outDims
                         (OpMapReduce [ViewRef adjOut (idLayout outDims)] (scalarBlock (SMul (SLit beta) (SArg 0))) Nothing)
                 pullbackLayoutInto cId cLay outDims dCLocal
 
-    emitExtremumAdjoint isMax iterDims outDims bcastLay nid xs blk rlen adjOut = do
+    emitExtremumAdjoint dtOut compDt isMax iterDims outDims bcastLay nid xs blk rlen adjOut = do
       let nXs = length xs
           (flatBinds, valAtom) = flattenScalarBlock blk
           (cmpL, cmpR) = if isMax then (SArg nXs, valAtom) else (valAtom, SArg nXs)
-          maskRes = SSelectGt cmpL cmpR (SLit (litZero dt)) (SLit (litOne dt))
+          maskRes = SSelectGt cmpL cmpR (SLit (litZero compDt)) (SLit (litOne compDt))
           maskBlk = simplifyScalarBlock strictMath (ScalarBlock flatBinds maskRes)
       maskNode <-
         adEmit
+          dtOut
           iterDims
           (OpMapReduce (xs ++ [ViewRef nid bcastLay]) maskBlk Nothing)
       tieCount <-
         adEmit
+          dtOut
           outDims
           (OpMapReduce [ViewRef maskNode (idLayout iterDims)] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum rlen)))
       scaledAdj <-
         adEmit
+          dtOut
           outDims
           ( OpMapReduce
               [ViewRef adjOut (idLayout outDims), ViewRef tieCount (idLayout outDims)]
@@ -606,6 +682,7 @@ differentiateGraph fwdG paramSlots mSeedSlots =
           )
       dValNode <-
         adEmit
+          dtOut
           iterDims
           ( OpMapReduce
               [ViewRef maskNode (idLayout iterDims), ViewRef scaledAdj bcastLay]
@@ -614,35 +691,35 @@ differentiateGraph fwdG paramSlots mSeedSlots =
           )
       return (ViewRef dValNode (idLayout iterDims))
 
-    transposedViewRef (ViewRef nid lay) rows cols batch =
+    transposedViewRef dtOut (ViewRef nid lay) rows cols batch =
       let transLay = batchedTransposeLayout rows cols batch
        in case composeLayout lay transLay of
             Just comp -> return (ViewRef nid comp)
             Nothing -> do
               let inDims = if sdIsOne batch then [rows, cols] else [rows, cols, batch]
-              matId <- adEmit inDims (OpView (ViewRef nid lay))
+              matId <- adEmit dtOut inDims (OpView (ViewRef nid lay))
               return (ViewRef matId transLay)
-
-    unless cond act = if cond then return () else act
 
 -- ============================================================================
 -- Arbitrary-Arity Differentiable Parameter Trees (PyTree)
 -- ============================================================================
 
+eraseSomeTensorE :: [SomeTensorE tag] -> [SomeTensorE ()]
+eraseSomeTensorE = map (\(SomeTensorE t) -> SomeTensorE t)
+
 buildAdSubGraphMulti ::
-  (TensorScalar e) =>
-  [SomeTensorE e] ->
-  [SomeTensorE e] ->
-  Maybe [SomeTensorE e] ->
-  ([SomeTensorE e], AdSubGraph)
+  [SomeTensorE ()] ->
+  [SomeTensorE ()] ->
+  Maybe [SomeTensorE ()] ->
+  ([SomeTensorE ()], AdSubGraph)
 buildAdSubGraphMulti paramExprs fwdExprs mSeedExprs =
   let nParams = length paramExprs
       nFwd = length fwdExprs
-      -- Include all parameter nodes in the lowered graph so unused parameters retain their shape
+      -- Include all parameter nodes in the lowered graph so unused parameters retain their shape & DType
       (fwdG0, outerRefs) = lowerTensorsForAD (fwdExprs ++ paramPlaceholders)
       paramPlaceholders =
         [ case pe of
-            SomeTensorE (_ :: Tensor E s e) -> SomeTensorE (EAdParam j :: Tensor E s e)
+            SomeTensorE (_ :: Tensor E s a) -> SomeTensorE (EAdParam j :: Tensor E s a)
         | (j, pe) <- zip [0 :: Int ..] paramExprs
         ]
       paramSlots = [adParamSlot j | j <- [0 .. nParams - 1]]
@@ -660,7 +737,7 @@ buildAdSubGraphMulti paramExprs fwdExprs mSeedExprs =
 class GDiffTree f where
   type GDiffElem f :: Type
   gMakeAdParams :: Int -> f p -> (f p, Int)
-  gReconstructSubGraph :: [SomeTensorE (GDiffElem f)] -> AdSubGraph -> Int -> f p -> (f p, Int)
+  gReconstructSubGraph :: [SomeTensorE ()] -> AdSubGraph -> Int -> f p -> (f p, Int)
   gMapTree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p
   gZipWithTree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p
   gZipWith3Tree :: (forall k (sh :: [k]). (TensorShape sh) => Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f) -> Tensor E sh (GDiffElem f)) -> f p -> f p -> f p -> f p
@@ -703,8 +780,8 @@ class (SymbolicOutputs t) => DiffTree t where
   default makeAdParams :: (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) => Int -> t -> (t, Int)
   makeAdParams k x = let (r, k') = gMakeAdParams k (from x) in (to r, k')
 
-  reconstructSubGraph :: [SomeTensorE (SymOutElem t)] -> AdSubGraph -> Int -> t -> (t, Int)
-  default reconstructSubGraph :: (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) => [SomeTensorE (SymOutElem t)] -> AdSubGraph -> Int -> t -> (t, Int)
+  reconstructSubGraph :: [SomeTensorE ()] -> AdSubGraph -> Int -> t -> (t, Int)
+  default reconstructSubGraph :: (Generic t, GDiffTree (Rep t), GDiffElem (Rep t) ~ SymOutElem t) => [SomeTensorE ()] -> AdSubGraph -> Int -> t -> (t, Int)
   reconstructSubGraph bound pl k x = let (r, k') = gReconstructSubGraph bound pl k (from x) in (to r, k')
 
   mapTree ::
@@ -823,6 +900,12 @@ letTree ::
   r
 letTree x body = body (shareTree x)
 
+-- | Zero-overhead primal identity blocking reverse-mode gradient propagation across any
+-- 'DiffTree' (single tensor, tuple, @(:&)@ tree, or 'Generic' HKD record).
+{-# INLINE stopGrad #-}
+stopGrad :: (DiffTree t) => t -> t
+stopGrad = mapTree EStopGrad
+
 -- ============================================================================
 -- Public Type-Safe Symbolic AD Combinators (Polymorphic over Any 'DiffTree')
 -- ============================================================================
@@ -832,8 +915,16 @@ letTree x body = body (shareTree x)
 -- given @f :: a -> b@, primal input @x@, and cotangent @dOut@, returns @(f x, (df/dx)^T dOut)@
 -- sharing all forward subexpressions in one fused SSA graph.
 vjp ::
-  forall a b e.
-  (DiffTree a, DiffTree b, TensorScalar e, Floating e, SymOutElem a ~ e, SymOutElem b ~ e) =>
+  forall a b ea eb.
+  ( DiffTree a,
+    DiffTree b,
+    TensorScalar ea,
+    Floating ea,
+    TensorScalar eb,
+    Floating eb,
+    SymOutElem a ~ ea,
+    SymOutElem b ~ eb
+  ) =>
   (a -> b) ->
   a ->
   b ->
@@ -841,19 +932,24 @@ vjp ::
 vjp f x dOut =
   let (xParams, _) = makeAdParams 0 x
       fwdTree = f xParams
-      fwdList = toSymbolicOutputs fwdTree
+      fwdList = eraseSomeTensorE (toSymbolicOutputs fwdTree)
       nFwd = length fwdList
       (bound, payload) =
-        buildAdSubGraphMulti (toSymbolicOutputs x) fwdList (Just (toSymbolicOutputs dOut))
+        buildAdSubGraphMulti
+          (eraseSomeTensorE (toSymbolicOutputs x))
+          fwdList
+          (Just (eraseSomeTensorE (toSymbolicOutputs dOut)))
       (outTree, _) = reconstructSubGraph bound payload 0 fwdTree
       (gradTreeRes, _) = reconstructSubGraph bound payload nFwd x
    in (outTree, gradTreeRes)
 
 -- | Reverse-mode value and gradients of a scalar loss @f :: t -> Scalar E e@
--- with respect to any 'DiffTree' @t@ (single tensor, tuple, @(:&)@ tree, or 'Generic' HKD record).
+-- with respect to any 'DiffTree' @t@ (single tensor, tuple, @(:&)@ tree, or 'Generic' HKD record),
+-- supporting both homogeneous precision and mixed-precision training (e.g. 'BFloat16'/'Float16'
+-- parameters with a 'Float' master loss).
 valAndGrad ::
-  forall t e.
-  (DiffTree t, TensorScalar e, Floating e, SymOutElem t ~ e) =>
+  forall t e ep.
+  (DiffTree t, TensorScalar e, Floating e, TensorScalar ep, Floating ep, SymOutElem t ~ ep) =>
   (t -> Scalar E e) ->
   t ->
   (Scalar E e, t)
@@ -861,15 +957,15 @@ valAndGrad f params =
   let (paramPlaceholders, _) = makeAdParams 0 params
       fwdLoss = f paramPlaceholders
       (bound, payload) =
-        buildAdSubGraphMulti (toSymbolicOutputs params) [SomeTensorE fwdLoss] Nothing
+        buildAdSubGraphMulti (eraseSomeTensorE (toSymbolicOutputs params)) [SomeTensorE fwdLoss] Nothing
       (grads, _) = reconstructSubGraph bound payload 1 params
    in (ESubGraph bound payload 0, grads)
 
 -- | Reverse-mode gradients of a scalar loss @f :: t -> Scalar E e@
 -- with respect to any 'DiffTree' @t@ (single tensor, tuple, @(:&)@ tree, or 'Generic' HKD record).
 grad ::
-  forall t e.
-  (DiffTree t, TensorScalar e, Floating e, SymOutElem t ~ e) =>
+  forall t e ep.
+  (DiffTree t, TensorScalar e, Floating e, TensorScalar ep, Floating ep, SymOutElem t ~ ep) =>
   (t -> Scalar E e) ->
   t ->
   t

@@ -32,15 +32,20 @@ module Data.Tensor.NN
     rmsNormAxis,
     rmsNormNamed,
 
-    -- * Loss Functions
+    -- * Loss Functions (Dense & Zero-One-Hot Sparse Token Cross-Entropy)
     mseLoss,
     binaryCrossEntropyWithLogits,
     crossEntropyWithLogitsAxis,
     crossEntropyWithLogitsNamed,
+    sparseCrossEntropyWithLogitsAxis,
+    sparseCrossEntropyWithLogitsNamed,
 
-    -- * Layers (Linear, Multi-Head Attention, 2D Convolution)
+    -- * Layers (Embedding, Linear, Multi-Head Attention, Causal Attention, Dropout, 2D Convolution)
+    embedding,
     linear,
     scaledDotProductAttention,
+    causalScaledDotProductAttention,
+    dropout,
     conv2d,
     conv2dBias,
 
@@ -164,7 +169,7 @@ logSoftmaxAxis ::
   Tensor E sh e ->
   Tensor E sh e
 logSoftmaxAxis x =
-  letTensor (expandAxis @ax @(AxisDim ax sh) (maxAxis @ax x)) $ \mx ->
+  letTensor (expandAxis @ax @(AxisDim ax sh) (stopGradTensor (maxAxis @ax x))) $ \mx ->
     letTensor (x - mx) $ \shifted ->
       letTensor (log (sumAxis @ax (exp shifted))) $ \lse ->
         shifted - expandAxis @ax @(AxisDim ax sh) lse
@@ -187,7 +192,7 @@ softmaxAxis ::
   Tensor E sh e ->
   Tensor E sh e
 softmaxAxis x =
-  letTensor (expandAxis @ax @(AxisDim ax sh) (maxAxis @ax x)) $ \mx ->
+  letTensor (expandAxis @ax @(AxisDim ax sh) (stopGradTensor (maxAxis @ax x))) $ \mx ->
     letTensor (exp (x - mx)) $ \ex ->
       letTensor (expandAxis @ax @(AxisDim ax sh) (sumAxis @ax ex)) $ \s ->
         ex / s
@@ -291,9 +296,12 @@ crossEntropyWithLogitsAxis ::
   Tensor E sh e ->
   Scalar E e
 crossEntropyWithLogitsAxis logits targets =
-  let logProbs = logSoftmaxAxis @ax logits
-      perSample = sumAxis @ax (targets * logProbs)
-   in negate (meanAll perSample)
+  letTensor (expandAxis @ax @(AxisDim ax sh) (stopGradTensor (maxAxis @ax logits))) $ \mx ->
+    letTensor (logits - mx) $ \shifted ->
+      letTensor (log (sumAxis @ax (exp shifted))) $ \lse ->
+        let logProbs = shifted - expandAxis @ax @(AxisDim ax sh) lse
+            perSample = sumAxis @ax (targets * logProbs)
+         in negate (meanAll perSample)
 
 -- | Multi-class Cross-Entropy with raw logits along a compile-time named class axis label.
 {-# INLINE crossEntropyWithLogitsNamed #-}
@@ -309,9 +317,69 @@ crossEntropyWithLogitsNamed ::
   Scalar E e
 crossEntropyWithLogitsNamed _ = crossEntropyWithLogitsAxis @(LookupAxis name names)
 
+-- | Numerically stable sparse integer-target Cross-Entropy with raw logits along class axis @ax@,
+-- without materializing any @[Vocab, ...]@ one-hot tensor.
+-- Out-of-range targets (such as @-1@ padding tokens) are ignored automatically under @ZeroOut@
+-- semantics: they contribute @0@ loss, are excluded from the valid-token mean denominator
+-- (clamped to @>= 1@), and receive exact @0@ logit gradients across the entire vocabulary.
+{-# INLINE sparseCrossEntropyWithLogitsAxis #-}
+sparseCrossEntropyWithLogitsAxis ::
+  forall ax sh e.
+  ( ValidNormAxis ax sh,
+    CheckNonEmptyShape (RemoveAxis ax sh),
+    TensorScalar e,
+    Floating e
+  ) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) Int ->
+  Scalar E e
+sparseCrossEntropyWithLogitsAxis logits targets =
+  letTensor (stopGradTensor (maxAxis @ax logits)) $ \mx ->
+    let mxExp = expandAxis @ax @(AxisDim ax sh) mx
+        lse = mx + log (sumAxis @ax (exp (logits - mxExp)))
+        picked = selectAlongAxis @ax logits targets
+        validInt =
+          mapTensor
+            (\t -> selectGt t (-1) (selectGt (dimExp @(AxisDim ax sh)) t 1 0) 0)
+            targets
+        validMask = castTensor @e validInt
+        validDenom =
+          mapTensor
+            (\c -> maxScalar c 1)
+            (sumAll validMask)
+     in sumAll (validMask * lse - picked) / validDenom
+
+-- | Named-axis variant of 'sparseCrossEntropyWithLogitsAxis'
+-- (e.g. @sparseCrossEntropyWithLogitsNamed \@'[\"vocab\", \"seq\", \"batch\"] #vocab logits targets@).
+{-# INLINE sparseCrossEntropyWithLogitsNamed #-}
+sparseCrossEntropyWithLogitsNamed ::
+  forall names name sh e.
+  ( ValidNamedNormAxis names name sh,
+    CheckNonEmptyShape (RemoveAxis (LookupAxis name names) sh),
+    TensorScalar e,
+    Floating e
+  ) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) Int ->
+  Scalar E e
+sparseCrossEntropyWithLogitsNamed _ = sparseCrossEntropyWithLogitsAxis @(LookupAxis name names)
+
 -- ============================================================================
--- Layers: Linear, 4D Multi-Head Attention, 2D Convolution
+-- Layers: Embedding, Linear, 4D Multi-Head Attention, 2D Convolution
 -- ============================================================================
+
+-- | Sparse token/feature embedding lookup over a @[dModel, vocab]@ column-major weight table
+-- and arbitrary-rank @tokSh@ integer token IDs, producing @[dModel, ..tokSh]@.
+-- Out-of-range token IDs (such as @-1@ padding) map to the zero vector and accumulate @0@ gradient.
+{-# INLINE embedding #-}
+embedding ::
+  forall dModel vocab tokSh e.
+  (KnownDim dModel, KnownDim vocab, TensorShape tokSh, TensorShape (dModel ': tokSh)) =>
+  Tensor E '[dModel, vocab] e ->
+  Tensor E tokSh Int ->
+  Tensor E (dModel ': tokSh) e
+embedding = gatherAxis @1
 
 -- | Fully connected affine projection: @x * transpose(w) + broadcastRow(b)@.
 -- Supports both static @[Nat]@ and dynamic batch @[Dim]@ matrices!
@@ -352,7 +420,60 @@ scaledDotProductAttention q k v =
       attn = softmaxNamed @'["seqQ", "seqK", "heads", "batch"] #seqK scores
    in attn |*| v
 
--- | Valid 2D convolution (with compile-time checked strides @(sH, sW)@ and output dimensions)
+-- | 4D Causal Scaled Dot-Product Multi-Head Attention supporting static & dynamic shapes
+-- across full-sequence training (@seqQ == seqK@), chunked prefill (@seqQ <= seqK@), and
+-- single-step KV-cache decoding (@seqQ == 1@): masks positions @k > q + (seqK - seqQ)@
+-- in registers via 'coordIdx' with zero mask tensor allocation.
+{-# INLINE causalScaledDotProductAttention #-}
+causalScaledDotProductAttention ::
+  forall seqQ seqK dK dV heads batch e.
+  ( KnownDim seqQ,
+    KnownDim seqK,
+    KnownDim dK,
+    KnownDim dV,
+    KnownDim heads,
+    KnownDim batch,
+    CheckAxisNonEmpty 1 '[seqQ, seqK, heads, batch],
+    CheckDimPositive "dK" dK,
+    Floating e
+  ) =>
+  Tensor E '[seqQ, dK, heads, batch] e ->
+  Tensor E '[seqK, dK, heads, batch] e ->
+  Tensor E '[seqK, dV, heads, batch] e ->
+  Tensor E '[seqQ, dV, heads, batch] e
+causalScaledDotProductAttention q k v =
+  let kT = permute @'[1, 0, 2, 3] k
+      qk = q |*| kT
+      invSqrtDk = case specAsStatic (dimSpec @dK) of
+        Just dKVal -> lit (1 / sqrt (fromIntegral dKVal))
+        Nothing -> 1 / sqrt (dimExp @dK)
+      posOffset = dimExp @seqK - dimExp @seqQ
+      maskedScores =
+        mapTensor
+          (\s -> selectGt (coordIdx 1) (coordIdx 0 + posOffset) (lit (-1.0e4)) (s * invSqrtDk))
+          qk
+      attn = softmaxNamed @'["seqQ", "seqK", "heads", "batch"] #seqK maskedScores
+   in attn |*| v
+
+-- | Stateless inverted Dropout parameterized by drop probability @rate@ in @[0, 1)@
+-- and a symbolic 'Scalar E' seed. Recomputes the mask deterministically in registers
+-- during reverse-mode AD with zero mask buffer memory traffic.
+{-# INLINE dropout #-}
+dropout ::
+  (TensorShape sh, Floating e, Ord e) =>
+  e ->
+  Scalar E e ->
+  Tensor E sh e ->
+  Tensor E sh e
+dropout rate seed x
+  | rate <= 0 = x
+  | rate >= 1 = fillTensor 0
+  | otherwise =
+      let keepScale = 1 / (1 - rate)
+       in zipWithTensor
+            (\s xv -> selectGt (randU01 0 s) (lit rate) (lit keepScale * xv) 0)
+            (broadcastScalar seed)
+            x
 -- lowered to @im2col@ ('OpScatter') + a single strided-batched BLAS/cuBLAS GEMM.
 -- Column-major layout: input @'[h, w, cIn, batch]@, kernel @'[kH, kW, cIn, cOut]@,
 -- output @'[outH, outW, cOut, batch]@. Fully differentiable via reverse-mode AD.

@@ -12,15 +12,30 @@ module Data.Tensor.Symbolic
     lit,
     dimExp,
     sizeExp,
+    linearIdx,
+    coordIdx,
+    randU01,
     maxScalar,
     minScalar,
     selectGt,
     selectPos,
     relu,
 
-    -- * Constants, Let-Sharing & N-ary Applicative Pointwise Fusion
+    -- * Zero-Memory Coordinate & Stateless Pure Random Tensors
+    linearIota,
+    iotaAxis,
+    iotaNamed,
+    randUniform,
+    randUniformWith,
+    randNormal,
+    randNormalWith,
+
+    -- * Constants, Type Casting, Let-Sharing & N-ary Applicative Pointwise Fusion
     constTensor,
+    castTensor,
     letTensor,
+    letTensorTyped,
+    stopGradTensor,
     Pointwise,
     pw,
     runPointwise,
@@ -51,16 +66,32 @@ module Data.Tensor.Symbolic
     diagonal,
     fromDiagonal,
 
-    -- * Reductions (Numeric & Named @#axis@ Labels)
+    -- * Sparse Gather & Scatter-Add Projections ('ZeroOut' Self-Adjoint Semantics)
+    gatherAxis,
+    gatherNamed,
+    takeAlongAxis,
+    takeAlongNamed,
+    selectAlongAxis,
+    selectAlongNamed,
+    scatterAddAxis,
+    scatterAddNamed,
+    scatterAddAlongAxis,
+    scatterAddAlongNamed,
+
+    -- * Reductions & ArgExtrema (Numeric & Named @#axis@ Labels)
     sumAll,
     maxAll,
     minAll,
     sumAxis,
     maxAxis,
     minAxis,
+    argmaxAxis,
+    argminAxis,
     sumNamed,
     maxNamed,
     minNamed,
+    argmaxNamed,
+    argminNamed,
 
     -- * Tensor Arithmetic & Unified N-D Contractions
     (|+|),
@@ -88,11 +119,13 @@ module Data.Tensor.Symbolic
   )
 where
 
+import Data.Tensor.DType (TensorScalar)
 import Data.Tensor.Linear.Base
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import Data.Tensor.Source.Storable (S)
 import Data.Tensor.Symbolic.Internal
+import Data.Word (Word64)
 import Foreign.Storable (Storable)
 import GHC.TypeLits (KnownNat, type (*), type (+), type (<=))
 
@@ -211,13 +244,104 @@ selectPos c = ESelectGt c (ELit 0)
 relu :: (Num e) => Exp e -> Exp e
 relu x = EMax x (ELit 0)
 
+-- | Zero-memory scalar expression evaluating to the current element's 0-based column-major linear index.
+{-# INLINE linearIdx #-}
+linearIdx :: Exp e
+linearIdx = ELinearIdx
+
+-- | Zero-memory scalar expression evaluating to the current element's 0-based coordinate along axis @ax@.
+{-# INLINE coordIdx #-}
+coordIdx :: Int -> Exp e
+coordIdx = ECoordAxis
+
+-- | Stateless counter-based pure scalar PRNG returning a deterministic uniform sample in @(0, 1)@
+-- at the current element's exact 64-bit linear coordinate for @(salt, seed)@.
+{-# INLINE randU01 #-}
+randU01 :: (Floating e) => Word64 -> Exp e -> Exp e
+randU01 = ERandU01
+
+-- | Zero-memory tensor whose elements equal their 0-based column-major linear index @[0 .. Size sh - 1]@.
+{-# INLINE linearIota #-}
+linearIota :: (TensorShape sh) => Tensor E sh e
+linearIota = fillTensor ELinearIdx
+
+-- | Zero-memory coordinate tensor whose element at @(c_0, ..., c_{r-1})@ equals @c_ax@
+-- (fuses through @transpose@, @permute@, @sliceAxis@, @expandAxis@, and reductions with zero scratch memory).
+{-# INLINE iotaAxis #-}
+iotaAxis ::
+  forall ax sh e.
+  (TensorShape sh, KnownNat ax, CheckAxisInBounds ax sh) =>
+  Tensor E sh e
+iotaAxis = fillTensor (ECoordAxis (natInt ax))
+
+-- | Named-axis variant of 'iotaAxis' (e.g. @iotaNamed \@'[\"seqQ\", \"seqK\"] #seqK@).
+{-# INLINE iotaNamed #-}
+iotaNamed ::
+  forall names name sh e.
+  ( TensorShape sh,
+    ValidNamedAxis names name sh
+  ) =>
+  Axis name ->
+  Tensor E sh e
+iotaNamed _ = iotaAxis @(LookupAxis name names)
+
+-- | Stateless pure functional uniform @(0, 1)@ random tensor parameterized by a symbolic 'Scalar E' seed
+-- (fuses directly into downstream ops, bit-identical across CPU & CUDA, and 100% CUDA Graph compatible).
+{-# INLINE randUniform #-}
+randUniform :: (TensorShape sh, Floating e) => Scalar E e -> Tensor E sh e
+randUniform = randUniformWith 0
+
+-- | Stream-salted variant of 'randUniform' generating independent parallel streams from the same seed.
+{-# INLINE randUniformWith #-}
+randUniformWith :: (TensorShape sh, Floating e) => Word64 -> Scalar E e -> Tensor E sh e
+randUniformWith salt seed = mapTensor (ERandU01 salt) (broadcastScalar seed)
+
+-- | Stateless pure functional standard normal @N(0, 1)@ random tensor via fused Box-Muller transform.
+{-# INLINE randNormal #-}
+randNormal :: (TensorShape sh, Floating e) => Scalar E e -> Tensor E sh e
+randNormal = randNormalWith 0
+
+-- | Stream-salted variant of 'randNormal' generating independent @N(0, 1)@ streams from the same seed.
+{-# INLINE randNormalWith #-}
+randNormalWith :: (TensorShape sh, Floating e) => Word64 -> Scalar E e -> Tensor E sh e
+randNormalWith salt seed =
+  mapTensor
+    ( \s ->
+        let u1 = ERandU01 (2 * salt) s
+            u2 = ERandU01 (2 * salt + 1) s
+         in sqrt ((-2) * log u1) * cos (2 * pi * u2)
+    )
+    (broadcastScalar seed)
+
 {-# INLINE constTensor #-}
 constTensor :: (Shape sh, Storable e) => Tensor S sh e -> Tensor E sh e
 constTensor = EConst
 
+-- | Elementwise scalar type conversion (e.g. @BFloat16 <-> Float@, @Int <-> Float@, @Float16 <-> Float@).
+-- Fuses into neighboring 'Data.Tensor.Compiler.IR.OpMapReduce' kernels and differentiates cleanly across floating types.
+{-# INLINE castTensor #-}
+castTensor :: forall b a {k} (sh :: [k]). (TensorShape sh, TensorScalar a, TensorScalar b) => Tensor E sh a -> Tensor E sh b
+castTensor = ECast
+
 {-# INLINE letTensor #-}
 letTensor :: (TensorShape sh1, TensorShape sh2) => Tensor E sh1 e -> (Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
 letTensor = ELet
+
+-- | Cross-DType scoped let-sharing binding a symbolic tensor of type @a@ inside an expression of type @b@.
+{-# INLINE letTensorTyped #-}
+letTensorTyped ::
+  (TensorShape sh1, TensorShape sh2, TensorScalar a) =>
+  Tensor E sh1 a ->
+  (Tensor E sh1 a -> Tensor E sh2 b) ->
+  Tensor E sh2 b
+letTensorTyped = ELetTyped
+
+-- | Zero-overhead primal identity that blocks reverse-mode gradient propagation through its argument
+-- (analogous to @jax.lax.stop_gradient@ / @detach@). For arbitrary 'Data.Tensor.AD.DiffTree' structures,
+-- use 'Data.Tensor.AD.stopGrad'.
+{-# INLINE stopGradTensor #-}
+stopGradTensor :: (TensorShape sh) => Tensor E sh e -> Tensor E sh e
+stopGradTensor = EStopGrad
 
 -- | Applicative functor for arbitrary-arity fused pointwise kernels over 'Tensor E sh e'.
 newtype Pointwise (sh :: [k]) e a
@@ -471,6 +595,155 @@ fromDiagonal :: (KnownDim n) => Vector E n e -> Matrix E n n e
 fromDiagonal = EDiagMat
 
 -- ============================================================================
+-- Sparse Gather & Scatter-Add Projections ('ZeroOut' Self-Adjoint Duality)
+-- ============================================================================
+
+-- | Sparse index gather along axis @ax@, replacing axis @ax@ with @idxSh@.
+-- Uses pure @ZeroOut@ indicator projection semantics: indices in @[0, axisLen)@ read normally;
+-- out-of-range indices (such as @-1@ padding tokens) evaluate to @0@ and receive @0@ gradient.
+{-# INLINE gatherAxis #-}
+gatherAxis ::
+  forall ax sh idxSh e.
+  ( ValidAxis ax sh,
+    TensorShape idxSh,
+    TensorShape (GatherAxisShape ax idxSh sh)
+  ) =>
+  Tensor E sh e ->
+  Tensor E idxSh Int ->
+  Tensor E (GatherAxisShape ax idxSh sh) e
+gatherAxis = EGather (natInt ax)
+
+-- | Named-axis variant of 'gatherAxis' (e.g. @gatherNamed \@'[\"d\", \"vocab\"] #vocab table tokens@).
+{-# INLINE gatherNamed #-}
+gatherNamed ::
+  forall names name sh idxSh e.
+  ( ValidNamedAxis names name sh,
+    TensorShape idxSh,
+    TensorShape (GatherAxisShape (LookupAxis name names) idxSh sh)
+  ) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E idxSh Int ->
+  Tensor E (GatherAxisShape (LookupAxis name names) idxSh sh) e
+gatherNamed _ = gatherAxis @(LookupAxis name names)
+
+-- | Per-coordinate index gather along axis @ax@ (@out[..., m, ...] = data[..., idx[..., m, ...], ...]@)
+-- with @ZeroOut@ out-of-range semantics.
+{-# INLINE takeAlongAxis #-}
+takeAlongAxis ::
+  forall ax sh shOut e.
+  ( ValidAxis ax sh,
+    TensorShape shOut,
+    Rank shOut ~ Rank sh,
+    RemoveAxis ax shOut ~ RemoveAxis ax sh
+  ) =>
+  Tensor E sh e ->
+  Tensor E shOut Int ->
+  Tensor E shOut e
+takeAlongAxis = EGatherAlong (natInt ax)
+
+-- | Named-axis variant of 'takeAlongAxis'.
+{-# INLINE takeAlongNamed #-}
+takeAlongNamed ::
+  forall names name sh shOut e.
+  ( ValidNamedAxis names name sh,
+    TensorShape shOut,
+    Rank shOut ~ Rank sh,
+    RemoveAxis (LookupAxis name names) shOut ~ RemoveAxis (LookupAxis name names) sh
+  ) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E shOut Int ->
+  Tensor E shOut e
+takeAlongNamed _ = takeAlongAxis @(LookupAxis name names)
+
+-- | Select one element per non-@ax@ coordinate along axis @ax@ (squeezing axis @ax@),
+-- returning @0@ for out-of-range indices (such as @-1@ ignore masks).
+{-# INLINE selectAlongAxis #-}
+selectAlongAxis ::
+  forall ax sh e.
+  (ValidAxis ax sh) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) Int ->
+  Tensor E (RemoveAxis ax sh) e
+selectAlongAxis = EGatherAlong (natInt ax)
+
+-- | Named-axis variant of 'selectAlongAxis'.
+{-# INLINE selectAlongNamed #-}
+selectAlongNamed ::
+  forall names name sh e.
+  (ValidNamedAxis names name sh) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) Int ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) e
+selectAlongNamed _ = selectAlongAxis @(LookupAxis name names)
+
+-- | Sparse scatter-add along axis @ax@ into a zero-initialized tensor of extent @outDim@ at @ax@
+-- (exact algebraic adjoint of 'gatherAxis' under @ZeroOut@ semantics: out-of-range indices are ignored).
+{-# INLINE scatterAddAxis #-}
+scatterAddAxis ::
+  forall ax outDim srcSh idxSh outSh e.
+  ( KnownNat ax,
+    KnownDim outDim,
+    TensorShape srcSh,
+    TensorShape idxSh,
+    outSh ~ ScatterAxisShape ax outDim idxSh srcSh,
+    TensorShape outSh,
+    CheckAxisInBounds ax outSh,
+    GatherAxisShape ax idxSh outSh ~ srcSh
+  ) =>
+  Tensor E srcSh e ->
+  Tensor E idxSh Int ->
+  Tensor E outSh e
+scatterAddAxis = EScatterAdd (natInt ax)
+
+-- | Named-axis variant of 'scatterAddAxis' (e.g. @scatterAddNamed \@'[\"d\", \"vocab\"] \@1000 #vocab grads tokens@).
+{-# INLINE scatterAddNamed #-}
+scatterAddNamed ::
+  forall names outDim name srcSh idxSh outSh e.
+  ( KnownDim outDim,
+    TensorShape srcSh,
+    TensorShape idxSh,
+    outSh ~ ScatterAxisShape (LookupAxis name names) outDim idxSh srcSh,
+    ValidNamedAxis names name outSh,
+    GatherAxisShape (LookupAxis name names) idxSh outSh ~ srcSh
+  ) =>
+  Axis name ->
+  Tensor E srcSh e ->
+  Tensor E idxSh Int ->
+  Tensor E outSh e
+scatterAddNamed _ = scatterAddAxis @(LookupAxis name names) @outDim
+
+-- | Per-coordinate sparse scatter-add along axis @ax@ into extent @outDim@
+-- (exact algebraic adjoint of 'takeAlongAxis' under @ZeroOut@ semantics).
+{-# INLINE scatterAddAlongAxis #-}
+scatterAddAlongAxis ::
+  forall ax outDim sh e.
+  ( ValidAxis ax sh,
+    KnownDim outDim,
+    TensorShape (ReplaceAxis ax outDim sh)
+  ) =>
+  Tensor E sh e ->
+  Tensor E sh Int ->
+  Tensor E (ReplaceAxis ax outDim sh) e
+scatterAddAlongAxis = EScatterAddAlong (natInt ax)
+
+-- | Named-axis variant of 'scatterAddAlongAxis'.
+{-# INLINE scatterAddAlongNamed #-}
+scatterAddAlongNamed ::
+  forall names outDim name sh e.
+  ( ValidNamedAxis names name sh,
+    KnownDim outDim,
+    TensorShape (ReplaceAxis (LookupAxis name names) outDim sh)
+  ) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E sh Int ->
+  Tensor E (ReplaceAxis (LookupAxis name names) outDim sh) e
+scatterAddAlongNamed _ = scatterAddAlongAxis @(LookupAxis name names) @outDim
+
+-- ============================================================================
 -- Reductions (Numeric Axes & Named #axis Labels)
 -- ============================================================================
 
@@ -510,6 +783,24 @@ minAxis ::
   Tensor E (RemoveAxis ax sh) e
 minAxis = EReduceAxis SymMin (natInt ax)
 
+-- | 0-based index of the maximum element along non-empty axis @ax@ (ties broken by smallest index).
+{-# INLINE argmaxAxis #-}
+argmaxAxis ::
+  forall ax sh e.
+  (ValidNonEmptyAxis ax sh, TensorScalar e) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) Int
+argmaxAxis = EArgExtremum True (natInt ax)
+
+-- | 0-based index of the minimum element along non-empty axis @ax@ (ties broken by smallest index).
+{-# INLINE argminAxis #-}
+argminAxis ::
+  forall ax sh e.
+  (ValidNonEmptyAxis ax sh, TensorScalar e) =>
+  Tensor E sh e ->
+  Tensor E (RemoveAxis ax sh) Int
+argminAxis = EArgExtremum False (natInt ax)
+
 -- | Sum reduction along a compile-time named axis label (e.g. @sumNamed \@'[\"row\", \"col\"] #col m@).
 {-# INLINE sumNamed #-}
 sumNamed ::
@@ -539,6 +830,26 @@ minNamed ::
   Tensor E sh e ->
   Tensor E (RemoveAxis (LookupAxis name names) sh) e
 minNamed _ = minAxis @(LookupAxis name names)
+
+-- | 0-based index of the maximum element along a compile-time named non-empty axis label.
+{-# INLINE argmaxNamed #-}
+argmaxNamed ::
+  forall names name sh e.
+  (ValidNamedNonEmptyAxis names name sh, TensorScalar e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) Int
+argmaxNamed _ = argmaxAxis @(LookupAxis name names)
+
+-- | 0-based index of the minimum element along a compile-time named non-empty axis label.
+{-# INLINE argminNamed #-}
+argminNamed ::
+  forall names name sh e.
+  (ValidNamedNonEmptyAxis names name sh, TensorScalar e) =>
+  Axis name ->
+  Tensor E sh e ->
+  Tensor E (RemoveAxis (LookupAxis name names) sh) Int
+argminNamed _ = argminAxis @(LookupAxis name names)
 
 -- ============================================================================
 -- Operators & Unified 2D / 3D / N-D Matrix Contractions

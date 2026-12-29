@@ -26,14 +26,18 @@ module Data.Tensor.Compiler.CUDA
     toDeviceRecord,
     fromDeviceRecord,
     freeDeviceRecord,
+    unsafeWithDeviceTensor,
+    unsafeWithMutDeviceTensor,
 
-    -- * Stream Synchronization
+    -- * Stream & cuBLAS FFI Interop
     syncPlan,
+    withPlanStream,
+    withPlanCuBLAS,
   )
 where
 
 import Control.Concurrent.MVar
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when, zipWithM)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
@@ -176,6 +180,54 @@ instance (TensorScalar e) => MutableRepr D e where
   freeImm :: Tensor D sh e -> IO ()
   freeImm (TDevice _ _ buf) = freeDeviceBuf buf
 
+  unsafeSliceMutLinear ::
+    forall sh shOut.
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor (Mut D) sh e ->
+    IO (Tensor (Mut D) shOut e)
+  unsafeSliceMutLinear outDims elemOff elemLen (TMDevice _ rt buf) = do
+    let dimsU = checkValidDeviceDims @shOut "Data.Tensor.Compiler.CUDA.sliceMut" outDims
+        elemBytes = dtypeBytes (dtypeOf @e)
+    subBuf <- sliceDeviceBuf "Data.Tensor.Compiler.CUDA.sliceMut" buf elemOff elemLen elemBytes
+    return (TMDevice dimsU rt subBuf)
+
+  unsafeSliceImmLinear ::
+    forall sh shOut.
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor D sh e ->
+    IO (Tensor D shOut e)
+  unsafeSliceImmLinear outDims elemOff elemLen (TDevice _ rt buf) = do
+    let dimsU = checkValidDeviceDims @shOut "Data.Tensor.Compiler.CUDA.sliceContig" outDims
+        elemBytes = dtypeBytes (dtypeOf @e)
+    subBuf <- sliceDeviceBuf "Data.Tensor.Compiler.CUDA.sliceContig" buf elemOff elemLen elemBytes
+    return (TDevice dimsU rt subBuf)
+
+  copyToMut :: forall sh. (TensorShape sh) => Tensor D sh e -> Tensor (Mut D) sh e -> IO ()
+  copyToMut (TDevice srcDimsU rt srcBuf) (TMDevice dstDimsU _ dstBuf) = do
+    unless (srcDimsU == dstDimsU) $
+      error $
+        "Data.Tensor.Compiler.CUDA.copyToMut: shape mismatch (src="
+          ++ show (U.toList srcDimsU)
+          ++ ", dst="
+          ++ show (U.toList dstDimsU)
+          ++ ")"
+    assertDeviceBufAlive "Data.Tensor.Compiler.CUDA.copyToMut.src" srcBuf
+    assertDeviceBufAlive "Data.Tensor.Compiler.CUDA.copyToMut.dst" dstBuf
+    when (dbBytes srcBuf > 0) $
+      withDeviceBuf "Data.Tensor.Compiler.CUDA.copyToMut.src" srcBuf $ \srcPtr ->
+        withDeviceBuf "Data.Tensor.Compiler.CUDA.copyToMut.dst" dstBuf $ \dstPtr -> do
+          unless (not (rangesOverlap srcPtr (dbBytes srcBuf) dstPtr (dbBytes dstBuf)) || srcPtr == dstPtr) $
+            error "Data.Tensor.Compiler.CUDA.copyToMut: overlapping device slices are disallowed"
+          when (srcPtr /= dstPtr) $ do
+            rc <- rtMemcpyD2D rt dstPtr srcPtr (fromIntegral (dbBytes srcBuf))
+            checkCUDA rt "copyToMut.D2D" rc
+
 instance TensorTree (Tensor D sh e) where
   type AsTree (Tensor D sh e) = Tensor D sh e
   toTree = id
@@ -192,6 +244,7 @@ instance TensorTreeRepr (Mut D)
 
 someDeviceTensorBuf :: SomeTensor D e -> DeviceBuf
 someDeviceTensorBuf (SomeTensor (TDevice _ _ buf)) = buf
+someDeviceTensorBuf (SomeTypedTensor (TDevice _ _ buf)) = buf
 
 someMutDeviceTensorBuf :: SomeMutTensor D e -> DeviceBuf
 someMutDeviceTensorBuf (SomeMutTensor (TMDevice _ _ buf)) = buf
@@ -321,6 +374,43 @@ freeDeviceRecord ::
   IO ()
 freeDeviceRecord = freeTree . toTree
 
+-- | Pass the raw GPU device virtual address (@void*@, including any zero-copy slice byte offset)
+-- of an immutable 'Tensor D' to an external FFI action while keeping the backing buffer alive.
+{-# INLINE unsafeWithDeviceTensor #-}
+unsafeWithDeviceTensor :: Tensor D sh e -> (Ptr () -> IO a) -> IO a
+unsafeWithDeviceTensor (TDevice _ _ buf) =
+  withDeviceBuf "Data.Tensor.Compiler.CUDA.unsafeWithDeviceTensor" buf
+
+-- | Pass the raw GPU device virtual address (@void*@, including any zero-copy slice byte offset)
+-- of a mutable @Tensor (Mut D)@ to an external FFI action while keeping the backing buffer alive.
+{-# INLINE unsafeWithMutDeviceTensor #-}
+unsafeWithMutDeviceTensor :: Tensor (Mut D) sh e -> (Ptr () -> IO a) -> IO a
+unsafeWithMutDeviceTensor (TMDevice _ _ buf) =
+  withDeviceBuf "Data.Tensor.Compiler.CUDA.unsafeWithMutDeviceTensor" buf
+
+-- | Execute an external CUDA FFI action on a compiled @Plan CUDA@'s exclusive @cudaStream_t@
+-- while holding the plan's execution lock.
+withPlanStream :: Plan CUDA ins out e -> (Ptr () -> IO a) -> IO a
+withPlanStream plan act =
+  let cbs = planBackendState plan
+      rt = cbsRuntime cbs
+   in withMVar (cbsState cbs) $ \execSt ->
+        withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+          streamPtr <- rtCtxStream rt ctxPtr
+          act streamPtr
+
+-- | Execute an external cuBLAS / CUDA FFI action with @(cublasHandle_t, cudaStream_t)@
+-- on a compiled @Plan CUDA@ while holding the plan's execution lock.
+withPlanCuBLAS :: Plan CUDA ins out e -> (Ptr () -> Ptr () -> IO a) -> IO a
+withPlanCuBLAS plan act =
+  let cbs = planBackendState plan
+      rt = cbsRuntime cbs
+   in withMVar (cbsState cbs) $ \execSt ->
+        withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
+          handlePtr <- rtCtxHandle rt ctxPtr
+          streamPtr <- rtCtxStream rt ctxPtr
+          act handlePtr streamPtr
+
 -- ============================================================================
 -- CUDA Code Generation Facade
 -- ============================================================================
@@ -338,7 +428,7 @@ emitCUDAGraph = emitCUDAGraphWith defaultConfig
 -- Backend CUDA Instance
 -- ============================================================================
 
-type GraphCacheKey = ([Int], Word64, [Word64], [Word64])
+type GraphCacheKey = ([Int], Word64, [(Word64, Int)], [(Word64, Int)])
 
 data GraphCacheEntry
   = GraphWarming
@@ -361,9 +451,10 @@ isComputeNode n = case nodeOp n of
   (OpInput _; OpConst _) -> False
   _ -> not (sdIsZero (nodeSize n))
 
-allocExecState :: CompileConfig -> CUDARuntime -> Graph -> MemoryPlan -> [Int] -> Int -> IO CUDAExecState
-allocExecState cfg rt g mp outSzs elemBytes = do
+allocExecState :: CompileConfig -> CUDARuntime -> Graph -> MemoryPlan -> [Int] -> IO CUDAExecState
+allocExecState cfg rt g mp outSzs = do
   let hints = graphHintMap cfg g
+      outElemBytesList = [dtypeBytes (nodeDType n) | n <- findOutputNodes g]
   ctxFp <- alloca $ \pCtx -> do
     rc <- rtCtxCreate rt pCtx
     checkCUDA rt "allocExecState.ctxCreate" rc
@@ -371,10 +462,11 @@ allocExecState cfg rt g mp outSzs elemBytes = do
     newForeignPtr (rtCtxDestroyFinalizer rt) ctxPtr
   inPairs <- forM (IM.toList (gInputShapes g)) $ \(slot, dims) -> do
     let szHint = product (map (evalSymDimHint hints defaultDimHint) dims)
-    buf <- allocDeviceBuf rt szHint elemBytes
+        slotEb = dtypeBytes (gInputDTypes g IM.! slot)
+    buf <- allocDeviceBuf rt szHint slotEb
     return (slot, buf)
-  scratches <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) (mpSlotSizes mp)
-  outBufs <- mapM (\sz -> allocDeviceBuf rt sz elemBytes) outSzs
+  scratches <- mapM (\bSz -> allocDeviceBuf rt bSz 1) (mpSlotBytes mp)
+  outBufs <- zipWithM (\sz eb -> allocDeviceBuf rt sz eb) outSzs outElemBytesList
   inRef <- newIORef (IM.fromList inPairs)
   scRef <- newIORef scratches
   outRef <- newIORef outBufs
@@ -405,11 +497,11 @@ ensureDeviceBuf rt ctxPtr elemBytes reqElems curBuf
       freeDeviceBuf curBuf
       return (newBuf, True)
 
-ensureScratchArena :: CUDARuntime -> CUDAExecState -> Int -> [Int] -> IO [DeviceBuf]
-ensureScratchArena rt execSt elemBytes reqSzs =
+ensureScratchArena :: CUDARuntime -> CUDAExecState -> [Int] -> IO [DeviceBuf]
+ensureScratchArena rt execSt reqByteSzs =
   withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
     curBufs <- readIORef (cesScratchBufs execSt)
-    pairs <- forM (zip reqSzs curBufs) $ \(req, b) -> ensureDeviceBuf rt ctxPtr elemBytes req b
+    pairs <- forM (zip reqByteSzs curBufs) $ \(reqBytes, b) -> ensureDeviceBuf rt ctxPtr 1 reqBytes b
     let newBufs = map fst pairs
     when (any snd pairs) $ do
       writeIORef (cesScratchBufs execSt) newBufs
@@ -417,33 +509,35 @@ ensureScratchArena rt execSt elemBytes reqSzs =
       writeIORef (cesScratchGen execSt) (gen0 + 1)
     return newBufs
 
-ensureOutputStaging :: CUDARuntime -> CUDAExecState -> Int -> [Int] -> IO [DeviceBuf]
-ensureOutputStaging rt execSt elemBytes reqSzs =
+ensureOutputStaging :: CUDARuntime -> CUDAExecState -> [(Int, Int)] -> IO [DeviceBuf]
+ensureOutputStaging rt execSt reqSzEbs =
   withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
     curBufs <- readIORef (cesOutputBufs execSt)
-    pairs <- forM (zip reqSzs curBufs) $ \(req, b) -> ensureDeviceBuf rt ctxPtr elemBytes req b
+    pairs <- forM (zip reqSzEbs curBufs) $ \((req, eb), b) -> ensureDeviceBuf rt ctxPtr eb req b
     let newBufs = map fst pairs
     when (any snd pairs) (writeIORef (cesOutputBufs execSt) newBufs)
     return newBufs
 
-ensureInputStaging :: CUDARuntime -> CUDAExecState -> Int -> [(Int, Int)] -> IO (IM.IntMap DeviceBuf)
-ensureInputStaging rt execSt elemBytes slotReqSzs =
+ensureInputStaging :: CUDARuntime -> CUDAExecState -> [(Int, Int, Int)] -> IO (IM.IntMap DeviceBuf)
+ensureInputStaging rt execSt slotReqSzEbs =
   withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
     curMap <- readIORef (cesInputBufs execSt)
-    let step (mpAcc, grewAcc) (slot, req) =
+    let step (mpAcc, grewAcc) (slot, req, eb) =
           case IM.lookup slot mpAcc of
             Just curBuf -> do
-              (b', g) <- ensureDeviceBuf rt ctxPtr elemBytes req curBuf
+              (b', g) <- ensureDeviceBuf rt ctxPtr eb req curBuf
               return (IM.insert slot b' mpAcc, grewAcc || g)
             Nothing -> do
-              b' <- allocDeviceBuf rt req elemBytes
+              b' <- allocDeviceBuf rt req eb
               return (IM.insert slot b' mpAcc, True)
-    (newMap, grew) <- foldl' (\ioAcc item -> ioAcc >>= (`step` item)) (return (curMap, False)) slotReqSzs
+    (newMap, grew) <- foldl' (\ioAcc item -> ioAcc >>= (`step` item)) (return (curMap, False)) slotReqSzEbs
     when grew (writeIORef (cesInputBufs execSt) newMap)
     return newMap
 
 uploadConstVec :: CUDARuntime -> ConstVec -> IO DeviceBuf
 uploadConstVec rt cv = case cv of
+  ConstF16 v -> uploadVec (dtypeBytes F16) v
+  ConstBF16 v -> uploadVec (dtypeBytes BF16) v
   ConstF32 v -> uploadVec (dtypeBytes F32) v
   ConstF64 v -> uploadVec (dtypeBytes F64) v
   ConstI64 v -> uploadVec (dtypeBytes I64) v
@@ -467,8 +561,7 @@ instance Backend CUDA where
       cbsRuntime :: !CUDARuntime,
       cbsConfig :: !CompileConfig,
       cbsState :: !(MVar CUDAExecState),
-      cbsConstBufs :: ![DeviceBuf],
-      cbsElemBytes :: !Int
+      cbsConstBufs :: ![DeviceBuf]
     }
 
   backendCostModel = cudaCostModel
@@ -488,11 +581,10 @@ instance Backend CUDA where
   backendBuildState compileCfg optG mp outSzs = do
     jitCfg <- loadCUDAJitConfig compileCfg
     let srcCu = emitCUDAGraphWith compileCfg optG mp
-        elemBytes = dtypeBytes (dtypeOf @e)
     rt <- loadCUDARuntime
     (entryPtr, entryFn) <- compileAndLoadCUDAWithPtr jitCfg srcCu
     constBufs <- mapM (uploadConstVec rt) (gConsts optG)
-    execSt <- allocExecState compileCfg rt optG mp outSzs elemBytes
+    execSt <- allocExecState compileCfg rt optG mp outSzs
     stVar <- newMVar execSt
     return
       ( srcCu,
@@ -502,13 +594,12 @@ instance Backend CUDA where
             cbsRuntime = rt,
             cbsConfig = compileCfg,
             cbsState = stVar,
-            cbsConstBufs = constBufs,
-            cbsElemBytes = elemBytes
+            cbsConstBufs = constBufs
           }
       )
 
   backendCloneState g mp outSzs st = do
-    execSt <- allocExecState (cbsConfig st) (cbsRuntime st) g mp outSzs (cbsElemBytes st)
+    execSt <- allocExecState (cbsConfig st) (cbsRuntime st) g mp outSzs
     stVar <- newMVar execSt
     return st {cbsState = stVar}
 
@@ -519,12 +610,16 @@ instance Backend CUDA where
 
   backendRunHostIntoPtrs g mp outShapeExprs cbs explicitDims inputs outPtrs = do
     let rt = cbsRuntime cbs
-        elemBytes = cbsElemBytes cbs
     (dimEnv, dimValues) <- resolveHostInputs "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs" g explicitDims inputs
     let outSzs = [product (map (evalSymDim dimEnv) sds) | sds <- outShapeExprs]
-        reqScratchSzs = evalMemoryPlanSlots dimEnv mp
-        slotReqSzs = [(slot, product (map (evalSymDim dimEnv) sds)) | (slot, sds) <- IM.toList (gInputShapes g)]
-        outBytesList = map (* elemBytes) outSzs
+        outElemBytesList = [dtypeBytes (nodeDType n) | n <- findOutputNodes g]
+        reqScratchBytes = evalMemoryPlanSlotBytes dimEnv mp
+        slotReqSzEbs =
+          [ (slot, product (map (evalSymDim dimEnv) sds), dtypeBytes (gInputDTypes g IM.! slot))
+          | (slot, sds) <- IM.toList (gInputShapes g)
+          ]
+        outSzEbs = zip outSzs outElemBytesList
+        outBytesList = zipWith (*) outSzs outElemBytesList
         outRaws = map castPtr outPtrs
     unless (length outPtrs == length outSzs) $
       error $
@@ -534,13 +629,13 @@ instance Backend CUDA where
           ++ show (length outPtrs)
           ++ ")"
     withMVar (cbsState cbs) $ \execSt -> do
-      inBufMap <- ensureInputStaging rt execSt elemBytes slotReqSzs
-      scratchBufs <- ensureScratchArena rt execSt elemBytes reqScratchSzs
-      outStagingBufs <- ensureOutputStaging rt execSt elemBytes outSzs
+      inBufMap <- ensureInputStaging rt execSt slotReqSzEbs
+      scratchBufs <- ensureScratchArena rt execSt reqScratchBytes
+      outStagingBufs <- ensureOutputStaging rt execSt outSzEbs
       withInputPtrs inputs $ \hostInPtrs -> do
         forM_ (zip3 [0 :: Int ..] outRaws outBytesList) $ \(outIdx, outRaw, outBytes) -> do
           forM_ (zip [0 :: Int ..] (zip hostInPtrs inputs)) $ \(slot, (inPtr, inp)) ->
-            let inBytes = someTensorActualSize inp * elemBytes
+            let inBytes = someTensorActualSize inp * someTensorElemBytes inp
              in when (rangesOverlap outRaw outBytes inPtr inBytes) $
                   error $
                     "Data.Tensor.Compiler.CUDA.runHostNIntoPtrs: output buffer "
@@ -559,8 +654,8 @@ instance Backend CUDA where
         withForeignPtr (cesCtx execSt) $ \ctxPtr -> do
           streamPtr <- rtCtxStream rt ctxPtr
           withSlotDevicePtrs "CUDAPlan.inputs" (gNumInputs g) inBufMap $ \inDevPtrs -> do
-            forM_ slotReqSzs $ \(slot, reqElems) -> do
-              let nBytes = reqElems * elemBytes
+            forM_ slotReqSzEbs $ \(slot, reqElems, slotEb) -> do
+              let nBytes = reqElems * slotEb
               when (nBytes > 0) $ do
                 rc <- rtMemcpyH2DAsync rt (inDevPtrs !! slot) (hostInPtrs !! slot) (fromIntegral nBytes) streamPtr
                 checkCUDA rt "runHostNIntoPtrs.H2D" rc
@@ -615,22 +710,36 @@ resolveDeviceInputs caller g explicitDims inputs = do
         | slot <- IM.keys (gInputShapes g)
         ]
       (dimEnv, dimValues) = unifyGraphInputs caller g explicitDims slotShapes
-  forM_ slotShapes $ \(slot, declDims) ->
+  forM_ slotShapes $ \(slot, declDims) -> do
     let inp = inputs !! slot
+        buf = someDeviceTensorBuf inp
         declSz = product declDims
-        actualSz = dbElemCount (someDeviceTensorBuf inp)
-     in unless (actualSz == declSz) $
-          error $
-            caller
-              ++ ": input slot "
-              ++ show slot
-              ++ " device buffer size mismatch (declared shape "
-              ++ show declDims
-              ++ " ["
-              ++ show declSz
-              ++ " elems], got actual="
-              ++ show actualSz
-              ++ ")"
+        actualSz = dbElemCount buf
+        expectedEb = dtypeBytes (gInputDTypes g IM.! slot)
+    unless (actualSz == declSz) $
+      error $
+        caller
+          ++ ": input slot "
+          ++ show slot
+          ++ " device buffer size mismatch (declared shape "
+          ++ show declDims
+          ++ " ["
+          ++ show declSz
+          ++ " elems], got actual="
+          ++ show actualSz
+          ++ ")"
+    unless (declSz == 0 || dbBytes buf == declSz * expectedEb) $
+      error $
+        caller
+          ++ ": input slot "
+          ++ show slot
+          ++ " device buffer byte-width mismatch (expected "
+          ++ show (declSz * expectedEb)
+          ++ " bytes for "
+          ++ show (gInputDTypes g IM.! slot)
+          ++ ", got "
+          ++ show (dbBytes buf)
+          ++ " bytes)"
   return (dimEnv, dimValues)
 
 launchWithDevicePtrs ::
@@ -738,7 +847,7 @@ runDeviceNIntoBufsWithSync doSync plan explicitDims inputs outBufs = do
       rt = cbsRuntime cbs
   (dimEnv, dimValues) <- resolveDeviceInputs "Data.Tensor.Compiler.CUDA.runInto" g explicitDims inputs
   let expectedSzs = [product (map (evalSymDim dimEnv) sds) | sds <- planOutputShapes plan]
-      reqScratchSzs = evalMemoryPlanSlots dimEnv mp
+      reqScratchBytes = evalMemoryPlanSlotBytes dimEnv mp
   unless (length outBufs == length expectedSzs) $
     error $
       "Data.Tensor.Compiler.CUDA.runInto: output buffer count mismatch (expected "
@@ -758,7 +867,7 @@ runDeviceNIntoBufsWithSync doSync plan explicitDims inputs outBufs = do
           ++ ")"
   let inBufs = map someDeviceTensorBuf inputs
   withMVar (cbsState cbs) $ \execSt -> do
-    scratchBufs <- ensureScratchArena rt execSt (cbsElemBytes cbs) reqScratchSzs
+    scratchBufs <- ensureScratchArena rt execSt reqScratchBytes
     scratchGen <- readIORef (cesScratchGen execSt)
     withDeviceBufList "Data.Tensor.Compiler.CUDA.runInto.input" inBufs $ \inDevPtrs ->
       withDeviceBufList "Data.Tensor.Compiler.CUDA.runInto.output" outBufs $ \outDevPtrs -> do
@@ -779,5 +888,6 @@ runDeviceNIntoBufsWithSync doSync plan explicitDims inputs outBufs = do
                   ++ " aliases output Tensor (Mut D) "
                   ++ show otherIdx
                   ++ " (aliasing between distinct outputs is disallowed)"
-        let key = (dimValues, scratchGen, map dbId inBufs, map dbId outBufs)
+        let bufKey b = (dbId b, dbByteOffset b)
+            key = (dimValues, scratchGen, map bufKey inBufs, map bufKey outBufs)
         launchDeviceWithGraphCache cbs execSt key dimValues scratchBufs inDevPtrs outDevPtrs doSync

@@ -103,6 +103,11 @@ opSelfCost hints cm dims op =
            in cmLaunchOverhead cm
                 + (iterSz * nReads + sz) * cmMemoryElemWeight cm
                 + iterSz * (scCost + 1.0) * cmScalarCostWeight cm
+        OpArgExtremum _ _ rlen ->
+          let iterSz = sz * est rlen
+           in cmLaunchOverhead cm
+                + (iterSz + sz) * cmMemoryElemWeight cm
+                + iterSz * cmScalarCostWeight cm
         OpContract cs ->
           let b = est (ctBatch cs)
               m = est (ctM cs)
@@ -124,6 +129,11 @@ opSelfCost hints cm dims op =
               pieceElems = covered
            in cmLaunchOverhead cm
                 + (bgWrite + 2.0 * pieceElems) * cmMemoryElemWeight cm
+        OpGather _ ->
+          cmLaunchOverhead cm + 3.0 * sz * cmMemoryElemWeight cm
+        OpScatterAdd gs ->
+          let srcElems = est (gsInner gs * gsIdxLen gs * gsOuter gs)
+           in cmLaunchOverhead cm + (sz + 3.0 * srcElems) * cmMemoryElemWeight cm
 
 -- | True DAG cost of a 'Graph' (every unique node counted once).
 graphDagCost :: CostModel -> Graph -> Double
@@ -140,13 +150,15 @@ graphDagCostWith hints cm g =
 type EClassId = Int
 
 data ENode = ENode
-  { enDims :: ![SymDim],
+  { enDType :: !DType,
+    enDims :: ![SymDim],
     enOp :: !NodeOp
   }
   deriving (Eq, Ord, Show)
 
 data EClass = EClass
   { ecId :: !EClassId,
+    ecDType :: !DType,
     ecDims :: ![SymDim],
     ecNodes :: ![ENode],
     ecParents :: ![(ENode, EClassId)]
@@ -154,8 +166,7 @@ data EClass = EClass
   deriving (Show)
 
 data EGraph = EGraph
-  { egDType :: !DType,
-    egNextClass :: !EClassId,
+  { egNextClass :: !EClassId,
     egUF :: !(IntMap EClassId),
     egClasses :: !(IntMap EClass),
     egHashcons :: !(Map ENode EClassId),
@@ -163,11 +174,10 @@ data EGraph = EGraph
     egNodeCount :: !Int
   }
 
-emptyEGraph :: DType -> EGraph
-emptyEGraph dt =
+emptyEGraph :: EGraph
+emptyEGraph =
   EGraph
-    { egDType = dt,
-      egNextClass = 0,
+    { egNextClass = 0,
       egUF = IM.empty,
       egClasses = IM.empty,
       egHashcons = Map.empty,
@@ -184,7 +194,7 @@ egFind eg = go
       _ -> cid
 
 canonENode :: EGraph -> ENode -> ENode
-canonENode eg (ENode dims op) = ENode dims (remapNodeInputs (egFind eg) op)
+canonENode eg (ENode dt dims op) = ENode dt dims (remapNodeInputs (egFind eg) op)
 
 egAdd :: ENode -> EGraph -> (EClassId, EGraph)
 egAdd rawNode eg =
@@ -196,6 +206,7 @@ egAdd rawNode eg =
               ec =
                 EClass
                   { ecId = cid,
+                    ecDType = enDType node,
                     ecDims = enDims node,
                     ecNodes = [node],
                     ecParents = []
@@ -333,16 +344,17 @@ ruleContractAssocRight =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            let dt = egDType eg
+            let dt = ecDType ec
              in [ applyAssoc dt dimsOut csInner csOuter
-                | ENode dimsOut (OpContract csOuter) <- ecNodes ec,
+                | ENode _ dimsOut (OpContract csOuter) <- ecNodes ec,
                   Nothing <- [ctC csOuter],
                   let b = ctBatch csOuter
                       m = ctM csOuter
                       k = ctK csOuter,
                   isIdentityLayout (b * m * k) (vrLayout (ctA csOuter)),
                   Just aClass <- [IM.lookup (egFind eg (vrNode (ctA csOuter))) (egClasses eg)],
-                  ENode _ (OpContract csInner) <- ecNodes aClass,
+                  ecDType aClass == dt,
+                  ENode _ _ (OpContract csInner) <- ecNodes aClass,
                   Nothing <- [ctC csInner],
                   ctBatch csInner == b,
                   ctM csInner == m,
@@ -374,7 +386,7 @@ ruleContractAssocRight =
                 ctBeta = litZero dt,
                 ctC = Nothing
               }
-          (bcId, eg1) = egAdd (ENode dimsBC (OpContract bcSpec)) eg0
+          (bcId, eg1) = egAdd (ENode dt dimsBC (OpContract bcSpec)) eg0
           outerSpec =
             ContractSpec
               { ctA = ctA csInner,
@@ -387,8 +399,8 @@ ruleContractAssocRight =
                 ctBeta = litZero dt,
                 ctC = Nothing
               }
-          (newOutId, eg2) = egAdd (ENode dimsOut (OpContract outerSpec)) eg1
-          (origOutId, eg3) = egAdd (ENode dimsOut (OpContract csOuter)) eg2
+          (newOutId, eg2) = egAdd (ENode dt dimsOut (OpContract outerSpec)) eg1
+          (origOutId, eg3) = egAdd (ENode dt dimsOut (OpContract csOuter)) eg2
        in snd (egUnion origOutId newOutId eg3)
 
 -- | @A * (B * C) -> (A * B) * C@ (symmetric matrix chain reassociation).
@@ -401,16 +413,17 @@ ruleContractAssocLeft =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            let dt = egDType eg
+            let dt = ecDType ec
              in [ applyAssoc dt dimsOut csOuter csInner
-                | ENode dimsOut (OpContract csOuter) <- ecNodes ec,
+                | ENode _ dimsOut (OpContract csOuter) <- ecNodes ec,
                   Nothing <- [ctC csOuter],
                   let b = ctBatch csOuter
                       p = ctK csOuter
                       n = ctN csOuter,
                   isIdentityLayout (b * p * n) (vrLayout (ctB csOuter)),
                   Just bClass <- [IM.lookup (egFind eg (vrNode (ctB csOuter))) (egClasses eg)],
-                  ENode _ (OpContract csInner) <- ecNodes bClass,
+                  ecDType bClass == dt,
+                  ENode _ _ (OpContract csInner) <- ecNodes bClass,
                   Nothing <- [ctC csInner],
                   ctBatch csInner == b,
                   ctM csInner == p,
@@ -442,7 +455,7 @@ ruleContractAssocLeft =
                 ctBeta = litZero dt,
                 ctC = Nothing
               }
-          (abId, eg1) = egAdd (ENode dimsAB (OpContract abSpec)) eg0
+          (abId, eg1) = egAdd (ENode dt dimsAB (OpContract abSpec)) eg0
           outerSpec =
             ContractSpec
               { ctA = ViewRef abId (idLayout dimsAB),
@@ -455,8 +468,8 @@ ruleContractAssocLeft =
                 ctBeta = litZero dt,
                 ctC = Nothing
               }
-          (newOutId, eg2) = egAdd (ENode dimsOut (OpContract outerSpec)) eg1
-          (origOutId, eg3) = egAdd (ENode dimsOut (OpContract csOuter)) eg2
+          (newOutId, eg2) = egAdd (ENode dt dimsOut (OpContract outerSpec)) eg1
+          (origOutId, eg3) = egAdd (ENode dt dimsOut (OpContract csOuter)) eg2
        in snd (egUnion origOutId newOutId eg3)
 
 matchAddSub :: ScalarBlock -> Maybe Bool
@@ -475,38 +488,41 @@ ruleContractDistLeft =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            [ applyFactor cid dimsOut isAdd cs1 cs2
-            | ENode dimsOut (OpMapReduce [ViewRef lId lLay, ViewRef rId rLay] blk Nothing) <- ecNodes ec,
-              let sz = product dimsOut,
-              isIdentityLayout sz lLay,
-              isIdentityLayout sz rLay,
-              Just isAdd <- [matchAddSub blk],
-              Just cL <- [IM.lookup (egFind eg lId) (egClasses eg)],
-              Just cR <- [IM.lookup (egFind eg rId) (egClasses eg)],
-              ENode _ (OpContract cs1) <- ecNodes cL,
-              ENode _ (OpContract cs2) <- ecNodes cR,
-              Nothing <- [ctC cs1],
-              Nothing <- [ctC cs2],
-              ctBatch cs1 == ctBatch cs2,
-              ctM cs1 == ctM cs2,
-              ctK cs1 == ctK cs2,
-              ctN cs1 == ctN cs2,
-              ctA cs1 == ctA cs2,
-              ctAlpha cs1 == ctAlpha cs2,
-              sdIsPos (ctK cs1)
-            ]
+            let dt = ecDType ec
+             in [ applyFactor dt cid dimsOut isAdd cs1 cs2
+                | ENode _ dimsOut (OpMapReduce [ViewRef lId lLay, ViewRef rId rLay] blk Nothing) <- ecNodes ec,
+                  let sz = product dimsOut,
+                  isIdentityLayout sz lLay,
+                  isIdentityLayout sz rLay,
+                  Just isAdd <- [matchAddSub blk],
+                  Just cL <- [IM.lookup (egFind eg lId) (egClasses eg)],
+                  Just cR <- [IM.lookup (egFind eg rId) (egClasses eg)],
+                  ecDType cL == dt,
+                  ecDType cR == dt,
+                  ENode _ _ (OpContract cs1) <- ecNodes cL,
+                  ENode _ _ (OpContract cs2) <- ecNodes cR,
+                  Nothing <- [ctC cs1],
+                  Nothing <- [ctC cs2],
+                  ctBatch cs1 == ctBatch cs2,
+                  ctM cs1 == ctM cs2,
+                  ctK cs1 == ctK cs2,
+                  ctN cs1 == ctN cs2,
+                  ctA cs1 == ctA cs2,
+                  ctAlpha cs1 == ctAlpha cs2,
+                  sdIsPos (ctK cs1)
+                ]
     }
   where
-    applyFactor targetCid dimsOut isAdd cs1 cs2 eg0 =
+    applyFactor dt targetCid dimsOut isAdd cs1 cs2 eg0 =
       let b = ctBatch cs1
           k = ctK cs1
           n = ctN cs1
           dimsB = if sdIsOne b then [k, n] else [k, n, b]
           combOp = if isAdd then SAdd (SArg 0) (SArg 1) else SSub (SArg 0) (SArg 1)
           (sumBId, eg1) =
-            egAdd (ENode dimsB (OpMapReduce [ctB cs1, ctB cs2] (scalarBlock combOp) Nothing)) eg0
+            egAdd (ENode dt dimsB (OpMapReduce [ctB cs1, ctB cs2] (scalarBlock combOp) Nothing)) eg0
           factored = cs1 {ctB = ViewRef sumBId (idLayout dimsB)}
-          (newId, eg2) = egAdd (ENode dimsOut (OpContract factored)) eg1
+          (newId, eg2) = egAdd (ENode dt dimsOut (OpContract factored)) eg1
        in snd (egUnion targetCid newId eg2)
 
 -- | @(A * C) ± (B * C) -> (A ± B) * C@ (symmetric horizontal GEMM factoring).
@@ -519,38 +535,41 @@ ruleContractDistRight =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            [ applyFactor cid dimsOut isAdd cs1 cs2
-            | ENode dimsOut (OpMapReduce [ViewRef lId lLay, ViewRef rId rLay] blk Nothing) <- ecNodes ec,
-              let sz = product dimsOut,
-              isIdentityLayout sz lLay,
-              isIdentityLayout sz rLay,
-              Just isAdd <- [matchAddSub blk],
-              Just cL <- [IM.lookup (egFind eg lId) (egClasses eg)],
-              Just cR <- [IM.lookup (egFind eg rId) (egClasses eg)],
-              ENode _ (OpContract cs1) <- ecNodes cL,
-              ENode _ (OpContract cs2) <- ecNodes cR,
-              Nothing <- [ctC cs1],
-              Nothing <- [ctC cs2],
-              ctBatch cs1 == ctBatch cs2,
-              ctM cs1 == ctM cs2,
-              ctK cs1 == ctK cs2,
-              ctN cs1 == ctN cs2,
-              ctB cs1 == ctB cs2,
-              ctAlpha cs1 == ctAlpha cs2,
-              sdIsPos (ctK cs1)
-            ]
+            let dt = ecDType ec
+             in [ applyFactor dt cid dimsOut isAdd cs1 cs2
+                | ENode _ dimsOut (OpMapReduce [ViewRef lId lLay, ViewRef rId rLay] blk Nothing) <- ecNodes ec,
+                  let sz = product dimsOut,
+                  isIdentityLayout sz lLay,
+                  isIdentityLayout sz rLay,
+                  Just isAdd <- [matchAddSub blk],
+                  Just cL <- [IM.lookup (egFind eg lId) (egClasses eg)],
+                  Just cR <- [IM.lookup (egFind eg rId) (egClasses eg)],
+                  ecDType cL == dt,
+                  ecDType cR == dt,
+                  ENode _ _ (OpContract cs1) <- ecNodes cL,
+                  ENode _ _ (OpContract cs2) <- ecNodes cR,
+                  Nothing <- [ctC cs1],
+                  Nothing <- [ctC cs2],
+                  ctBatch cs1 == ctBatch cs2,
+                  ctM cs1 == ctM cs2,
+                  ctK cs1 == ctK cs2,
+                  ctN cs1 == ctN cs2,
+                  ctB cs1 == ctB cs2,
+                  ctAlpha cs1 == ctAlpha cs2,
+                  sdIsPos (ctK cs1)
+                ]
     }
   where
-    applyFactor targetCid dimsOut isAdd cs1 cs2 eg0 =
+    applyFactor dt targetCid dimsOut isAdd cs1 cs2 eg0 =
       let b = ctBatch cs1
           m = ctM cs1
           k = ctK cs1
           dimsA = if sdIsOne b then [m, k] else [m, k, b]
           combOp = if isAdd then SAdd (SArg 0) (SArg 1) else SSub (SArg 0) (SArg 1)
           (sumAId, eg1) =
-            egAdd (ENode dimsA (OpMapReduce [ctA cs1, ctA cs2] (scalarBlock combOp) Nothing)) eg0
+            egAdd (ENode dt dimsA (OpMapReduce [ctA cs1, ctA cs2] (scalarBlock combOp) Nothing)) eg0
           factored = cs1 {ctA = ViewRef sumAId (idLayout dimsA)}
-          (newId, eg2) = egAdd (ENode dimsOut (OpContract factored)) eg1
+          (newId, eg2) = egAdd (ENode dt dimsOut (OpContract factored)) eg1
        in snd (egUnion targetCid newId eg2)
 
 matchPureScale :: DType -> ScalarBlock -> Maybe ScalarLit
@@ -572,17 +591,20 @@ ruleContractHoistScale =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            let dt = egDType eg
+            let dt = ecDType ec
                 fromLeft =
                   [ \eg0 ->
                       let cs' = cs {ctA = ViewRef aSrc compLay, ctAlpha = alpha'}
-                          (newId, eg1) = egAdd (ENode dimsOut (OpContract cs')) eg0
+                          (newId, eg1) = egAdd (ENode dt dimsOut (OpContract cs')) eg0
                        in snd (egUnion cid newId eg1)
-                  | ENode dimsOut (OpContract cs) <- ecNodes ec,
+                  | ENode _ dimsOut (OpContract cs) <- ecNodes ec,
                     Nothing <- [ctC cs],
                     sdIsPos (ctK cs),
                     Just aClass <- [IM.lookup (egFind eg (vrNode (ctA cs))) (egClasses eg)],
-                    ENode _ (OpMapReduce [ViewRef aSrc aSrcLay] blk Nothing) <- ecNodes aClass,
+                    ecDType aClass == dt,
+                    ENode _ _ (OpMapReduce [ViewRef aSrc aSrcLay] blk Nothing) <- ecNodes aClass,
+                    Just origC <- [IM.lookup (egFind eg aSrc) (egClasses eg)],
+                    ecDType origC == dt,
                     Just kLit <- [matchPureScale dt blk],
                     Just compLay <- [composeLayout aSrcLay (vrLayout (ctA cs))],
                     Just _ <- [matchBatchedMatrixLayout (ctM cs) (ctK cs) (ctBatch cs) compLay],
@@ -592,13 +614,16 @@ ruleContractHoistScale =
                 fromRight =
                   [ \eg0 ->
                       let cs' = cs {ctB = ViewRef bSrc compLay, ctAlpha = alpha'}
-                          (newId, eg1) = egAdd (ENode dimsOut (OpContract cs')) eg0
+                          (newId, eg1) = egAdd (ENode dt dimsOut (OpContract cs')) eg0
                        in snd (egUnion cid newId eg1)
-                  | ENode dimsOut (OpContract cs) <- ecNodes ec,
+                  | ENode _ dimsOut (OpContract cs) <- ecNodes ec,
                     Nothing <- [ctC cs],
                     sdIsPos (ctK cs),
                     Just bClass <- [IM.lookup (egFind eg (vrNode (ctB cs))) (egClasses eg)],
-                    ENode _ (OpMapReduce [ViewRef bSrc bSrcLay] blk Nothing) <- ecNodes bClass,
+                    ecDType bClass == dt,
+                    ENode _ _ (OpMapReduce [ViewRef bSrc bSrcLay] blk Nothing) <- ecNodes bClass,
+                    Just origC <- [IM.lookup (egFind eg bSrc) (egClasses eg)],
+                    ecDType origC == dt,
                     Just kLit <- [matchPureScale dt blk],
                     Just compLay <- [composeLayout bSrcLay (vrLayout (ctB cs))],
                     Just _ <- [matchBatchedMatrixLayout (ctK cs) (ctN cs) (ctBatch cs) compLay],
@@ -618,30 +643,32 @@ ruleContractTransposePush =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            [ \eg0 ->
-                let cs' =
-                      cs
-                        { ctA = ViewRef (vrNode (ctB cs)) bT,
-                          ctB = ViewRef (vrNode (ctA cs)) aT,
-                          ctM = ctN cs,
-                          ctN = ctM cs
-                        }
-                    (newId, eg1) = egAdd (ENode dimsOut (OpContract cs')) eg0
-                 in snd (egUnion cid newId eg1)
-            | ENode dimsOut (OpView (ViewRef mmId lay)) <- ecNodes ec,
-              Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
-              ENode _ (OpContract cs) <- ecNodes mmClass,
-              Nothing <- [ctC cs],
-              let b = ctBatch cs
-                  m = ctM cs
-                  k = ctK cs
-                  n = ctN cs,
-              normalizeLayout lay == batchedTransposeLayout m n b,
-              Just bT <- [composeLayout (vrLayout (ctB cs)) (batchedTransposeLayout k n b)],
-              Just aT <- [composeLayout (vrLayout (ctA cs)) (batchedTransposeLayout m k b)],
-              Just _ <- [matchBatchedMatrixLayout n k b bT],
-              Just _ <- [matchBatchedMatrixLayout k m b aT]
-            ]
+            let dt = ecDType ec
+             in [ \eg0 ->
+                    let cs' =
+                          cs
+                            { ctA = ViewRef (vrNode (ctB cs)) bT,
+                              ctB = ViewRef (vrNode (ctA cs)) aT,
+                              ctM = ctN cs,
+                              ctN = ctM cs
+                            }
+                        (newId, eg1) = egAdd (ENode dt dimsOut (OpContract cs')) eg0
+                     in snd (egUnion cid newId eg1)
+                | ENode _ dimsOut (OpView (ViewRef mmId lay)) <- ecNodes ec,
+                  Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
+                  ecDType mmClass == dt,
+                  ENode _ _ (OpContract cs) <- ecNodes mmClass,
+                  Nothing <- [ctC cs],
+                  let b = ctBatch cs
+                      m = ctM cs
+                      k = ctK cs
+                      n = ctN cs,
+                  normalizeLayout lay == batchedTransposeLayout m n b,
+                  Just bT <- [composeLayout (vrLayout (ctB cs)) (batchedTransposeLayout k n b)],
+                  Just aT <- [composeLayout (vrLayout (ctA cs)) (batchedTransposeLayout m k b)],
+                  Just _ <- [matchBatchedMatrixLayout n k b bT],
+                  Just _ <- [matchBatchedMatrixLayout k m b aT]
+                ]
     }
 
 -- | @sum(c * X) -> c * sum(X)@: enables sharing @sum(X)@ and reduces @N@ multiplies to 1.
@@ -654,14 +681,16 @@ ruleReduceHoistScale =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            let dt = egDType eg
+            let dt = ecDType ec
              in [ \eg0 ->
                     let (sumId, eg1) =
-                          egAdd (ENode dimsOut (OpMapReduce [vr] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum rlen)))) eg0
+                          egAdd (ENode dt dimsOut (OpMapReduce [vr] (scalarBlock (SArg 0)) (Just (ReduceSpec RedSum rlen)))) eg0
                         scaledOp = OpMapReduce [ViewRef sumId (idLayout dimsOut)] (scalarBlock (SMul (SLit kLit) (SArg 0))) Nothing
-                        (newId, eg2) = egAdd (ENode dimsOut scaledOp) eg1
+                        (newId, eg2) = egAdd (ENode dt dimsOut scaledOp) eg1
                      in snd (egUnion cid newId eg2)
-                | ENode dimsOut (OpMapReduce [vr] blk (Just (ReduceSpec RedSum rlen))) <- ecNodes ec,
+                | ENode _ dimsOut (OpMapReduce [vr] blk (Just (ReduceSpec RedSum rlen))) <- ecNodes ec,
+                  Just srcC <- [IM.lookup (egFind eg (vrNode vr)) (egClasses eg)],
+                  ecDType srcC == dt,
                   sdGt rlen 1,
                   Just kLit <- [matchPureScale dt blk]
                 ]
@@ -679,33 +708,35 @@ ruleTraceProductToDot =
         case IM.lookup cid (egClasses eg) of
           Nothing -> []
           Just ec ->
-            [ \eg0 ->
-                let prodOp = SMul (SArg 0) (SArg 1)
-                    scOp =
-                      if isOneLit (ctAlpha cs)
-                        then prodOp
-                        else SMul (SLit (ctAlpha cs)) prodOp
-                    dotOp =
-                      OpMapReduce
-                        [ctA cs, ViewRef (vrNode (ctB cs)) bT]
-                        (scalarBlock scOp)
-                        (Just (ReduceSpec RedSum (n * k)))
-                    (newId, eg1) = egAdd (ENode dimsOut dotOp) eg0
-                 in snd (egUnion cid newId eg1)
-            | ENode dimsOut (OpMapReduce [ViewRef mmId diagLay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum n))) <- ecNodes ec,
-              null dimsOut,
-              sdGt n 1,
-              normalizeLayout diagLay == diagLayout n,
-              Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
-              ENode _ (OpContract cs) <- ecNodes mmClass,
-              Nothing <- [ctC cs],
-              sdIsOne (ctBatch cs),
-              ctM cs == n,
-              ctN cs == n,
-              let k = ctK cs,
-              sdIsPos k,
-              Just bT <- [composeLayout (vrLayout (ctB cs)) (transposeLayout k n)]
-            ]
+            let dt = ecDType ec
+             in [ \eg0 ->
+                    let prodOp = SMul (SArg 0) (SArg 1)
+                        scOp =
+                          if isOneLit (ctAlpha cs)
+                            then prodOp
+                            else SMul (SLit (ctAlpha cs)) prodOp
+                        dotOp =
+                          OpMapReduce
+                            [ctA cs, ViewRef (vrNode (ctB cs)) bT]
+                            (scalarBlock scOp)
+                            (Just (ReduceSpec RedSum (n * k)))
+                        (newId, eg1) = egAdd (ENode dt dimsOut dotOp) eg0
+                     in snd (egUnion cid newId eg1)
+                | ENode _ dimsOut (OpMapReduce [ViewRef mmId diagLay] (ScalarBlock [] (SArg 0)) (Just (ReduceSpec RedSum n))) <- ecNodes ec,
+                  null dimsOut,
+                  sdGt n 1,
+                  normalizeLayout diagLay == diagLayout n,
+                  Just mmClass <- [IM.lookup (egFind eg mmId) (egClasses eg)],
+                  ecDType mmClass == dt,
+                  ENode _ _ (OpContract cs) <- ecNodes mmClass,
+                  Nothing <- [ctC cs],
+                  sdIsOne (ctBatch cs),
+                  ctM cs == n,
+                  ctN cs == n,
+                  let k = ctK cs,
+                  sdIsPos k,
+                  Just bT <- [composeLayout (vrLayout (ctB cs)) (transposeLayout k n)]
+                ]
     }
 
 -- ============================================================================
@@ -719,11 +750,9 @@ saturateAndExtract mf cm g = saturateAndExtractWith (graphHintMap defaultConfig 
 
 saturateAndExtractWith :: IntMap Int -> MathFlags -> CostModel -> Graph -> (Graph, Int)
 saturateAndExtractWith hints mf cm g =
-  let dt = gDType g
-      activeRules = filter (\r -> rrGuard r mf dt) defaultRewriteRules
-      (eg0, nodeToClass) = loadGraphIntoEGraph g
+  let (eg0, nodeToClass) = loadGraphIntoEGraph g
       rootClasses = map (\oid -> egFind eg0 (nodeToClass IM.! oid)) (gOutputs g)
-      (egSat, appliedSteps) = saturate activeRules maxSaturationIters eg0 0
+      (egSat, appliedSteps) = saturate mf defaultRewriteRules maxSaturationIters eg0 0
    in if appliedSteps == 0
         then (g, 0)
         else
@@ -739,24 +768,25 @@ saturateAndExtractWith hints mf cm g =
 
 loadGraphIntoEGraph :: Graph -> (EGraph, IntMap EClassId)
 loadGraphIntoEGraph g =
-  foldl' step (emptyEGraph (gDType g), IM.empty) (gNodes g)
+  foldl' step (emptyEGraph, IM.empty) (gNodes g)
   where
     step (eg, idMap) n =
       let op' = remapNodeInputs (idMap IM.!) (nodeOp n)
-          (cid, eg') = egAdd (ENode (nodeDims n) op') eg
+          (cid, eg') = egAdd (ENode (nodeDType n) (nodeDims n) op') eg
        in (eg', IM.insert (nodeId n) cid idMap)
 
-saturate :: [RewriteRule] -> Int -> EGraph -> Int -> (EGraph, Int)
-saturate _ 0 eg acc = (eg, acc)
-saturate rules k eg acc
+saturate :: MathFlags -> [RewriteRule] -> Int -> EGraph -> Int -> (EGraph, Int)
+saturate _ _ 0 eg acc = (eg, acc)
+saturate mf rules k eg acc
   | egNodeCount eg >= maxEGraphNodes = (eg, acc)
   | otherwise =
-      let classIds = IM.keys (egClasses eg)
+      let classList = IM.toList (egClasses eg)
           actions =
             concat
               [ rrApply r eg cid
-              | r <- rules,
-                cid <- classIds
+              | (cid, ec) <- classList,
+                r <- rules,
+                rrGuard r mf (ecDType ec)
               ]
        in if null actions
             then (eg, acc)
@@ -771,7 +801,7 @@ saturate rules k eg acc
                   egRebuilt = egRebuild egApplied
                   changed = IM.size (egClasses egRebuilt) /= prevClasses || egNodeCount egRebuilt /= prevNodes
                in if changed
-                    then saturate rules (k - 1) egRebuilt (acc + 1)
+                    then saturate mf rules (k - 1) egRebuilt (acc + 1)
                     else (egRebuilt, acc)
 
 -- | Bottom-up fixed-point cost computation over the e-graph.
@@ -791,7 +821,7 @@ computeBestCosts hints cm eg = go (IM.size (egClasses eg) + 1) IM.empty
     relaxClass (best, chg) (cid, ec) =
       foldl' (relaxNode cid) (best, chg) (ecNodes ec)
 
-    relaxNode cid (best, chg) en@(ENode dims op) =
+    relaxNode cid (best, chg) en@(ENode _ dims op) =
       let deps = nub (map (egFind eg) (nodeInputs op))
        in case traverse (`IM.lookup` best) deps of
             Nothing -> (best, chg)
@@ -821,7 +851,7 @@ refineDagChoices hints cm eg roots initChoice = go (6 :: Int) initChoice (evalCh
           | otherwise ->
               foldl' (tryCandidate cid) (choice, bestCost, imp) (ecNodes ec)
 
-    tryCandidate cid (choice, bestCost, imp) cand@(ENode _ op) =
+    tryCandidate cid (choice, bestCost, imp) cand@(ENode _ _ op) =
       let deps = nub (map (egFind eg) (nodeInputs op))
        in if all (`IM.member` choice) deps && not (reachesTarget choice cid deps)
             then
@@ -841,7 +871,7 @@ refineDagChoices hints cm eg roots initChoice = go (6 :: Int) initChoice (evalCh
               let vis' = IS.insert cid vis
                in case IM.lookup cid choice of
                     Nothing -> vis'
-                    Just (_, ENode _ op) ->
+                    Just (_, ENode _ _ op) ->
                       foldl' (visit choice) vis' (nodeInputs op)
 
     reachesTarget choice target = goReach IS.empty
@@ -856,7 +886,7 @@ refineDagChoices hints cm eg roots initChoice = go (6 :: Int) initChoice (evalCh
                     then goReach vis cs
                     else case IM.lookup c choice of
                       Nothing -> goReach (IS.insert c vis) cs
-                      Just (_, ENode _ op) ->
+                      Just (_, ENode _ _ op) ->
                         goReach (IS.insert c vis) (nodeInputs op ++ cs)
 
     evalChoiceDagCost choice =
@@ -864,7 +894,7 @@ refineDagChoices hints cm eg roots initChoice = go (6 :: Int) initChoice (evalCh
        in IS.foldl'
             ( \acc cid ->
                 case IM.lookup cid choice of
-                  Just (_, ENode dims op) -> acc + opSelfCost hints cm dims op
+                  Just (_, ENode _ dims op) -> acc + opSelfCost hints cm dims op
                   Nothing -> acc
             )
             0.0
@@ -886,10 +916,10 @@ extractGraph origG eg bestMap rootClasses =
       case IM.lookup cid memo of
         Just existing -> (existing, st)
         Nothing ->
-          let (_, ENode dims op) = bestMap IM.! cid
+          let (_, ENode dt dims op) = bestMap IM.! cid
               deps = nub (map (egFind eg) (nodeInputs op))
               stAfterDeps = foldl' (\s d -> snd (extractClass d s)) st deps
               (nextId, nodesRev, memo1) = stAfterDeps
               op' = remapNodeInputs (\d -> memo1 IM.! egFind eg d) op
-              node = IRNode nextId dims (product dims) op'
+              node = IRNode nextId dt dims (product dims) op'
            in (nextId, (nextId + 1, node : nodesRev, IM.insert cid nextId memo1))

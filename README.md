@@ -2,9 +2,11 @@
 
 [![Haskell](https://img.shields.io/badge/language-Haskell-5e5086?logo=haskell&logoColor=white)](https://www.haskell.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Backends](https://img.shields.io/badge/backends-CPU%20(OpenBLAS)%20%7C%20CUDA%20(cuBLAS)-brightgreen)](#architecture--compiler-pipeline)
+[![Backends](https://img.shields.io/badge/backends-CPU%20(OpenBLAS)%20%7C%20CUDA%20(cuBLAS%20%2B%20Tensor%20Cores)-brightgreen)](#architecture--compiler-pipeline)
 
-**A type-safe, multi-dimensional tensor compiler and reverse-mode automatic differentiation library for Haskell**, with polymorphic JIT compilation to **CPU** (C99 / OpenMP / SIMD / OpenBLAS) and **NVIDIA CUDA** (NVCC / cuBLAS / CUDA Graphs).
+**English** · [简体中文](README.zh-CN.md)
+
+**A type-safe, multi-dimensional tensor compiler and reverse-mode automatic differentiation library for Haskell**, with polymorphic JIT compilation to **CPU** (C99 / OpenMP / SIMD / OpenBLAS) and **NVIDIA CUDA** (NVCC / cuBLAS / Tensor Cores / CUDA Graphs).
 
 [Quick Start](#quick-start) · [Highlights](#highlights) · [Examples](#examples) · [Architecture](#architecture--compiler-pipeline) · [Prerequisites](#system-prerequisites) · [Configuration](#runtime-configuration--floating-point-semantics) · [Benchmarks](#build-test--benchmark)
 
@@ -12,12 +14,12 @@
 
 ## Highlights
 
-- **Kind-Safe `[Nat]` Shapes & `#axis` Labels** — Type-level dimension lists (`sh :: [Nat]`, e.g. `Tensor r '[seqQ, dK, heads, batch] Float`) and `OverloadedLabels` named axes (`#seqK` via `Axis`) statically reject dimension mismatches, invalid `reshape` element counts, out-of-bounds `rowAt`/`columnAt`/`sliceAxis`/`slice2D`, non-empty reductions, illegal `permute` permutations, and `padAxis`/`concatAxis`/`conv2d` shape errors.
-- **Natural Tensor Math & Applicative Pointwise Fusion** — Fixed-shape `Tensor E sh e` implements `Num`, `Fractional`, and `Floating` (`2.5 * (a - b) * c + 1`, `sigmoid`, `tanh`, `sqrt`), backed by an N-ary `EPointwise` AST and `Applicative` `Pointwise` (`pw`, `runPointwise`) that lowers arbitrary-arity scalar kernels directly into a single fused IR node.
-- **Unified Reverse-Mode AD & 5-State HKD PyTrees** — `valAndGrad`, `grad`, and `vjp` are polymorphic over any `DiffTree` (single tensors, 2..6 tuples, right-associative `:&` chains, and `Generic` HKD records across all 5 states `E`, `S`, `Mut S`, `D`, `Mut D`), differentiating through views, scatters, contractions, tie-splitting `max`/`min`, and 2nd-order AD into **one fused native plan**.
-- **Backend-Native Storage (`NativeRepr`) & Unified `Mut r` Lifecycle** — `NativeRepr CPU = S` and `NativeRepr CUDA = D`: `run` / `runInto` / `runIntoAsync` execute directly on each backend's native memory (zero implicit PCIe copy on `CUDA`), `runHost` / `runHostInto` make cross-bus transfers explicit, and `Tensor (Mut r)` + `withMut` / `create` / `iterateMut` (double-buffered ping-pong) unify host and GPU buffer lifecycles.
-- **CuTe-Style Layout Algebra & Orthogonal 6-Op IR** — Zero-copy gather views (`transpose`, `permute`, `sliceAxis`, `slice2D`, `broadcastRow`/`Col`/`Scalar`, `expandAxis`, `diagonal`) and disjoint affine scatters (`padAxis`, `pad2D`, `concatAxis`, `fromDiagonal`, `im2col`) form a closed algebraic duality (`OpView` ↔ `OpScatter`) alongside `OpMapReduce` and rank-polymorphic `OpContract` (`|*|` / `matmul` across 2D, 3D, and N-D batches).
-- **`MathFlags`-Guarded DAG-Aware E-Graph & In-Place Memory Planner** — Pure functional equality saturation (`(A*B)*C`, GEMM factoring, scale hoisting, `trace(A*B) -> O(nk)` dot reduction, broadcast-reduce folding) + DAG-aware `CostModel` extraction, multi-op map-reduce fusion, GEMM epilogue absorption, and in-place scratch-slot liveness reuse.
+- **Poly-Kinded `[Nat]` & Algebraic `[Dim]` Shapes + `#axis` Labels** — Supports both pure static literals (`sh :: [Nat]`) and mixed symbolic dimensions (`sh :: [Dim]` with `Fix`, `Sym`, `Sym0`, `DimAdd`, `DimMul`) for **compile-once, run-any-shape** execution with `OverloadedLabels` named axes (`#seqK`, `#vocab`) and static dimension/permutation/slice verification.
+- **Multi-Precision & Half-Precision Tensor Cores (`Float16` / `BFloat16`)** — Zero-dependency IEEE-754 `Float16` and `BFloat16` types, multi-DType SSA graphs (`castTensor`, `letTensorTyped`), `FP32`-accumulated reductions, 128-bit vectorized `F16`/`BF16`/`F32`/`F64` CUDA kernels, `cublasGemmEx` Tensor Core contractions, and parallel `argmaxAxis`/`argminAxis`.
+- **Natural Tensor Math, Zero-Memory Coordinates & Stateless Philox PRNG** — `Tensor E sh e` implements `Num`, `Fractional`, and `Floating`, backed by N-ary `Applicative` `Pointwise` fusion (`pw`, `runPointwise`), register-computed `SIota` coordinates (`iotaAxis`, zero-mask `causalScaledDotProductAttention`), and stateless `Philox-2x32-7` random ops (`randUniform`, `randNormal`, zero-mask `dropout`).
+- **Unified Reverse-Mode AD, `stopGrad` & Sparse `ZeroOut` Duality** — `valAndGrad`, `grad`, `vjp`, and `stopGrad` work over arbitrary `DiffTree`s (`:&`, tuples, and 5-state `Generic` HKD records across `E`, `S`, `Mut S`, `D`, `Mut D`), closed under dense views (`OpView` ↔ `OpScatter`) and sparse index projections (`OpGather` ↔ `OpScatterAdd` under self-adjoint `ZeroOut` `-1`-padding semantics for `embedding` and zero-scratch `sparseCrossEntropyWithLogits`).
+- **Compile-Once Activation Checkpointing & Open FFI / KV-Cache Boundary** — `CheckpointBlock[Ctx]` and zero-allocation `withCheckpointWorkspace` compile `L`-layer stacks in `O(1)` time with stream-pipelined CUDA Graph replay; `sliceMut` / `sliceContig` enable zero-allocation incremental KV-cache decoding, and `CustomVjp` (`>>>:`) + zero-copy `ForeignPtr` / raw `cudaStream_t` hooks integrate external Safetensors, C/Rust, or FlashAttention kernels cleanly.
+- **`MathFlags`-Guarded DAG-Aware E-Graph & In-Place Memory Planner** — Pure functional equality saturation (`(A*B)*C`, GEMM factoring, scale hoisting, `trace(A*B) -> O(nk)` dot reduction, broadcast-reduce folding) + backend-parameterized `CostModel` extraction, multi-op map-reduce fusion, GEMM epilogue absorption, and byte-aware liveness scratch reuse.
 
 ---
 
@@ -159,51 +161,119 @@ putStrLn (emitC expr)
 putStrLn (emitCUDA expr)
 ```
 
+### 5. Compile-Once Dynamic Shapes (`[Dim]`), Mixed-Precision `BFloat16` AD, Checkpointing & KV-Cache
+
+Compile once over symbolic `Sym "seq"` and `Sym "batch"` dimensions (mixing `BFloat16` weights, `Int` token IDs, and a `Float` master loss with `-1` padding ignored automatically), then run the same `Plan` across arbitrary runtime sequence lengths and batch sizes:
+
+```haskell
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE OverloadedLabels #-}
+{-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeApplications #-}
+
+import Data.Tensor
+import Data.Tensor.NN (embedding, rmsNormNamed, sparseCrossEntropyWithLogitsNamed)
+
+main :: IO ()
+main = do
+  lossAndGrad <- compile $
+    \(embW  :: Tensor E '[Fix 16, Fix 64] BFloat16)
+     (headW :: Tensor E '[Fix 64, Fix 16] BFloat16)
+     (toks  :: Tensor E '[Sym "seq", Sym "batch"] Int)
+     (tgts  :: Tensor E '[Sym "seq", Sym "batch"] Int) ->
+      let (lossF32, gradsBF16) =
+            valAndGrad
+              (\(ew, hw) ->
+                let x      = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 (embedding ew toks)
+                    logits = castTensor @Float (expandAxis @2 @(Sym "batch") hw |*| x)
+                 in sparseCrossEntropyWithLogitsNamed @'["vocab", "seq", "batch"] #vocab logits tgts)
+              (embW, headW)
+       in (castTensor @BFloat16 lossF32, gradsBF16)
+
+  let emb0  = generate (\(d :. v :. Z) -> floatToBFloat16 (sin (fromIntegral (d + v)) * 0.1))
+      head0 = generate (\(v :. d :. Z) -> floatToBFloat16 (cos (fromIntegral (v + d)) * 0.1))
+      toks4 = fromListDyn [Sym "seq", Sym "batch"] [4, 2] [1, 5, 9, 2,  3, 7, 4, 0]
+      tgts4 = fromListDyn [Sym "seq", Sym "batch"] [4, 2] [5, 9, 2, 8,  7, 4, -1, -1]
+      toks6 = fromListDyn [Sym "seq", Sym "batch"] [6, 1] [2, 4, 6, 8, 10, 12]
+      tgts6 = fromListDyn [Sym "seq", Sym "batch"] [6, 1] [4, 6, 8, 10, 12, 14]
+
+  -- Run the exact same compiled Plan across (seq=4, batch=2) and (seq=6, batch=1):
+  (loss1, (_dEmb1, _dHead1)) <- run lossAndGrad emb0 head0 toks4 tgts4
+  (loss2, (_dEmb2, _dHead2)) <- run lossAndGrad emb0 head0 toks6 tgts6
+  print (loss1 ! Z, loss2 ! Z)
+```
+
+For deep `L`-layer stacks and autoregressive inference, `compileCheckpointBlockCtxOn` + `withCheckpointWorkspace` runs `O(1)`-compiled zero-allocation CUDA Graph training steps, and `sliceMut` / `sliceContig` update pre-allocated KV caches in-place:
+
+```haskell
+-- 1) O(1)-compiled L-layer activation-checkpointed VJP with reusable workspace
+ckpt <- compileCheckpointBlockCtxOn @CUDA transformerBlock
+withCheckpointWorkspace $ \ws -> do
+  ((loss, dHead), dLayers, dX0) <-
+    runStackedVjpCheckpointedCtxWith ws ckpt layerSeedsAndParams dX0 $ \dXL ->
+      run headLossAndVjpPlan dHeadW dXL dTargets
+  ...
+
+-- 2) Zero-copy mutable KV-cache slot write + prefix view read (0 VRAM allocations)
+kSlot   <- sliceMut @2 pos 1 kCacheMut
+runInto kvProjPlan dEmbW dWq dWk dWv dOneTok (mX1, mQ1, kSlot, vSlot)
+kPrefix <- sliceContig @2 0 (pos + 1) kCacheImm
+runInto kvDecodePlan dWo dHeadW vX1 vQ1 kPrefix vPrefix mNextTok
+```
+
 ---
 
 ## Architecture & Compiler Pipeline
 
 ```mermaid
 flowchart LR
-  A["Typed Haskell eDSL<br/>Tensor E (sh :: [Nat]) e"] --> B["Unified Reverse-Mode AD<br/>vjp / valAndGrad / grad"]
-  B --> C["6-Op SSA IR +<br/>CuTe-Style Layout Algebra"]
+  A["Poly-Kinded eDSL<br/>Tensor E ([Nat] / [Dim]) e"] --> B["Unified Reverse-Mode AD<br/>vjp / valAndGrad / stopGrad"]
+  B --> C["Multi-DType SSA IR +<br/>CuTe-Style Layout Algebra"]
   C --> D["3-Phase Optimizer<br/>Fixpoint Fusion · MathFlags E-Graph · CostModel"]
-  D --> E["Static Memory Planner<br/>Liveness & Scratch Reuse"]
+  D --> E["Byte-Aware Memory Planner<br/>Liveness & Scratch Reuse"]
   E --> F["CPU Backend (NativeRepr = S)<br/>C99 + OpenMP/SIMD + OpenBLAS"]
-  E --> G["CUDA Backend (NativeRepr = D)<br/>NVCC + cuBLAS + CUDA Graphs"]
+  E --> G["CUDA Backend (NativeRepr = D)<br/>NVCC + cuBLAS/TensorCores + CUDA Graphs"]
 ```
 
 ### Key Design Pillars
 
-1. **Unified Representation (`Tensor r (sh :: [Nat]) e` & `Mut r`)**:
-   - Manifest host storage (`S` Storable, `U` Unbox, `V` Boxed), GPU-resident storage (`D`), mutable buffers (`Mut S`, `Mut D` via `MutableRepr`), and symbolic delayed graphs (`E`) share one `TensorRepr` family (`Matrix`, `BatchedMatrix`, `Vector`, `RVector`, `CVector`, `Scalar`) and 5-state `Generic` HKD `TensorTree`.
-2. **CuTe-Style Layout Algebra & Orthogonal 6-Op IR**:
-   - Every view operation is represented as a first-class hierarchical affine `IndexLayout` (`offset + Σ coord_k * stride_k`) normalized by algebraic coalescing and bounded `LayoutMorphism` composition.
-   - All symbolic programs lower to 6 orthogonal IR ops: `OpInput`, `OpConst`, `OpView` (gather views), `OpScatter` (disjoint affine scatters & slice-adjoints), `OpMapReduce` (fused N-ary elementwise + reductions), and `OpContract` (GEMM / strided-batched GEMM with `alpha`/`beta`/`C` epilogue).
-3. **3-Phase Optimizer & Backend Cost Models**:
-   - **Phase 1**: View composition, algebraic simplification, map-reduce fusion, and BLAS view/degenerate lowering.
+1. **Unified Poly-Kinded Representation (`Tensor r sh e`, `Mut r` & Multi-DType)**:
+   - Manifest host storage (`S` Storable, `U` Unbox, `V` Boxed), GPU-resident storage (`D`), contiguous zero-copy buffer slices (`sliceMut`, `sliceContig`), mutable buffers (`Mut S`, `Mut D` via `MutableRepr`), and symbolic graphs (`E`) share one `TensorRepr` family over static `[Nat]` and dynamic `[Dim]` shapes and 5-state `Generic` HKD `TensorTree`s across `Float16`, `BFloat16`, `Float`, `Double`, and `Int`.
+2. **CuTe-Style Layout Algebra & Closed Dense/Sparse SSA IR**:
+   - Every view operation is represented as a hierarchical affine `IndexLayout` (`offset + Σ coord_k * stride_k`) normalized by algebraic coalescing and bounded `LayoutMorphism` composition.
+   - Programs lower to a compact multi-DType SSA IR closed under differentiation: `OpInput`, `OpConst`, `OpView` ↔ `OpScatter` (dense gather/scatter duality), `OpGather` ↔ `OpScatterAdd` (sparse `ZeroOut` index duality), `OpMapReduce` (fused N-ary elementwise, `SIota` coordinates, stateless `Philox-2x32-7` PRNG, and reductions), `OpArgExtremum` (`argmax`/`argmin`), and `OpContract` (GEMM / strided-batched GEMM).
+3. **3-Phase Optimizer, Backend Cost Models & Modular Plan Composition**:
+   - **Phase 1**: View absorption (into `OpMapReduce`, `OpContract`, `OpGather`, `OpScatterAdd`), algebraic simplification, and map-reduce fusion.
    - **Phase 2**: `MathFlags`-guarded pure functional E-Graph equality saturation with backend-specific `CostModel` (`cpuCostModel` / `cudaCostModel`) extraction.
-   - **Phase 3**: Final fixpoint (including `OpContract` epilogue absorption), hash-consing CSE/DCE, and static buffer liveness analysis for scratch slot reuse.
+   - **Phase 3**: Epilogue absorption, hash-consing CSE/DCE, byte-aware scratch liveness reuse, and function-level `CheckpointBlock` / `CheckpointWorkspace` / `CustomVjp` (`>>>:`) composition.
 4. **JIT Backends & Caching**:
-   - **CPU (`NativeRepr CPU = S`)**: C99 + OpenMP/SIMD + OpenBLAS JIT compiler with 128-bit architecture-fingerprinted atomic XDG `.so`/`.dll` caching, thread-safe `Plan CPU`, input/output aliasing protection, and zero-allocation `Tensor (Mut S)` (`withMut` / `create` / `iterateMut` / `runInto`).
-   - **CUDA (`NativeRepr CUDA = D`)**: On-demand NVCC JIT + cached `-cudart shared` helper runtime (no build-time CUDA dependency), fused `float4`/`double2` `__global__` kernels, warp-shuffle reductions, 32×33 tiled transpose, 16×16 shared-memory tiled `Int64` GEMM, `cublas{S,D}gemm` / strided-batched GEMM, atomic C-frame CUDA Graph capture & replay, and async stream execution (`runIntoAsync` / `syncPlan`).
+   - **CPU (`NativeRepr CPU = S`)**: C99 + cooperative OpenMP/OpenBLAS JIT compiler with 128-bit architecture-fingerprinted atomic XDG `.so`/`.dll` caching, `FP32`-accumulated half-precision kernels, thread-safe `Plan CPU`, and zero-copy `ForeignPtr` host interop.
+   - **CUDA (`NativeRepr CUDA = D`)**: On-demand NVCC JIT + cached `-cudart shared` helper runtime (no build-time CUDA dependency), 128-bit vectorized `htensor_f16x8`/`htensor_bf16x8`/`float4`/`double2` `__global__` kernels, warp-shuffle reductions, `cublasGemmEx` (`FP16`/`BF16`/`TF32` Tensor Cores + `FP32` compute), hardware `atomicAdd` `OpScatterAdd`, CUDA Graph capture & replay, and raw device pointer/stream FFI hooks.
 
 ### Module Overview
 
 | Module | Responsibility |
 | --- | --- |
-| `Data.Tensor` | Primary top-level facade re-exporting shapes, `#axis` labels, `S`/`D`/`Mut`, symbolic eDSL, AD, and JIT execution |
-| `Data.Tensor.Shape` | Type-level shapes (`sh :: [Nat]`, `Sh`, `Axis` / `IsLabel`), `Size`, `Rank`, `LookupAxis`, `PermuteShape`, axis proofs |
-| `Data.Tensor.Source` (`Storable`, `Unbox`, `Vector`) | `TensorRepr`, `Mut`, `MutableRepr`, `Source`, `Fillable`, `ColMajor`/`RowMajor` builders |
-| `Data.Tensor.Symbolic` | Symbolic eDSL (`Tensor E`, `Num`/`Fractional`/`Floating`, `Pointwise`/`pw`/`runPointwise`), views, scatters, named reductions, unified `\|*\|` |
-| `Data.Tensor.AD` | Unified `DiffTree`-polymorphic reverse-mode AD (`diffExp`, `DiffTree`, `shareTree`, `letTree`, `vjp`, `valAndGrad`, `grad`) |
-| `Data.Tensor.NN` | Numerically stable layers, activations, losses, named normalizations (`softmaxNamed`), 4D `scaledDotProductAttention`, `conv2d`, `adamStep` |
-| `Data.Tensor.Eval` | Polymorphic compilation & execution (`Backend`, `NativeRepr`, `ShapeTree`, `withMut`, `create`, `iterateMut`, `run`, `runHost`) |
-| `Data.Tensor.Compiler` (`Layout`, `IR`, `EGraph`, `Optimize`, `Pretty`, `Backend`, `CPU`, `CUDA`) | Compiler internals, `IndexLayout` algebra, 6-op SSA IR, E-Graph saturation, C99/CUDA codegen, `prettyOptReport` |
+| `Data.Tensor` | Primary top-level facade re-exporting shapes, `DType`s, `#axis` labels, `S`/`D`/`Mut`, symbolic eDSL, AD, `Compose`, and JIT execution |
+| `Data.Tensor.DType` | Zero-dependency IEEE-754 `Float16` & `BFloat16` (RNE), `DType`, `TensorScalar` |
+| `Data.Tensor.Shape` | Poly-kinded static (`sh :: [Nat]`) & algebraic dynamic (`sh :: [Dim]`: `Fix`, `Sym`, `Sym0`, `DimAdd`, `DimMul`) shapes, `Axis` / `#label` proofs |
+| `Data.Tensor.Source` (`Storable`, `Unbox`, `Vector`) | `TensorRepr`, `Mut`, `MutableRepr`, zero-copy `sliceMut`/`sliceContig`, `ForeignPtr` host FFI interop |
+| `Data.Tensor.Linear` (`Base`) | Type-safe linear algebra aliases (`Matrix`, `BatchedMatrix`, `Vector`, `RVector`, `CVector`, `Scalar`) and operations |
+| `Data.Tensor.Symbolic` | Symbolic eDSL (`Tensor E`, `Pointwise`), `iotaAxis`, stateless `randUniform`/`randNormal`, `castTensor`, `gatherAxis`/`scatterAddAxis`, `argmaxAxis`, `\|*\|` |
+| `Data.Tensor.AD` | Unified `DiffTree`-polymorphic reverse-mode AD (`vjp`, `valAndGrad`, `grad`, `stopGrad`, `shareTree`, `letTree`), mixed-precision AD |
+| `Data.Tensor.NN` | `embedding`, `rmsNormNamed`, `layerNormNamed`, `causalScaledDotProductAttention`, `dropout`, `sparseCrossEntropyWithLogitsNamed`, `conv2d`, `adamStep` |
+| `Data.Tensor.Compose` | `O(1)`-compiled `CheckpointBlock[Ctx]`, zero-alloc `CheckpointWorkspace` (`withCheckpointWorkspace`), composable `CustomVjp` (`>>>:`, `mkCustomVjp`) |
+| `Data.Tensor.Eval` | Polymorphic compilation & execution (`Backend`, `NativeRepr`, `ShapeTree`, `withMut`, `create`, `iterateMut`, `run`, `runInto`, `runHost`) |
+| `Data.Tensor.Compiler` (`SymDim`, `Layout`, `IR`, `EGraph`, `Optimize`, `Pretty`, `Backend`, `CPU`, `CUDA`) | Compiler internals, `SymDim` polynomials, `IndexLayout` algebra, multi-DType SSA IR, E-Graph saturation, C99/CUDA codegen, `prettyOptReport` |
 
 ---
 
 ## System Prerequisites
+
+### Haskell Toolchain
+
+- **GHC >= 9.14** (`base >= 4.22`, `GHC2024`, `RequiredTypeArguments`, `MultilineStrings`, `OrPatterns`)
+- **cabal-install >= 3.12**
 
 ### CPU JIT (Required)
 
@@ -219,6 +289,9 @@ sudo apt install gcc libopenblas-dev
 
 # macOS (Homebrew)
 brew install gcc openblas
+
+# Windows (MSYS2 UCRT64)
+pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-openblas
 ```
 
 ### CUDA JIT (Optional)
@@ -273,16 +346,17 @@ Configure programmatically via `compileWith` / `compileOnWith` (`strictConfig`, 
 | `HTENSOR_NVCC_FLAGS` | *(auto)* | Custom `nvcc` flags (overrides generated `MathFlags` NVCC flags) |
 | `HTENSOR_CUDA_LDFLAGS` | `-lcudart -lcublas` *(POSIX)* / `-lcublas` *(Windows)* | Custom CUDA linker flags |
 | `HTENSOR_CACHE_DIR` | `$XDG_CACHE_HOME/htensor-jit` | Override JIT shared-library cache directory |
+| `OMP_WAIT_POLICY` | `PASSIVE` *(auto-set if unset)* | OpenMP worker wait policy; automatically defaulted to `PASSIVE` before loading the first CPU JIT library to prevent spin-wait contention with OpenBLAS |
 
-> **Concurrency tip:** When executing many `clonePlan` instances concurrently across Haskell threads (`+RTS -N`), set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to avoid thread oversubscription.
+> **Concurrency tip:** The CPU backend automatically sets `OMP_WAIT_POLICY=PASSIVE` (unless explicitly configured) and prevents nested OpenMP × OpenBLAS thread multiplication in batched GEMMs. When executing many `clonePlan` instances concurrently across Haskell threads (`+RTS -N`), set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to avoid cross-instance thread oversubscription.
 
 ---
 
 ## Build, Test & Benchmark
 
 ```bash
-# Build library, tests, and benchmark suite
-cabal build all --enable-tests --enable-benchmarks
+# Build library, test suite, and benchmark executable
+cabal build all --enable-tests
 
 # Run the Hspec test suite (CPU tests always run; CUDA tests run automatically when a GPU is present)
 cabal test
@@ -295,45 +369,83 @@ cabal run HTensor-bench
 
 Measured via `cabal run HTensor-bench` in default `balanced` math mode on:
 - **CPU**: Intel Core i5-12490F (6C / 12T) · GCC 16.2.0 (OpenBLAS + OpenMP)
-- **GPU**: NVIDIA GeForce RTX 5080 (Driver 610.88) · CUDA 12.8 (`nvcc` + cuBLAS)
-- **Runtime**: GHC 9.6.7 · Windows x86_64
+- **GPU**: NVIDIA GeForce RTX 5080 (16 GB GDDR7 · Driver 610.88) · CUDA 12.8 (`nvcc` + cuBLAS)
+- **Runtime**: GHC 9.14.2 · Windows x86_64
 
 > **Methodology & Transparency:**
 > - **Timing**: Monotonic nanosecond clock (`GHC.Clock.getMonotonicTimeNSec`), adaptive warmup (≥ 150 ms), 9 independent timed batches (~40 ms each), reporting **median** and **IQR** (`Q3 − Q1`).
 > - **CUDA Sync**: `runInto` on `Plan CUDA` calls `cudaStreamSynchronize` on every iteration (measuring per-step latency); `runIntoAsync + syncPlan` batches launches on the plan stream with `syncPlan` strictly inside the timed window (measuring steady-state GPU throughput).
-> - **Correctness**: Fused vs. unfused and E-Graph vs. strict outputs are numerically verified before timing (`maxDiff < 1e-12` for fusion; identical `loss = 4.0910` across CPU & CUDA MLP AD steps).
-> - **Attribution**: GEMM contractions lower directly to OpenBLAS (CPU) / cuBLAS (CUDA); HTensor's contribution is compile-time shape safety, zero-copy layout views, kernel fusion, E-Graph rewrites, single-plan AD, and low-overhead FFI dispatch.
-> - **Compile vs. Execution Latency**: Tables below measure steady-state execution of pre-compiled `Plan`s. For the 2-layer MLP AD plan (`45 -> 20..22` nodes), cold JIT compilation takes **~321 ms** (CPU GCC) / **~1.83 s** (CUDA NVCC), warm XDG disk cache loading takes **~2.4 ms**, and in-process cache hits take **~1.2 ms**.
+> - **Correctness**: Fused vs. unfused, E-Graph vs. strict, sparse vs. dense one-hot cross-entropy (`maxDiff < 1e-5`), and incremental KV-cache vs. full-sequence argmax decoding are numerically verified before timing.
+> - **Attribution**: GEMM contractions lower directly to OpenBLAS (CPU) / cuBLAS (CUDA); HTensor's contribution is compile-time shape safety, zero-copy layout views, kernel fusion, E-Graph rewrites, single-plan AD (`stopGrad`, zero-scratch sparse cross-entropy), activation-checkpointed workspace reuse, and CUDA Graph dispatch.
+> - **Compile vs. Execution Latency**: Tables below measure steady-state execution of pre-compiled `Plan`s. Warm XDG disk-cache plan loading takes **~3.1–3.5 ms** (in-process cache hit **~1.5–2.2 ms**) for the 2-layer MLP AD plan, and **~20.8–22.7 ms** for a full Causal Transformer `CheckpointBlockCtx` (serving any network depth `L` in `O(1)` compile time, **4.04×** faster than compiling even a 3-layer unrolled graph at `83.9 ms`; cold first-run NVCC compilation takes **~4.8–5.2 s**).
 
 #### 1. Compiler Optimizations (Kernel Fusion & E-Graph Rewrites)
 
 | Optimization Benchmark | Backend | Baseline | HTensor Optimized | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| **Kernel Fusion**: 5-op chain (`1024×1024` `Double`, 32 MB logical I/O) | CPU | 4.1207 ms (8.1 GB/s, 5 plans) | **1.1832 ms** (IQR 0.20 ms · **28.4 GB/s**, 0 scratch) | **3.48×** |
-| **Kernel Fusion**: 5-op chain (`4096×2048` `Double`, 256 MB > 64 MB L2) | CUDA | 1.2949 ms (207.3 GB/s, 5 plans) | **0.5139 ms** sync / **0.4958 ms** async (**541.4 GB/s**, `double2`) | **2.52× / 2.61×** |
-| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`1024×1024×16` `Float`) | CPU | 3.8090 ms (`strict`, 2.18 GFLOPs) | **0.3941 ms** (`balanced`, 0.07 GFLOPs) | **9.67×** |
-| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`2048×2048×16` `Float`) | CUDA | 0.5277 ms sync / 0.4919 ms async | **0.0549 ms** sync / **0.0444 ms** async | **9.60× / 11.08×** |
+| **Kernel Fusion**: 5-op chain (`1024×1024` `Double`, 32 MB logical I/O) | CPU | 3.7048 ms (9.1 GB/s, 5 plans) | **1.0524 ms** (IQR 0.11 ms · **31.9 GB/s**, 0 scratch) | **3.52×–3.62×** |
+| **Kernel Fusion**: 5-op chain (`4096×2048` `Double`, 256 MB > 64 MB L2) | CUDA | 1.2982 ms (206.8 GB/s, 5 plans) | **0.5086 ms** sync / **0.4974 ms** async (**539.7 GB/s**, `double2`) | **2.55× / 2.61×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`1024×1024×16` `Float`) | CPU | 3.8113 ms (`strict`, 2.18 GFLOPs) | **0.3696 ms** (`balanced`, 0.07 GFLOPs) | **10.31×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`2048×2048×16` `Float`) | CUDA | 0.5101 ms sync / 0.4884 ms async | **0.0574 ms** sync / **0.0471 ms** async | **8.88× / 10.38×** |
 
 #### 2. End-to-End Single-Plan Reverse-Mode AD (`valAndGrad`: Forward + Loss + Backward + SGD)
 
-| 2-Layer MLP (`tanh` + MSE + SGD) | Backend | Graph Optimization | Median Step Latency (IQR) | Throughput |
+| 2-Layer MLP (`tanh` + MSE + SGD) | Backend & Dispatch Mode | Graph Optimization | Median Step Latency (IQR) | Throughput |
 | --- | --- | --- | ---: | ---: |
-| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | `45 → 22` nodes, `11 → 6` scratch | 0.5904 ms (0.0285 ms) | **217k samples/s** |
-| `128×64 → 128 → 32` (`Float`) | CUDA (GPU Graph sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0432 ms** / **0.0335 ms** (0.0003 ms) | **3.82M samples/s** |
-| `512×256 → 512 → 64` (`Float`) | CUDA (GPU Graph sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0628 ms** / **0.0545 ms** (0.0004 ms) | **9.39M samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | `45 → 22` nodes, `11 → 6` scratch | 0.5575 ms (0.0108 ms) | **230k samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CUDA direct launch (no CUDA Graph) | `45 → 20` nodes, `9 → 5` scratch | 0.1560 ms (0.0038 ms) | 821k samples/s |
+| `128×64 → 128 → 32` (`Float`) | CUDA Graph replay (sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0498 ms** / **0.0336 ms** (0.0004 ms) | **3.81M samples/s (4.65×–4.93× Graph speedup)** |
+| `512×256 → 512 → 64` (`Float`) | CUDA Graph replay (sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0681 ms** / **0.0542 ms** (0.0006 ms) | **9.45M samples/s** |
 
 #### 3. Zero-Copy Layout Algebra & BLAS / cuBLAS Throughput (`Float`)
 
 | Workload | Backend & Mode | Median Latency (IQR) | Throughput |
 | --- | --- | ---: | ---: |
-| GEMM + Transpose (`512×512`) | CPU `run` / `runInto` | 0.8246 ms / **0.5363 ms** (0.052 ms) | 325.5 / **500.6 GFLOPS** |
-| GEMM + Transpose (`1024×1024`) | CPU `run` / `runInto` | 5.9320 ms / **3.7713 ms** (0.693 ms) | 362.0 / **569.4 GFLOPS** |
-| `slice2D` GEMM (`512×512` in `640×640`, 0 scratch) | CPU `runInto` | 0.7435 ms (0.214 ms) | **361.0 GFLOPS** |
-| Batched `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | 0.2047 ms (0.008 ms) | **327.8 GFLOPS** |
-| GEMM + Transpose (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.6940 ms / 0.0792 ms / **0.0687 ms** | 1.27 / 27.1 / **31.3 TFLOPS** |
-| GEMM + Transpose (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4525 ms / **0.4491 ms** (0.005 ms) | 38.0 / **38.3 TFLOPS** |
-| GEMM + Transpose (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | 3.5314 ms / **3.5350 ms** (0.042 ms) | **38.9 TFLOPS** |
-| Batched `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0411 ms / **0.0310 ms** (0.0003 ms) | 13.1 / **17.3 TFLOPS** |
+| GEMM + Transpose (`512×512`) | CPU `run` / `runInto` | 0.5607 ms / **0.5228 ms** (0.036 ms) | 478.7 / **513.5 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CPU `run` / `runInto` | 4.0986 ms / **3.5057 ms** (0.298 ms) | 524.0 / **612.6 GFLOPS** |
+| `slice2D` GEMM (`512×512` in `640×640`, 0 scratch) | CPU `runInto` | **0.4974 ms** (0.037 ms) | **539.7 GFLOPS** |
+| Batched `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | **0.1874 ms** (0.012 ms) | **358.1 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.3139 ms / 0.0807 ms / **0.0683 ms** | 1.63 / 26.6 / **31.5 TFLOPS** |
+| GEMM + Transpose (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4560 ms / **0.4527 ms** (0.007 ms) | 37.7 / **38.0 TFLOPS** |
+| GEMM + Transpose (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | **3.4778 ms** / 3.5299 ms (0.035 ms) | **39.5 TFLOPS** |
+| Batched `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0422 ms / **0.0312 ms** (0.0002 ms) | 12.7 / **17.2 TFLOPS** |
+
+#### 4. Multi-Precision & Tensor Core GEMM Throughput (`4096×4096`, `137.44 GFLOPs/op`, CUDA)
+
+| Precision & Scalar Type | cuBLAS Compute Mode | Median Latency (IQR) | Throughput | Speedup vs. FP32 |
+| --- | --- | ---: | ---: | ---: |
+| **FP32** (`Float`) | IEEE-754 `cublasSgemm` | 3.4725 ms (0.0365 ms) | **39.58 TFLOPS** | 1.00× |
+| **TF32** (`Float`, `tf32Config`) | Tensor Core (`CUBLAS_TF32_TENSOR_OP_MATH`) | 2.6241 ms (0.0254 ms) | **52.37 TFLOPS** | **1.32×** |
+| **BF16** (`BFloat16`) | Tensor Core (`CUDA_R_16BF` + FP32 accum) | 1.3233 ms (0.0149 ms) | **103.86 TFLOPS** | **2.62×** (+ 2× VRAM savings) |
+| **FP16** (`Float16`) | Tensor Core (`CUDA_R_16F` + FP32 accum) | **1.1623 ms** (0.0110 ms) | **118.25 TFLOPS** | **2.99×** (+ 2× VRAM savings) |
+
+#### 5. Sparse `OpGather` / `OpScatterAdd` Cross-Entropy & Embedding (`ZeroOut` `-1` Padding Semantics)
+
+| Sparse Workload | Backend | Dense One-Hot Baseline | Sparse HTensor (`Int` Indices) | Speedup & Memory Savings |
+| --- | --- | ---: | ---: | ---: |
+| **Cross-Entropy Fwd + Bwd** (`Vocab=16384, Tokens=512`) | CPU | 16.4262 ms (`32 MB` target) | **13.3327 ms** (`4 KB` target) | **1.23×–1.28× faster · 8,192× smaller target** |
+| **LLM Vocab Cross-Entropy Fwd + Bwd** (`Vocab=32000, Tokens=2048`, `250 MiB` logits) | CUDA | 2.4713 ms (`250 MB` target) | **1.8762 ms** (IQR 0.004 ms · `16 KB` target) | **1.32× faster · 16,000× smaller target VRAM** |
+| **Embedding Lookup Fwd (`OpGather`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0145 ms** (IQR 0.0001 ms) | **283.1M tokens/s** |
+| **Embedding Adjoint Bwd (`OpScatterAdd`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0852 ms** (IQR 0.0011 ms) | **48.1M tokens/s** (hardware `atomicAdd`) |
+
+#### 6. Checkpointed Causal Transformer Training & Zero-Alloc KV-Cache Decoding (CUDA)
+
+- **Compile-Once Checkpointed Causal Transformer Training** (`d=256, heads=8, dFF=1024, Vocab=8192, seq=256, batch=8` = `2,048 tokens/step`; `embedding` + `L`-layer `CheckpointBlockCtx` with `RMSNorm`, zero-mask `SIota` Causal Attention, stateless Philox `Dropout`, `SiLU` FFN + `-1` padded `sparseCrossEntropyWithLogitsNamed` + full-parameter `Adam` via zero-allocation `withCheckpointWorkspace`):
+
+| Stack Depth & Precision | Median Step Latency (IQR) | Training Throughput | BF16 Speedup vs. FP32 |
+| --- | ---: | ---: | ---: |
+| **4-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 9.76 ms (0.04 ms) | **209.8k tokens/s** | 1.00× |
+| **4-Layer** Fwd + Checkpointed Bwd + Adam (`BF16`) | **6.17 ms** (0.04 ms) | **332.0k tokens/s** | **1.58×** |
+| **12-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 24.05 ms (0.09 ms) | **85.1k tokens/s** | 1.00× |
+| **12-Layer** Fwd + Checkpointed Bwd + Adam (`BF16`) | **15.69 ms** (0.16 ms) | **130.5k tokens/s** | **1.54×** |
+
+- **Autoregressive Incremental KV-Cache Decoding** (`d=512, heads=8, Vocab=16384, batch=1`; zero-allocation `sliceMut` write + `sliceContig` prefix read + `argmaxAxis` with CUDA Graph replay vs. full-sequence recomputation):
+
+| Context Length (`ctx`) | Full-Sequence Recompute | Incremental KV-Cache (`sliceMut` / `sliceContig`) | Decode Speedup |
+| --- | ---: | ---: | ---: |
+| `ctx = 64` | 0.1118 ms/tok (8,947 tok/s) | **0.1012 ms/tok (9,877 tok/s)** | **1.10×** |
+| `ctx = 256` | 0.2611 ms/tok (3,830 tok/s) | **0.1044 ms/tok (9,583 tok/s)** | **2.50×** |
+| `ctx = 1024` | 1.1530 ms/tok (867 tok/s) | **0.1243 ms/tok (8,042 tok/s)** | **9.27×** |
 
 <details>
 <summary>Sample <code>prettyOptReport</code> output (Neural Forward + Error Grad: 12 nodes → 6 nodes, 1 scratch slot)</summary>
@@ -349,12 +461,12 @@ Measured via `cabal run HTensor-bench` in default `balanced` math mode on:
 
 === Optimized SSA Graph ===
 Graph (dtype=F32, inputs=4, consts=0, output=%5):
-  %0 : [128,64] = input[0]
-  %1 : [64,64] = input[1]
-  %2 : [128,64] = contract(%0 * %1@(64:64, 64:1) [128x64x64])
-  %3 : [64] = input[2]
-  %4 : [128,64] = input[3]
-  %5 : [128,64] = fused_ew([%4, %2, %3@(128:0, 64:1)], let t0 = (1.0f / (1.0f + exp((-(a1 + a2))))) in ((t0 - a0) * (t0 * (1.0f - t0))))
+  %0 : F32[128,64] = input[0]
+  %1 : F32[64,64] = input[1]
+  %2 : F32[128,64] = contract(%0 * %1@(64:64, 64:1) [128x64x64])
+  %3 : F32[64] = input[2]
+  %4 : F32[128,64] = input[3]
+  %5 : F32[128,64] = fused_ew([%4, %2, %3@(128:0, 64:1)], let t0 = (1.0f / (1.0f + exp((-(a1 + a2))))) in ((t0 - a0) * (t0 * (1.0f - t0))))
 
 MemoryPlan (scratch_slots=1, slot_sizes=[8192], copy_out=False):
   %0 -> LocInput 0

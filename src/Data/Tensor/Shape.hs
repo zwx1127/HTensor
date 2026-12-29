@@ -16,6 +16,8 @@ module Data.Tensor.Shape
   ( -- * Algebraic Dimension Kind (@type data Dim@) & Canonical Arithmetic
     Dim (..),
     LiftStatic,
+    AsDim,
+    ToDimList,
     DimFromNat,
     DimAdd,
     DimMul,
@@ -44,6 +46,7 @@ module Data.Tensor.Shape
 
     -- * Coordinates, Shape-Tree Tag & Named @#axis@ Labels
     Sh,
+    TypedSh,
     Z (..),
     (:.) (..),
     Axis (..),
@@ -55,6 +58,10 @@ module Data.Tensor.Shape
     RemoveAxis,
     InsertAxis,
     ReplaceAxis,
+    DropAxes,
+    AppendAxes,
+    GatherAxisShape,
+    ScatterAxisShape,
     PadAxisShape,
     ConcatAxisShape,
     PermuteShape,
@@ -69,6 +76,7 @@ module Data.Tensor.Shape
     CheckNonEmptyShape,
     CheckSliceBounds,
     CheckIndexBounds,
+    CheckContigAxis,
     CheckGeneralize,
     ValidPerm,
     ValidAxis,
@@ -77,6 +85,8 @@ module Data.Tensor.Shape
     ValidNamedAxis,
     ValidNamedNonEmptyAxis,
     ValidNamedNormAxis,
+    ValidContigSlice,
+    ValidNamedContigSlice,
     ValidIm2Col,
     ValidConv2D,
 
@@ -144,6 +154,18 @@ type LiftStatic :: [Nat] -> [Dim]
 type family LiftStatic sh where
   LiftStatic '[] = '[]
   LiftStatic (n ': ns) = Fix n ': LiftStatic ns
+
+-- | Normalize any dimension (@Nat@ or 'Dim') into 'Dim'.
+type AsDim :: forall k. k -> Dim
+type family AsDim @k d where
+  AsDim @Nat n = Fix n
+  AsDim @Dim d = d
+
+-- | Poly-kinded lifting of any shape list (@[Nat]@ or @[Dim]@) into @[Dim]@.
+type ToDimList :: [k] -> [Dim]
+type family ToDimList sh where
+  ToDimList '[] = '[]
+  ToDimList (d ': ds) = AsDim d ': ToDimList ds
 
 -- | Runtime dimension argument binding an explicit symbolic dimension @name@
 -- when it is not already determined by input tensors (e.g. @dimArg "seq" 256@).
@@ -353,6 +375,11 @@ dimSpecOf d = dimSpec @d
 type Sh :: forall {k}. [k] -> Type
 data Sh sh
 
+-- | Element-typed shape tag pairing a poly-kinded shape @sh :: [k]@ with an explicit
+-- scalar type @e :: Type@ in multi-'Data.Tensor.DType.DType' compiled 'Data.Tensor.Compiler.Backend.Plan's.
+type TypedSh :: forall {k}. [k] -> Type -> Type
+data TypedSh sh e
+
 -- | Zero-dimensional coordinate terminator for value-level 'Index'.
 data Z = Z
   deriving (Show, Read, Eq, Ord)
@@ -454,6 +481,47 @@ type ReplaceAxis :: Nat -> k -> [k] -> [k]
 type family ReplaceAxis ax newD sh where
   ReplaceAxis 0 newD (_ ': sh) = newD ': sh
   ReplaceAxis n newD (d ': sh) = d ': ReplaceAxis (n - 1) newD sh
+
+-- | Drop the first @n@ leading axes from shape @sh@.
+type DropAxes :: Nat -> [k] -> [k]
+type family DropAxes n sh where
+  DropAxes 0 sh = sh
+  DropAxes _ '[] = '[]
+  DropAxes n (_ ': sh) = DropAxes (n - 1) sh
+
+type IsUnitDim :: forall k. k -> Bool
+type family IsUnitDim @k d where
+  IsUnitDim @Nat 1 = 'True
+  IsUnitDim @Nat _ = 'False
+  IsUnitDim @Dim (Fix 1) = 'True
+  IsUnitDim @Dim _ = 'False
+
+type AllUnitAxes :: [k] -> Bool
+type family AllUnitAxes sh where
+  AllUnitAxes '[] = 'True
+  AllUnitAxes (d ': ds) = If (IsUnitDim d) (AllUnitAxes ds) 'False
+
+-- | Concatenate two axis lists at the type level.
+type AppendAxes :: [k] -> [k] -> [k]
+type family AppendAxes xs ys where
+  AppendAxes xs '[] = xs
+  AppendAxes '[] ys = ys
+  AppendAxes (x ': xs) ys = x ': AppendAxes xs ys
+
+-- | Shape produced by replacing axis @ax@ of @sh@ with all axes of index tensor shape @idxSh@
+-- (e.g. @GatherAxisShape 1 '[seq, batch] '[dModel, vocab] ~ '[dModel, seq, batch]@).
+type GatherAxisShape :: Nat -> [k] -> [k] -> [k]
+type family GatherAxisShape ax idxSh sh where
+  GatherAxisShape 0 idxSh (_ ': rest) = AppendAxes idxSh rest
+  GatherAxisShape n idxSh (d ': rest) = d ': GatherAxisShape (n - 1) idxSh rest
+
+-- | Dual of 'GatherAxisShape': recovers destination shape @outSh@ (with extent @outDim@ at axis @ax@)
+-- from source shape @srcSh@ and index shape @idxSh@.
+type ScatterAxisShape :: Nat -> k -> [k] -> [k] -> [k]
+type family ScatterAxisShape ax outDim idxSh srcSh where
+  ScatterAxisShape 0 outDim '[] srcSh = outDim ': srcSh
+  ScatterAxisShape 0 outDim (_ ': idxRest) (_ ': srcRest) = ScatterAxisShape 0 outDim idxRest srcRest
+  ScatterAxisShape n outDim idxSh (d ': srcRest) = d ': ScatterAxisShape (n - 1) outDim idxSh srcRest
 
 -- | Shape produced by padding axis @ax@ by @before@ elements before and @after@ elements after.
 type PadAxisShape :: forall k. Nat -> Nat -> Nat -> [k] -> [k]
@@ -690,6 +758,21 @@ type CheckIndexBounds label idx d =
         ':<>: 'ShowType d
     )
 
+-- | Compile-time proof that slicing along axis @ax@ yields a single physically
+-- contiguous memory block in column-major layout (all trailing axes after @ax@ have extent @1@).
+type CheckContigAxis :: Nat -> [k] -> Constraint
+type CheckContigAxis ax sh =
+  Assert
+    (AllUnitAxes (DropAxes (ax + 1) sh))
+    ( 'Text "Zero-copy contiguous buffer slice along axis "
+        ':<>: 'ShowType ax
+        ':<>: 'Text " of shape "
+        ':<>: 'ShowType sh
+        ':<>: 'Text " requires all trailing axes after axis "
+        ':<>: 'ShowType ax
+        ':<>: 'Text " to have extent 1 (place the sliced axis last in column-major layout)"
+    )
+
 type CheckNamedAxes :: [Symbol] -> [k] -> Constraint
 type CheckNamedAxes names sh =
   ( Assert
@@ -840,6 +923,26 @@ type ValidNamedNormAxis :: [Symbol] -> Symbol -> [k] -> Constraint
 type ValidNamedNormAxis names name sh =
   ( CheckNamedAxes names sh,
     ValidNormAxis (LookupAxis name names) sh
+  )
+
+-- | Poly-kinded compile-time proof that @shOut@ is a valid physically-contiguous
+-- column-major slice of @sh@ along axis @ax@ (works seamlessly across @[Nat]@ and @[Dim]@).
+type ValidContigSlice :: Nat -> [k1] -> [k2] -> Constraint
+type ValidContigSlice ax sh shOut =
+  ( TensorShape sh,
+    TensorShape shOut,
+    KnownNat ax,
+    Rank sh ~ Rank shOut,
+    CheckAxisInBounds ax sh,
+    CheckContigAxis ax sh,
+    RemoveAxis ax (ToDimList sh) ~ RemoveAxis ax (ToDimList shOut)
+  )
+
+-- | Named-axis variant of 'ValidContigSlice' (e.g. @sliceMutNamed \@'[\"d\", \"seq\"] #seq start len buf@).
+type ValidNamedContigSlice :: [Symbol] -> Symbol -> [k1] -> [k2] -> Constraint
+type ValidNamedContigSlice names name sh shOut =
+  ( CheckNamedAxes names sh,
+    ValidContigSlice (LookupAxis name names) sh shOut
   )
 
 -- | Compile-time proof of a valid 2D sliding-window @im2col@ geometry with strides @(sH, sW)@.

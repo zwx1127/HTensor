@@ -1,6 +1,14 @@
 module Data.Tensor.Eval
-  ( -- * Compilation Semantics & Configuration
+  ( -- * Half-Precision Scalar Types & Compilation Semantics
+    Float16 (..),
+    floatToFloat16,
+    float16ToFloat,
+    BFloat16 (..),
+    floatToBFloat16,
+    bfloat16ToFloat,
+    DType (..),
     TensorScalar,
+    NormalizeInTree,
     MathFlags (..),
     strictMath,
     balancedMath,
@@ -85,8 +93,12 @@ module Data.Tensor.Eval
     create,
     createDyn,
     iterateMut,
+    sliceMut,
+    sliceMutNamed,
+    sliceContig,
+    sliceContigNamed,
 
-    -- * CUDA Device Queries & Host/Device Transfers
+    -- * CUDA Device Queries, Host/Device Transfers & FFI Interop
     cudaAvailable,
     cudaDeviceCount,
     D,
@@ -97,6 +109,10 @@ module Data.Tensor.Eval
     toDeviceRecord,
     fromDeviceRecord,
     freeDeviceRecord,
+    unsafeWithDeviceTensor,
+    unsafeWithMutDeviceTensor,
+    withPlanStream,
+    withPlanCuBLAS,
 
     -- * Storage Conversion
     copy,
@@ -182,16 +198,28 @@ import Data.Tensor.Compiler.CUDA
     fromDeviceRecord,
     toDevice,
     toDeviceRecord,
+    unsafeWithDeviceTensor,
+    unsafeWithMutDeviceTensor,
+    withPlanCuBLAS,
+    withPlanStream,
   )
+import Data.Tensor.Compiler.Common (NormalizeInTree)
 import Data.Tensor.Compiler.IR
-  ( CompileConfig (..),
+  ( BFloat16 (..),
+    CompileConfig (..),
+    DType (..),
+    Float16 (..),
     MathFlags (..),
     TensorScalar,
     balancedConfig,
     balancedMath,
+    bfloat16ToFloat,
     defaultConfig,
     fastConfig,
     fastMath,
+    float16ToFloat,
+    floatToBFloat16,
+    floatToFloat16,
     setDimHints,
     setMath,
     setMaxCudaGraphs,

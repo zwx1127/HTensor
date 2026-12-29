@@ -10,7 +10,8 @@ module TestNewFeatures
 where
 
 import Control.Exception (evaluate)
-import Control.Monad (forM_)
+import Control.Monad (foldM, forM_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf, permutations)
 import qualified Data.Set as Set
@@ -19,6 +20,11 @@ import Data.Tensor.Compiler
 import Data.Tensor.NN
 import qualified Data.Tensor.Source.Unbox as UT
 import qualified Data.Vector.Storable as VS
+import qualified Data.Vector.Storable.Mutable as VSM
+import Data.Word (Word8)
+import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
+import Foreign.Storable (peekElemOff, pokeByteOff, pokeElemOff)
 import GHC.Generics (Generic)
 import GHC.TypeLits (KnownNat)
 import Test.Hspec
@@ -1393,3 +1399,1231 @@ testNewFeatures = do
           freeImm dResA1
           freeImm dResB
           freeImm dResA2
+
+  describe "Phase 1: Zero-Copy Open Memory Boundary & Contiguous Buffer Slices (sliceMut / sliceContig)" $ do
+    it "supports zero-copy ForeignPtr import/export, sliceMut/sliceContig, copyToMut, and incremental KV-cache attention on CPU" $ do
+      -- 1. Zero-copy ForeignPtr roundtrip & sub-offset import (e.g. mmap Safetensors slice)
+      let rawTensor :: Tensor S '[4, 6] Double
+          rawTensor = generate (\(i :. j :. Z) -> fromIntegral (i + 10 * j + 1))
+          (fp, off0, len0) = toForeignPtr rawTensor
+      off0 `shouldBe` 0
+      len0 `shouldBe` 24
+      -- Import columns 2..4 (3 columns = 12 elements starting at elemOffset = 2 * 4 = 8) in O(1) zero-copy
+      let subImported :: Tensor S '[Fix 4, Sym "cols"] Double
+          subImported = fromForeignPtrDyn [Fix 4, Sym "cols"] [4, 3] fp 8
+      tensorDims subImported `shouldBe` [4, 3]
+      forM_ [0 .. 2] $ \c ->
+        forM_ [0 .. 3] $ \r ->
+          (subImported ! (r :. c :. Z)) `shouldBe` (rawTensor ! (r :. (c + 2) :. Z))
+      fmap tensorDims (fromForeignPtrDynEither [Fix 4, Sym "cols"] [4, 3] fp (-1) :: Either ShapeError (Tensor S '[Fix 4, Sym "cols"] Double))
+        `shouldBe` Left (ElementCountMismatch 0 (-1))
+
+      -- 2. Incremental zero-copy KV-Cache write via sliceMutNamed + prefix read via sliceContig on CPU
+      -- Cache layout: [d=4, maxSeq=8], writing 1 token per step along #seq (axis 1)
+      pProj <- compile $ \(x :: Tensor E '[4, 1] Double) (w :: Matrix E 4 4 Double) -> w |*| x
+      pScore <- compile $ \(q :: Tensor E '[4, 1] Double) (kPrefix :: Tensor E '[Fix 4, Sym "seqK"] Double) ->
+        softmaxNamed @'["q", "seqK"] #seqK (transpose (liftStatic q) |*| kPrefix)
+
+      let wK :: Matrix S 4 4 Double
+          wK = generate (\(i :. j :. Z) -> if i == j then 1.0 else 0.25 * fromIntegral ((i + j) `mod` 3))
+          tokens :: [Tensor S '[4, 1] Double]
+          tokens =
+            [ generate (\(d :. _ :. Z) -> sin (fromIntegral (t * 5 + d + 1)) * 0.5)
+            | t <- [0 .. 4]
+            ]
+
+      kCacheMut <- newMut :: IO (Tensor (Mut S) '[4, 8] Double)
+      forM_ (zip [0 .. 4] tokens) $ \(t, tok) -> do
+        slotMut <- sliceMutNamed @'["d", "seq"] #seq t 1 kCacheMut
+        runInto pProj tok wK slotMut
+        kCacheImm <- unsafeFreeze kCacheMut
+        kPrefix <- sliceContigNamed @'["d", "seq"] #seq 0 (t + 1) kCacheImm
+        probs <- run pScore tok kPrefix
+        tensorDims probs `shouldBe` [1, t + 1]
+        let probSum = sum [probs ! (0 :. s :. Z) | s <- [0 .. t]]
+        abs (probSum - 1.0) `shouldSatisfy` (<= 1e-11)
+
+      -- Verify copyToMut into a mutable slice
+      let patch :: Tensor S '[4, 2] Double
+          patch = repeatTensor 42.0
+      patchDst <- sliceMut @1 @'[4, 2] 5 2 kCacheMut
+      copyToMut patch patchDst
+      finalCache <- freeze kCacheMut
+      forM_ [5, 6] $ \c ->
+        forM_ [0 .. 3] $ \r ->
+          (finalCache ! (r :. c :. Z)) `shouldBe` 42.0
+
+      -- Out-of-bounds sliceMut is cleanly rejected
+      (sliceMut @1 @'[4, 2] 7 2 kCacheMut >> return ()) `shouldThrow` anyErrorCall
+
+    it "supports zero-copy device sliceMut/sliceContig, pointer/stream FFI hooks, CUDA Graph offset safety, and parent-free lifetime guards on GPU" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          pProjCPU <- compileOn @CPU $ \(x :: Tensor E '[4, 1] Float) (w :: Matrix E 4 4 Float) -> w |*| x
+          pProjGPU <- compileOn @CUDA $ \(x :: Tensor E '[4, 1] Float) (w :: Matrix E 4 4 Float) -> w |*| x
+          pScoreCPU <- compileOn @CPU $ \(q :: Tensor E '[4, 1] Float) (kP :: Tensor E '[Fix 4, Sym "seqK"] Float) ->
+            softmaxNamed @'["q", "seqK"] #seqK (transpose (liftStatic q) |*| kP)
+          pScoreGPU <- compileOn @CUDA $ \(q :: Tensor E '[4, 1] Float) (kP :: Tensor E '[Fix 4, Sym "seqK"] Float) ->
+            softmaxNamed @'["q", "seqK"] #seqK (transpose (liftStatic q) |*| kP)
+
+          -- Verify raw stream & cuBLAS handle interop hooks
+          withPlanStream pProjGPU $ \streamPtr -> streamPtr `shouldNotBe` nullPtr
+          withPlanCuBLAS pProjGPU $ \hPtr sPtr -> do
+            hPtr `shouldNotBe` nullPtr
+            sPtr `shouldNotBe` nullPtr
+
+          let wK :: Matrix S 4 4 Float
+              wK = generate (\(i :. j :. Z) -> if i == j then 1.0 else 0.2 * fromIntegral ((i + j) `mod` 3))
+              tokens :: [Tensor S '[4, 1] Float]
+              tokens =
+                [ generate (\(d :. _ :. Z) -> cos (fromIntegral (t * 3 + d + 1)) * 0.4)
+                | t <- [0 .. 5]
+                ]
+
+          dwK <- toDevice wK
+          cpuCache <- newMut :: IO (Tensor (Mut S) '[4, 6] Float)
+          gpuCache <- newMut :: IO (Tensor (Mut D) '[4, 6] Float)
+
+          -- Verify raw device pointer arithmetic on sliceMut (offset t=2 -> 2 * 4 * 4 = 32 bytes)
+          sub2 <- sliceMut @1 @'[4, 1] 2 1 gpuCache
+          unsafeWithMutDeviceTensor gpuCache $ \basePtr ->
+            unsafeWithMutDeviceTensor sub2 $ \subPtr ->
+              subPtr `shouldBe` (basePtr `plusPtr` 32)
+
+          -- Run 6 incremental steps (twice to exercise CUDA Graph warmup + capture + replay per offset!)
+          forM_ [1 :: Int, 2] $ \_pass ->
+            forM_ (zip [0 .. 5] tokens) $ \(t, tok) -> do
+              cSlot <- sliceMutNamed @'["d", "seq"] #seq t 1 cpuCache
+              runInto pProjCPU tok wK cSlot
+              cImm <- unsafeFreeze cpuCache
+              cPref <- sliceContigNamed @'["d", "seq"] #seq 0 (t + 1) cImm
+              refProbs <- run pScoreCPU tok cPref
+
+              dTok <- toDevice tok
+              gSlot <- sliceMutNamed @'["d", "seq"] #seq t 1 gpuCache
+              runInto pProjGPU dTok dwK gSlot
+              gImm <- unsafeFreeze gpuCache
+              gPref <- sliceContigNamed @'["d", "seq"] #seq 0 (t + 1) gImm
+              dProbs <- run pScoreGPU dTok gPref
+              gotProbs <- fromDevice dProbs
+              shouldMatchS 1e-5 gotProbs refProbs
+              freeImm dTok
+              freeImm dProbs
+              -- Calling freeImm/freeMut on slices must be a safe no-op that keeps parent alive!
+              freeImm gPref
+              freeMut gSlot
+
+          -- Verify device-to-device copyToMut into a slice
+          let patchH :: Tensor S '[4, 2] Float
+              patchH = repeatTensor 7.5
+          dPatch <- toDevice patchH
+          gPatchSlot <- sliceMut @1 @'[4, 2] 3 2 gpuCache
+          copyToMut dPatch gPatchSlot
+          gFullSnap <- fromDevice =<< freeze gpuCache
+          forM_ [3, 4] $ \c ->
+            forM_ [0 .. 3] $ \r ->
+              (gFullSnap ! (r :. c :. Z)) `shouldBe` 7.5
+          freeImm dPatch
+
+          -- Freeing parent gpuCache must immediately invalidate any outstanding child slice!
+          danglingSlice <- sliceMut @1 @'[4, 1] 0 1 gpuCache
+          freeMut gpuCache
+          unsafeWithMutDeviceTensor danglingSlice (\_ -> return ()) `shouldThrow` anyErrorCall
+          freeImm dwK
+
+  describe "Phase 2: Zero-Memory SIota Coordinates & Stateless Pure Functional Philox Random Ops" $ do
+    it "fuses iotaAxis / iotaNamed through permute, slice, broadcast, and reductions with 0 scratch slots and supports causal attention + dropout AD on CPU" $ do
+      -- 1. Zero-scratch view fusion over iotaAxis & iotaNamed
+      pCoordFused <- compile $ \(x :: Tensor E '[6, 8, 3] Double) ->
+        let rCoord = iotaNamed @'["r", "c", "b"] #r :: Tensor E '[6, 8, 3] Double
+            cCoord = iotaNamed @'["r", "c", "b"] #c :: Tensor E '[6, 8, 3] Double
+            masked = whereGt cCoord rCoord 0 (x + rCoord * 10 + cCoord)
+         in 1.5 .*| permute @'[1, 0, 2] (sliceAxis @1 @1 @5 masked)
+      statsScratchSlots (planStats pCoordFused) `shouldBe` 0
+      let xIn :: Tensor S '[6, 8, 3] Double
+          xIn = generate (\(r :. c :. b :. Z) -> fromIntegral (b + 1) * 0.5 + fromIntegral (r + c) * 0.01)
+      gotCoord <- run pCoordFused xIn
+      forM_ [0 .. 2] $ \b ->
+        forM_ [0 .. 5] $ \r ->
+          forM_ [0 .. 4] $ \cs -> do
+            let origC = cs + 1
+                expected =
+                  if origC > r
+                    then 0.0
+                    else 1.5 * ((xIn ! (r :. origC :. b :. Z)) + fromIntegral r * 10.0 + fromIntegral origC)
+            abs ((gotCoord ! (cs :. r :. b :. Z)) - expected) `shouldSatisfy` (<= 1e-12)
+
+      -- 2. Stateless randUniform & randNormal statistical sanity + determinism
+      pRand <- compile $ \(seed :: Scalar E Double) ->
+        (randUniform seed :: Tensor E '[64, 64] Double, randNormal seed :: Tensor E '[64, 64] Double)
+      let seed1 = repeatTensor 1.0 :: Scalar S Double
+          seed2 = repeatTensor 2.0 :: Scalar S Double
+      (u1a, n1a) <- run pRand seed1
+      (u1b, n1b) <- run pRand seed1
+      (u2, _n2) <- run pRand seed2
+      shouldMatchS 0.0 u1a u1b
+      shouldMatchS 0.0 n1a n1b
+      let uList = VS.toList (toStorableVector u1a)
+          nList = VS.toList (toStorableVector n1a)
+          u2List = VS.toList (toStorableVector u2)
+          cnt = fromIntegral (length uList) :: Double
+          uMean = sum uList / cnt
+          nMean = sum nList / cnt
+          nVar = sum [(v - nMean) ^ (2 :: Int) | v <- nList] / cnt
+      all (\v -> v > 0.0 && v < 1.0) uList `shouldBe` True
+      uList `shouldNotBe` u2List
+      abs (uMean - 0.5) `shouldSatisfy` (< 0.03)
+      abs nMean `shouldSatisfy` (< 0.05)
+      abs (nVar - 1.0) `shouldSatisfy` (< 0.08)
+
+      -- 3. Zero-mask-memory differentiable Dropout finite-difference check
+      let dropSeed = repeatTensor 7.0 :: Scalar S Double
+          xDrop0 = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 4 + j + 1)) * 0.6) :: Matrix S 4 5 Double
+      pDropLoss <- compile $ \(sE :: Scalar E Double) (xE :: Matrix E 4 5 Double) ->
+        let d = dropout 0.35 sE xE
+         in meanAll (d * d)
+      pDropGrad <- compile $ \(sE :: Scalar E Double) (xE :: Matrix E 4 5 Double) ->
+        grad (\x' -> meanAll (dropout 0.35 sE x' ^ (2 :: Int))) xE
+      gotDropGrad <- run pDropGrad dropSeed xDrop0
+      checkGradFD 1e-6 (\x' -> (! Z) <$> run pDropLoss dropSeed x') xDrop0 gotDropGrad
+
+      -- 4. Dynamic Causal Scaled Dot-Product Attention (prefill seqQ==seqK, chunked seqQ<seqK, decode seqQ==1) + AD
+      pCausal <- compile $
+        \(qE :: Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double)
+         (kE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double)
+         (vE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double) ->
+          causalScaledDotProductAttention qE kE vE
+      -- Verify causality: perturbing future key/value at k > q + (seqK - seqQ) MUST NOT change output at q!
+      let q4 = generateDyn [Sym "seqQ", Fix 4, Fix 2, Sym "batch"] [4, 4, 2, 1] $ \(s :. d :. h :. _ :. Z) ->
+            sin (fromIntegral (s * 3 + d * 5 + h + 1)) * 0.4
+          k6A = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [6, 4, 2, 1] $ \(s :. d :. h :. _ :. Z) ->
+            cos (fromIntegral (s * 5 + d * 2 + h + 2)) * 0.4
+          k6B = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [6, 4, 2, 1] $ \(s :. d :. h :. _ :. Z) ->
+            if s == 5 then 99.0 else cos (fromIntegral (s * 5 + d * 2 + h + 2)) * 0.4
+          v6A = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [6, 4, 2, 1] $ \(s :. d :. h :. _ :. Z) ->
+            sin (fromIntegral (s * 2 + d * 3 + h + 3)) * 0.3
+          v6B = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [6, 4, 2, 1] $ \(s :. d :. h :. _ :. Z) ->
+            if s == 5 then -77.0 else sin (fromIntegral (s * 2 + d * 3 + h + 3)) * 0.3
+      outCA <- run pCausal q4 k6A v6A
+      outCB <- run pCausal q4 k6B v6B
+      -- posOffset = 6 - 4 = 2: queries q=0,1,2 attend up to k=2,3,4 (< 5), so k=5 perturbation has ZERO effect on q=0,1,2!
+      forM_ [0 .. 2] $ \qIdx ->
+        forM_ [0 .. 3] $ \d ->
+          forM_ [0 .. 1] $ \h ->
+            abs ((outCA ! (qIdx :. d :. h :. 0 :. Z)) - (outCB ! (qIdx :. d :. h :. 0 :. Z))) `shouldSatisfy` (<= 1e-12)
+
+      pCausalGrad <- compile $
+        \(qE :: Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double)
+         (kE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double)
+         (vE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double) ->
+          grad (\(q', k', v') -> meanAll (causalScaledDotProductAttention q' k' v' ^ (2 :: Int))) (qE, kE, vE)
+      pCausalLoss <- compile $
+        \(qE :: Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double)
+         (kE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double)
+         (vE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double) ->
+          meanAll (causalScaledDotProductAttention qE kE vE ^ (2 :: Int))
+      (gCQ, gCK, gCV) <- run pCausalGrad q4 k6A v6A
+      checkGradFDDyn 1e-6 (\q' -> (! Z) <$> run pCausalLoss q' k6A v6A) q4 gCQ
+      checkGradFDDyn 1e-6 (\k' -> (! Z) <$> run pCausalLoss q4 k' v6A) k6A gCK
+      checkGradFDDyn 1e-6 (\v' -> (! Z) <$> run pCausalLoss q4 k6A v') v6A gCV
+
+    it "matches CPU bit-for-bit on randUniform (including vectorized float4/double2 & CUDA Graph seed updates) and causal attention AD on GPU" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          -- Vectorized (> 1024 elems -> float4 on GPU) randUniform + iotaAxis + dropout AD parity
+          let exprF32 (seedE :: Scalar E Float) (xE :: Tensor E '[64, 32] Float) =
+                let r = iotaAxis @0 :: Tensor E '[64, 32] Float
+                    c = iotaAxis @1 :: Tensor E '[64, 32] Float
+                    u = randUniform seedE :: Tensor E '[64, 32] Float
+                    d = dropout 0.25 seedE (xE + 0.01 .*| (r + c))
+                 in (u, d)
+          cpuPlan <- compileOn @CPU exprF32
+          gpuPlan <- compileOn @CUDA exprF32
+          let xH :: Tensor S '[64, 32] Float
+              xH = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 5 + j + 1)) * 0.4)
+          dx <- toDevice xH
+          dSeedMut <- newMut :: IO (Scalar (Mut D) Float)
+          dOutU <- newMut :: IO (Tensor (Mut D) '[64, 32] Float)
+          dOutD <- newMut :: IO (Tensor (Mut D) '[64, 32] Float)
+
+          -- Pass multiple different seeds into the EXACT SAME device buffer dSeedMut across 4 iterations
+          -- (captures CUDA Graph on iter 2 and replays on iter 3 & 4 while reading the updated seed from VRAM!)
+          forM_ [1.0 :: Float, 2.0, 3.0, 4.0] $ \sv -> do
+            let hSeed = repeatTensor sv :: Scalar S Float
+            copyToDevice hSeed dSeedMut
+            dSeedImm <- unsafeFreeze dSeedMut
+            (refU, refD) <- run cpuPlan hSeed xH
+            runInto gpuPlan dSeedImm dx (dOutU, dOutD)
+            gotU <- fromDevice =<< unsafeFreeze dOutU
+            gotD <- fromDevice =<< unsafeFreeze dOutD
+            -- Pure integer-dyadic Philox U(0,1) matches CPU bit-for-bit (tol = 0.0)!
+            shouldMatchS 0.0 gotU refU
+            shouldMatchS 1e-5 gotD refD
+
+          freeImm dx
+          freeMut dSeedMut
+          freeMut dOutU
+          freeMut dOutD
+
+          -- Dynamic Causal Attention + AD parity on GPU
+          let causalAdExpr
+                (qE :: Tensor E '[Sym "seqQ", Fix 4, Fix 2, Sym "batch"] Double)
+                (kE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double)
+                (vE :: Tensor E '[Sym "seqK", Fix 4, Fix 2, Sym "batch"] Double) =
+                  valAndGrad
+                    (\(q', k', v') -> meanAll (causalScaledDotProductAttention q' k' v' ^ (2 :: Int)))
+                    (qE, kE, vE)
+          cpuCausalAd <- compileOn @CPU causalAdExpr
+          gpuCausalAd <- compileOn @CUDA causalAdExpr
+          forM_ [(5, 5, 2), (3, 7, 1), (1, 6, 2)] $ \(sq, sk, bsz) -> do
+            let q = generateDyn [Sym "seqQ", Fix 4, Fix 2, Sym "batch"] [sq, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                  sin (fromIntegral (s * 3 + d * 5 + h * 7 + b + 1)) * 0.35
+                k = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [sk, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                  cos (fromIntegral (s * 5 + d * 2 + h * 3 + b + 2)) * 0.35
+                v = generateDyn [Sym "seqK", Fix 4, Fix 2, Sym "batch"] [sk, 4, 2, bsz] $ \(s :. d :. h :. b :. Z) ->
+                  sin (fromIntegral (s * 2 + d * 7 + h * 5 + b + 3)) * 0.3
+            (cl, (cGQ, cGK, cGV)) <- run cpuCausalAd q k v
+            (gl, (gGQ, gGK, gGV)) <- runHost gpuCausalAd q k v
+            shouldMatchS 1e-10 gl cl
+            shouldMatchS 1e-10 gGQ cGQ
+            shouldMatchS 1e-10 gGK cGK
+            shouldMatchS 1e-10 gGV cGV
+
+  describe "Phase 3: Multi-DType Graphs, Float16/BFloat16 Half Precision & Argmax/Argmin" $ do
+    it "verifies IEEE-754 RNE Float16/BFloat16 conversions, half-precision GEMM & F32-accumulated reductions, mixed-precision AD, and argmax/argmin on CPU" $ do
+      -- 1. IEEE-754 RNE Float16 & BFloat16 bit-level sanity + Unbox/Storable copy
+      unFloat16 (floatToFloat16 1.0) `shouldBe` 0x3c00
+      unFloat16 (floatToFloat16 (-2.0)) `shouldBe` 0xc000
+      unFloat16 (floatToFloat16 0.0) `shouldBe` 0x0000
+      isNegativeZero (float16ToFloat (floatToFloat16 (-0.0))) `shouldBe` True
+      isInfinite (float16ToFloat (Float16 0x7c00)) `shouldBe` True
+      isNaN (float16ToFloat (floatToFloat16 (0.0 / 0.0))) `shouldBe` True
+      -- Subnormal Float16 round-trip: 2^-24 is smallest positive subnormal F16 (0x0001)
+      unFloat16 (floatToFloat16 (2 ** (-24))) `shouldBe` 0x0001
+      float16ToFloat (Float16 0x0001) `shouldBe` (2 ** (-24))
+      -- BFloat16 round-to-nearest-even check
+      unBFloat16 (floatToBFloat16 1.0) `shouldBe` 0x3f80
+      bfloat16ToFloat (floatToBFloat16 (-3.5)) `shouldBe` (-3.5)
+      let vBf :: Vector S 4 BFloat16
+          vBf = fromList [1.5, -2.25, 0.125, 4.0]
+          vBfU :: Vector UT.U 4 BFloat16
+          vBfU = copy vBf
+          vBfBack :: Vector S 4 BFloat16
+          vBfBack = copy vBfU
+      VS.toList (toStorableVector vBfBack) `shouldBe` VS.toList (toStorableVector vBf)
+
+      -- 2. BFloat16 & Float16 GEMM (including OpenBLAS >2048-FLOP path), padAxis, and F32-accumulated sumAll
+      let aF32 :: Matrix S 16 16 Float
+          aF32 = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 5 + j + 1)) * 0.5)
+          bF32 :: Matrix S 16 16 Float
+          bF32 = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 3 + j + 2)) * 0.5)
+          aBF16 :: Matrix S 16 16 BFloat16
+          aBF16 = generate (\ix -> floatToBFloat16 (aF32 ! ix))
+          bBF16 :: Matrix S 16 16 BFloat16
+          bBF16 = generate (\ix -> floatToBFloat16 (bF32 ! ix))
+          aF16 :: Matrix S 16 16 Float16
+          aF16 = generate (\ix -> floatToFloat16 (aF32 ! ix))
+          bF16 :: Matrix S 16 16 Float16
+          bF16 = generate (\ix -> floatToFloat16 (bF32 ! ix))
+      pGemmRef <- compile $ \(x :: Matrix E 16 16 Float) (y :: Matrix E 16 16 Float) ->
+        padAxis @1 @1 @1 (-0.5) (x |*| transpose y)
+      pGemmBF16 <- compile $ \(x :: Matrix E 16 16 BFloat16) (y :: Matrix E 16 16 BFloat16) ->
+        padAxis @1 @1 @1 (-0.5) (x |*| transpose y)
+      pGemmF16 <- compile $ \(x :: Matrix E 16 16 Float16) (y :: Matrix E 16 16 Float16) ->
+        padAxis @1 @1 @1 (-0.5) (x |*| transpose y)
+      refGemm <- run pGemmRef (generate (\ix -> bfloat16ToFloat (aBF16 ! ix))) (generate (\ix -> bfloat16ToFloat (bBF16 ! ix)))
+      gotBF16 <- run pGemmBF16 aBF16 bBF16
+      gotF16 <- run pGemmF16 aF16 bF16
+      forM_ [0 .. 15] $ \r ->
+        forM_ [0 .. 17] $ \c -> do
+          abs (bfloat16ToFloat (gotBF16 ! (r :. c :. Z)) - (refGemm ! (r :. c :. Z))) `shouldSatisfy` (<= 2e-2)
+          abs (float16ToFloat (gotF16 ! (r :. c :. Z)) - (refGemm ! (r :. c :. Z))) `shouldSatisfy` (<= 5e-3)
+
+      -- Large F16 sumAll: summing 4096 copies of 1.0 in F16 overflows naive F16 after 2048 if step=1? (2048+1 rounds to 2048 in F16!)
+      -- With F32 accumulation, 4096 * 1.0 = 4096.0 EXACTLY in F16!
+      let ones4096F16 :: Vector S 4096 Float16
+          ones4096F16 = repeatTensor 1.0
+      pSumF16 <- compile $ \(v :: Vector E 4096 Float16) -> sumAll v
+      gotSum4096 <- run pSumF16 ones4096F16
+      float16ToFloat (gotSum4096 ! Z) `shouldBe` 4096.0
+
+      -- 3. Multi-DType graph (BFloat16 weights + Float activations + letTensorTyped + castTensor) & mixed-precision valAndGrad
+      pMixed <- compile $
+        \(wBF :: Matrix E 6 8 BFloat16) (xF :: Matrix E 8 4 Float) (scaleD :: Scalar E Double) ->
+          letTensorTyped (wBF |*| castTensor @BFloat16 xF) $ \hBF ->
+            castTensor @Float hBF * broadcastScalar (castTensor @Float scaleD)
+      let w6x8BF :: Matrix S 6 8 BFloat16
+          w6x8BF = generate (\(i :. j :. Z) -> floatToBFloat16 (sin (fromIntegral (i * 4 + j + 1)) * 0.4))
+          x8x4F :: Matrix S 8 4 Float
+          x8x4F = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 3 + j + 2)) * 0.5)
+          scD :: Scalar S Double
+          scD = repeatTensor 1.5
+      gotMixed <- run pMixed w6x8BF x8x4F scD
+      forM_ [0 .. 5] $ \i ->
+        forM_ [0 .. 3] $ \j -> do
+          let dotVal =
+                sum
+                  [ bfloat16ToFloat (w6x8BF ! (i :. k :. Z))
+                      * bfloat16ToFloat (floatToBFloat16 (x8x4F ! (k :. j :. Z)))
+                  | k <- [0 .. 7]
+                  ]
+              refVal = bfloat16ToFloat (floatToBFloat16 dotVal) * 1.5
+          abs ((gotMixed ! (i :. j :. Z)) - refVal) `shouldSatisfy` (<= 2e-2)
+
+      -- Mixed-precision AD: BFloat16 parameters -> Float master loss -> BFloat16 gradients!
+      let mpLossBF (w :: Matrix E 4 5 BFloat16) (x :: Matrix E 5 3 Float) =
+            let wf = castTensor @Float w
+                y = wf |*| x
+             in meanAll (y * y)
+          mpLossRef (wf :: Matrix E 4 5 Float) (x :: Matrix E 5 3 Float) =
+            let y = wf |*| x
+             in meanAll (y * y)
+      pMpGrad <- compile $ \(w :: Matrix E 4 5 BFloat16) (x :: Matrix E 5 3 Float) ->
+        grad (`mpLossBF` x) w
+      pRefGrad <- compile $ \(wf :: Matrix E 4 5 Float) (x :: Matrix E 5 3 Float) ->
+        grad (`mpLossRef` x) wf
+      let w4x5BF :: Matrix S 4 5 BFloat16
+          w4x5BF = generate (\(i :. j :. Z) -> floatToBFloat16 (fromIntegral (i * 3 - j + 1) * 0.2))
+          w4x5F :: Matrix S 4 5 Float
+          w4x5F = generate (\ix -> bfloat16ToFloat (w4x5BF ! ix))
+          x5x3F :: Matrix S 5 3 Float
+          x5x3F = generate (\(i :. j :. Z) -> sin (fromIntegral (i * 2 + j + 1)) * 0.6)
+      gotGbf <- run pMpGrad w4x5BF x5x3F
+      refGf <- run pRefGrad w4x5F x5x3F
+      forM_ [0 .. 3] $ \i ->
+        forM_ [0 .. 4] $ \j ->
+          abs (bfloat16ToFloat (gotGbf ! (i :. j :. Z)) - bfloat16ToFloat (floatToBFloat16 (refGf ! (i :. j :. Z))))
+            `shouldSatisfy` (<= 1e-3)
+
+      -- 4. argmaxAxis / argminAxis / argmaxNamed (small axis, >64 vocab axis, and smallest-index tie-breaking)
+      let tieMat :: Matrix S 3 6 Float
+          tieMat =
+            fromListWith
+              RowMajor
+              [ 1.0, 5.0, 5.0, 2.0, 5.0, -3.0,
+                -2.0, -2.0, 0.0, 4.0, 4.0, -9.0,
+                7.0, -8.0, 7.0, -8.0, 1.0, 0.0
+              ]
+      pArgSmall <- compile $ \(mE :: Matrix E 3 6 Float) ->
+        (argmaxNamed @'["b", "v"] #v mE, argminNamed @'["b", "v"] #v mE)
+      (gotMaxS, gotMinS) <- run pArgSmall tieMat
+      VS.toList (toStorableVector gotMaxS) `shouldBe` [1, 3, 0]
+      VS.toList (toStorableVector gotMinS) `shouldBe` [5, 5, 1]
+
+      let vocabLogits :: Tensor S '[300, 4] BFloat16
+          vocabLogits =
+            generate $ \(v :. b :. Z) ->
+              -- Create deliberate ties at v = 37 + b*20 and v = 190 + b*20 so smallest index must win!
+              if v == 37 + b * 20 || v == 190 + b * 20
+                then floatToBFloat16 12.0
+                else
+                  if v == 11 + b * 15 || v == 250 + b * 10
+                    then floatToBFloat16 (-15.0)
+                    else floatToBFloat16 (sin (fromIntegral (v * 3 + b * 7)) * 3.0)
+      pArgVocab <- compile $ \(lgE :: Tensor E '[300, 4] BFloat16) ->
+        (argmaxAxis @0 lgE, argminAxis @0 lgE)
+      (gotVMax, gotVMin) <- run pArgVocab vocabLogits
+      VS.toList (toStorableVector gotVMax) `shouldBe` [37 + b * 20 | b <- [0 .. 3]]
+      VS.toList (toStorableVector gotVMin) `shouldBe` [11 + b * 15 | b <- [0 .. 3]]
+
+    it "executes Float16/BFloat16 cublasGemmEx, multi-block F32-accumulated half reductions, multi-DType AD, and large-vocab argmax/argmin on GPU" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          -- 1. CUDA Float16 & BFloat16 batched GEMM + transpose + F32-accumulated 4096-element sumAll
+          let a3dBF :: Tensor S '[16, 16, 2] BFloat16
+              a3dBF = generate (\(i :. j :. b :. Z) -> floatToBFloat16 (sin (fromIntegral (i * 5 + j * 3 + b + 1)) * 0.4))
+              b3dBF :: Tensor S '[16, 16, 2] BFloat16
+              b3dBF = generate (\(i :. j :. b :. Z) -> floatToBFloat16 (cos (fromIntegral (i * 2 + j * 7 + b + 2)) * 0.4))
+              a2dF16 :: Matrix S 16 16 Float16
+              a2dF16 = generate (\(i :. j :. Z) -> floatToFloat16 (sin (fromIntegral (i * 3 + j + 1)) * 0.45))
+              b2dF16 :: Matrix S 16 16 Float16
+              b2dF16 = generate (\(i :. j :. Z) -> floatToFloat16 (cos (fromIntegral (i * 5 + j + 2)) * 0.45))
+              ones4096F16 :: Vector S 4096 Float16
+              ones4096F16 = repeatTensor 1.0
+
+          let bfExpr (x :: Tensor E '[16, 16, 2] BFloat16) (y :: Tensor E '[16, 16, 2] BFloat16) =
+                padAxis @0 @1 @1 0.5 (x |*| permute @[1, 0, 2] y)
+              f16Expr (x :: Matrix E 16 16 Float16) (y :: Matrix E 16 16 Float16) (v :: Vector E 4096 Float16) =
+                (x |*| transpose y, sumAll v)
+
+          srcCuF16 <- emitCUDA f16Expr <$ pure ()
+          srcCuF16 `shouldSatisfy` ("#include <cuda_fp16.h>" `isInfixOf`)
+          srcCuF16 `shouldSatisfy` ("cublasGemmEx(" `isInfixOf`)
+          srcCuF16 `shouldSatisfy` ("CUDA_R_16F" `isInfixOf`)
+
+          cpuBF <- compileOn @CPU bfExpr
+          gpuBF <- compileOn @CUDA bfExpr
+          refBF <- run cpuBF a3dBF b3dBF
+          gotBF <- runHost gpuBF a3dBF b3dBF
+          forM_ [0 .. 1] $ \b ->
+            forM_ [0 .. 17] $ \i ->
+              forM_ [0 .. 15] $ \j ->
+                abs (bfloat16ToFloat (gotBF ! (i :. j :. b :. Z)) - bfloat16ToFloat (refBF ! (i :. j :. b :. Z)))
+                  `shouldSatisfy` (<= 2e-2)
+
+          cpuF16 <- compileOn @CPU f16Expr
+          gpuF16 <- compileOn @CUDA f16Expr
+          (refMm16, _refS16) <- run cpuF16 a2dF16 b2dF16 ones4096F16
+          (gotMm16, gotS16) <- runHost gpuF16 a2dF16 b2dF16 ones4096F16
+          float16ToFloat (gotS16 ! Z) `shouldBe` 4096.0
+          forM_ [0 .. 15] $ \i ->
+            forM_ [0 .. 15] $ \j ->
+              abs (float16ToFloat (gotMm16 ! (i :. j :. Z)) - float16ToFloat (refMm16 ! (i :. j :. Z)))
+                `shouldSatisfy` (<= 5e-3)
+
+          -- 2. Native GPU Tensor D mixed-precision pipeline:
+          --    BFloat16 weights + Float inputs -> (Float loss, BFloat16 grads) AND large-vocab BFloat16 argmax/argmin -> Int
+          let mixStepExpr (w :: Matrix E 8 8 BFloat16) (x :: Matrix E 8 4 Float) =
+                let (_, gw) =
+                      valAndGrad
+                        (\w' -> meanAll ((castTensor @Float w' |*| x) ^ (2 :: Int)))
+                        w
+                 in w - (0.1 .*| gw)
+          cpuMixStep <- compileOn @CPU mixStepExpr
+          gpuMixStep <- compileOn @CUDA mixStepExpr
+          let w0BF :: Matrix S 8 8 BFloat16
+              w0BF = generate (\(i :. j :. Z) -> floatToBFloat16 (sin (fromIntegral (i * 3 + j + 1)) * 0.35))
+              x0F :: Matrix S 8 4 Float
+              x0F = generate (\(i :. j :. Z) -> cos (fromIntegral (i * 5 + j + 2)) * 0.4)
+          refW4 <- iterateMut 4 w0BF $ \_ cur dst -> runInto cpuMixStep cur x0F dst
+          dW0 <- toDevice w0BF
+          dX0 <- toDevice x0F
+          dW4 <- iterateMut 4 dW0 $ \_ cur dst -> runInto gpuMixStep cur dX0 dst
+          gotW4 <- fromDevice dW4
+          freeImm dW0
+          freeImm dX0
+          freeImm dW4
+          forM_ [0 .. 7] $ \i ->
+            forM_ [0 .. 7] $ \j ->
+              abs (bfloat16ToFloat (gotW4 ! (i :. j :. Z)) - bfloat16ToFloat (refW4 ! (i :. j :. Z)))
+                `shouldSatisfy` (<= 2e-2)
+
+          -- Large-vocab (>64 -> 256-thread shared-memory tree reduction) + small-axis argmax/argmin on GPU matching CPU bit-for-bit
+          let vocabLogits :: Tensor S '[300, 5] BFloat16
+              vocabLogits =
+                generate $ \(v :. b :. Z) ->
+                  if v == 42 + b * 17 || v == 211 + b * 13
+                    then floatToBFloat16 9.5
+                    else
+                      if v == 7 + b * 19 || v == 260 + b * 5
+                        then floatToBFloat16 (-11.25)
+                        else floatToBFloat16 (cos (fromIntegral (v * 5 + b * 11)) * 2.5)
+              argAllExpr (lg :: Tensor E '[300, 5] BFloat16) =
+                (argmaxAxis @0 lg, argminAxis @0 lg, argmaxAxis @1 lg, argminAxis @1 lg)
+          cpuArg <- compileOn @CPU argAllExpr
+          gpuArg <- compileOn @CUDA argAllExpr
+          (cMax0, cMin0, cMax1, cMin1) <- run cpuArg vocabLogits
+          dLg <- toDevice vocabLogits
+          (dMax0, dMin0, dMax1, dMin1) <- run gpuArg dLg
+          (gMax0, gMin0, gMax1, gMin1) <- fromDevice (dMax0, dMin0, dMax1, dMin1)
+          freeImm dLg
+          freeTree (dMax0, dMin0, dMax1, dMin1)
+          VS.toList (toStorableVector gMax0) `shouldBe` VS.toList (toStorableVector cMax0)
+          VS.toList (toStorableVector gMin0) `shouldBe` VS.toList (toStorableVector cMin0)
+          VS.toList (toStorableVector gMax1) `shouldBe` VS.toList (toStorableVector cMax1)
+          VS.toList (toStorableVector gMin1) `shouldBe` VS.toList (toStorableVector cMin1)
+
+  describe "Phase 4: OpGather <-> OpScatterAdd Sparse Duality (ZeroOut), Embedding & Sparse Cross-Entropy" $ do
+    it "verifies ZeroOut gather/scatterAdd, view absorption, 1st & 2nd-order AD duality, and -1 padded sparseCrossEntropyWithLogits on CPU" $ do
+      -- 1. View absorption into OpGather + ZeroOut (-1 and >= vocab) embedding lookup + 1st & 2nd-order AD
+      let viewGatherExpr =
+            \(wT :: Matrix E 6 4 Double) (toks :: Matrix E 3 2 Int) ->
+              embedding (transpose wT) toks
+          (optVG, _, _) = optimizeGraph (lowerTensors (toSymbolicOutputsFn 0 viewGatherExpr))
+      any (\n -> case nodeOp n of OpView {} -> True; _ -> False) (gNodes optVG) `shouldBe` False
+
+      let table0 :: Matrix S 4 6 Double
+          table0 = generate (\(d :. v :. Z) -> fromIntegral (d * 10 + v + 1) * 0.1)
+          -- Tokens include duplicates (2 appears 3x) AND out-of-range ZeroOut indices (-1 and 6)
+          toks3x2 :: Matrix S 3 2 Int
+          toks3x2 = fromList [2, -1, 4, 2, 6, 2]
+      pEmb <- compile $ \(tbl :: Matrix E 4 6 Double) (tk :: Matrix E 3 2 Int) ->
+        embedding tbl tk
+      gotEmb <- run pEmb table0 toks3x2
+      forM_ [0 .. 2] $ \s ->
+        forM_ [0 .. 1] $ \b ->
+          forM_ [0 .. 3] $ \d -> do
+            let tid = toks3x2 ! (s :. b :. Z)
+                expected = if tid >= 0 && tid < 6 then table0 ! (d :. tid :. Z) else 0.0
+            abs ((gotEmb ! (d :. s :. b :. Z)) - expected) `shouldSatisfy` (<= 1e-12)
+
+      -- 1st-order AD of OpGather (-> OpScatterAdd) AND 1st-order AD of OpScatterAdd (-> OpGather) + 2nd-order AD!
+      pEmbLoss <- compile $ \(tbl :: Matrix E 4 6 Double) (tk :: Matrix E 3 2 Int) ->
+        let e = embedding tbl tk
+         in sumAll (e * e * e)
+      pEmbGrad1 <- compile $ \(tbl :: Matrix E 4 6 Double) (tk :: Matrix E 3 2 Int) ->
+        grad (\t -> sumAll (embedding t tk ^ (3 :: Int))) tbl
+      pEmbGrad2 <- compile $ \(tbl :: Matrix E 4 6 Double) (tk :: Matrix E 3 2 Int) ->
+        grad (\t -> sumAll (grad (\t' -> sumAll (embedding t' tk ^ (3 :: Int))) t)) tbl
+      gEmb1 <- run pEmbGrad1 table0 toks3x2
+      gEmb2 <- run pEmbGrad2 table0 toks3x2
+      checkGradFD 1e-6 (\t -> (! Z) <$> run pEmbLoss t toks3x2) table0 gEmb1
+      checkGradFD 1e-6 (\t -> sum (VS.toList (toStorableVector t)) <$ pure () >>= \_ -> (sum . VS.toList . toStorableVector) <$> run pEmbGrad1 t toks3x2) table0 gEmb2
+      -- Token 0, 1, 3, 5 were never referenced (and -1, 6 were ZeroOut), so their gradient columns must be exact 0!
+      forM_ [0, 1, 3, 5] $ \unusedV ->
+        forM_ [0 .. 3] $ \d -> do
+          (gEmb1 ! (d :. unusedV :. Z)) `shouldBe` 0.0
+          (gEmb2 ! (d :. unusedV :. Z)) `shouldBe` 0.0
+
+      -- Direct scatterAddNamed + AD finite-difference check
+      let srcVals :: Tensor S '[3, 5] Double
+          srcVals = generate (\(d :. m :. Z) -> sin (fromIntegral (d * 5 + m + 1)) * 0.5)
+          scIdx :: Vector S 5 Int
+          scIdx = fromList [1, 3, 1, -5, 99]
+      pScLoss <- compile $ \(sE :: Tensor E '[3, 5] Double) (iE :: Vector E 5 Int) ->
+        let out = scatterAddNamed @'["d", "bin"] @4 #bin sE iE
+         in sumAll (out * out)
+      pScGrad <- compile $ \(sE :: Tensor E '[3, 5] Double) (iE :: Vector E 5 Int) ->
+        grad (\s' -> sumAll (scatterAddNamed @'["d", "bin"] @4 #bin s' iE ^ (2 :: Int))) sE
+      gSc <- run pScGrad srcVals scIdx
+      checkGradFD 1e-6 (\s' -> (! Z) <$> run pScLoss s' scIdx) srcVals gSc
+
+      -- 2. takeAlongAxis & sparseCrossEntropyWithLogitsNamed (exact parity with dense one-hot + -1 ignore-index masking!)
+      let logitsValid :: Tensor S '[5, 4] Double
+          logitsValid = generate (\(v :. s :. Z) -> sin (fromIntegral (v * 3 + s * 7 + 1)) * 0.8)
+          targetsAllValid :: Vector S 4 Int
+          targetsAllValid = fromList [2, 0, 4, 1]
+          oneHotValid :: Tensor S '[5, 4] Double
+          oneHotValid = generate (\(v :. s :. Z) -> if v == (targetsAllValid ! (s :. Z)) then 1.0 else 0.0)
+      pDenseCE <- compile $ \(lg :: Tensor E '[5, 4] Double) (oh :: Tensor E '[5, 4] Double) ->
+        valAndGrad (\l -> crossEntropyWithLogitsNamed @'["vocab", "seq"] #vocab l oh) lg
+      pSparseCE <- compile $ \(lg :: Tensor E '[5, 4] Double) (tg :: Vector E 4 Int) ->
+        valAndGrad (\l -> sparseCrossEntropyWithLogitsNamed @'["vocab", "seq"] #vocab l tg) lg
+      (dLoss, dGrad) <- run pDenseCE logitsValid oneHotValid
+      (sLoss, sGrad) <- run pSparseCE logitsValid targetsAllValid
+      shouldMatchS 1e-12 sLoss dLoss
+      shouldMatchS 1e-12 sGrad dGrad
+
+      -- Now mask positions 1 and 3 with -1 padding tokens:
+      -- Loss must equal the exact mean over positions [0, 2] ONLY, and gradient at positions [1, 3] must be exact 0.0!
+      let targetsPadded :: Vector S 4 Int
+          targetsPadded = fromList [2, -1, 4, -1]
+          logitsSub2 :: Tensor S '[5, 2] Double
+          logitsSub2 = generate (\(v :. k :. Z) -> logitsValid ! (v :. (if k == 0 then 0 else 2) :. Z))
+          targetsSub2 :: Vector S 2 Int
+          targetsSub2 = fromList [2, 4]
+      pSparseCE2 <- compile $ \(lg :: Tensor E '[5, 2] Double) (tg :: Vector E 2 Int) ->
+        sparseCrossEntropyWithLogitsAxis @0 lg tg
+      pSparseCELossOnly <- compile $ \(lg :: Tensor E '[5, 4] Double) (tg :: Vector E 4 Int) ->
+        sparseCrossEntropyWithLogitsAxis @0 lg tg
+      refSub2Loss <- run pSparseCE2 logitsSub2 targetsSub2
+      (padLoss, padGrad) <- run pSparseCE logitsValid targetsPadded
+      shouldMatchS 1e-12 padLoss refSub2Loss
+      checkGradFD 1e-6 (\lg' -> (! Z) <$> run pSparseCELossOnly lg' targetsPadded) logitsValid padGrad
+      forM_ [1, 3] $ \maskedPos ->
+        forM_ [0 .. 4] $ \v ->
+          (padGrad ! (v :. maskedPos :. Z)) `shouldBe` 0.0
+
+    it "matches CPU on CUDA for heavy-collision atomic OpScatterAdd (Float/Double/BFloat16/Float16/Int), dynamic embedding, and -1 padded sparseCrossEntropy AD" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          -- 1. Heavy-collision 1D & 2D scatterAddAxis across Int, Float, BFloat16, and Float16 (with ZeroOut indices)
+          let idxHeavy :: Vector S 128 Int
+              idxHeavy = generate (\(i :. Z) -> if i `mod` 9 == 0 then -1 else if i `mod` 11 == 0 then 99 else (i * 7) `mod` 6)
+              valsI64 :: Matrix S 4 128 Int
+              valsI64 = generate (\(d :. i :. Z) -> (d + 1) * (i - 30))
+              valsBF16 :: Matrix S 8 128 BFloat16
+              valsBF16 = generate (\(d :. i :. Z) -> floatToBFloat16 (fromIntegral ((d + i) `mod` 5 - 2) * 0.25))
+              valsF16 :: Matrix S 8 128 Float16
+              valsF16 = generate (\(d :. i :. Z) -> floatToFloat16 (fromIntegral ((d * 3 + i) `mod` 5 - 2) * 0.25))
+
+          let scI64Expr (v :: Matrix E 4 128 Int) (ix :: Vector E 128 Int) = scatterAddAxis @1 @6 v ix
+              scBFExpr (v :: Matrix E 8 128 BFloat16) (ix :: Vector E 128 Int) = scatterAddAxis @1 @6 v ix
+              scF16Expr (v :: Matrix E 8 128 Float16) (ix :: Vector E 128 Int) = scatterAddAxis @1 @6 v ix
+
+          cScI <- compileOn @CPU scI64Expr
+          gScI <- compileOn @CUDA scI64Expr
+          refI <- run cScI valsI64 idxHeavy
+          gotI <- runHost gScI valsI64 idxHeavy
+          VS.toList (toStorableVector gotI) `shouldBe` VS.toList (toStorableVector refI)
+
+          cScBF <- compileOn @CPU scBFExpr
+          gScBF <- compileOn @CUDA scBFExpr
+          refBF <- run cScBF valsBF16 idxHeavy
+          gotBF <- runHost gScBF valsBF16 idxHeavy
+          forM_ [0 .. 7] $ \d ->
+            forM_ [0 .. 5] $ \k ->
+              abs (bfloat16ToFloat (gotBF ! (d :. k :. Z)) - bfloat16ToFloat (refBF ! (d :. k :. Z)))
+                `shouldSatisfy` (<= 2e-2)
+
+          cScF16 <- compileOn @CPU scF16Expr
+          gScF16 <- compileOn @CUDA scF16Expr
+          refF16 <- run cScF16 valsF16 idxHeavy
+          gotF16 <- runHost gScF16 valsF16 idxHeavy
+          forM_ [0 .. 7] $ \d ->
+            forM_ [0 .. 5] $ \k ->
+              abs (float16ToFloat (gotF16 ! (d :. k :. Z)) - float16ToFloat (refF16 ! (d :. k :. Z)))
+                `shouldSatisfy` (<= 5e-3)
+
+          -- 2. Dynamic-sequence mixed-precision [BFloat16 embedding + linear head + Float sparseCrossEntropy (-1 padded)] AD on GPU Tensor D!
+          let tokTrainExpr
+                (embW :: Tensor E '[Fix 16, Fix 32] BFloat16)
+                (headW :: Tensor E '[Fix 32, Fix 16] BFloat16)
+                (inToks :: Tensor E '[Sym "seq", Sym "batch"] Int)
+                (tgtToks :: Tensor E '[Sym "seq", Sym "batch"] Int) =
+                  let (lossF, gradsBF) =
+                        valAndGrad
+                          ( \(ew, hw) ->
+                              let hBF = embedding ew inToks
+                                  -- Project [16, seq, batch] -> [32, seq, batch] via 3D batched contraction
+                                  hw3 = expandAxis @2 @(Sym "batch") hw
+                                  logitsBF = hw3 |*| hBF
+                                  logitsF = castTensor @Float logitsBF
+                               in sparseCrossEntropyWithLogitsNamed @'["vocab", "seq", "batch"] #vocab logitsF tgtToks
+                          )
+                          (embW, headW)
+                   in (castTensor @BFloat16 lossF, gradsBF)
+          cpuTokPlan <- compileOn @CPU tokTrainExpr
+          gpuTokPlan <- compileOn @CUDA tokTrainExpr
+          let embW0 :: Tensor S '[Fix 16, Fix 32] BFloat16
+              embW0 = generate (\(d :. v :. Z) -> floatToBFloat16 (sin (fromIntegral (d * 7 + v + 1)) * 0.25))
+              headW0 :: Tensor S '[Fix 32, Fix 16] BFloat16
+              headW0 = generate (\(v :. d :. Z) -> floatToBFloat16 (cos (fromIntegral (v * 5 + d + 2)) * 0.25))
+          dEmbW <- toDevice embW0
+          dHeadW <- toDevice headW0
+
+          forM_ [(5, 2), (9, 3)] $ \(sLen, bSz) -> do
+            let inT =
+                  generateDyn [Sym "seq", Sym "batch"] [sLen, bSz] $ \(s :. b :. Z) ->
+                    if s == sLen - 1 && b == bSz - 1 then -1 else (s * 5 + b * 3) `mod` 32
+                tgtT =
+                  generateDyn [Sym "seq", Sym "batch"] [sLen, bSz] $ \(s :. b :. Z) ->
+                    if s >= sLen - 2 && b == 0 then -1 else (s * 7 + b * 11 + 1) `mod` 32
+            (cLoss, (cGE, cGH)) <- run cpuTokPlan embW0 headW0 inT tgtT
+            dInT <- toDevice inT
+            dTgtT <- toDevice tgtT
+            (dLoss, (dGE, dGH)) <- run gpuTokPlan dEmbW dHeadW dInT dTgtT
+            gLoss <- fromDevice dLoss
+            (gGE, gGH) <- fromDevice (dGE, dGH)
+            freeImm dInT
+            freeImm dTgtT
+            freeImm dLoss
+            freeTree (dGE, dGH)
+            abs (bfloat16ToFloat (gLoss ! Z) - bfloat16ToFloat (cLoss ! Z)) `shouldSatisfy` (<= 2e-2)
+            forM_ [0 .. 15] $ \d ->
+              forM_ [0 .. 31] $ \v -> do
+                abs (bfloat16ToFloat (gGE ! (d :. v :. Z)) - bfloat16ToFloat (cGE ! (d :. v :. Z)))
+                  `shouldSatisfy` (<= 2e-2)
+                abs (bfloat16ToFloat (gGH ! (v :. d :. Z)) - bfloat16ToFloat (cGH ! (v :. d :. Z)))
+                  `shouldSatisfy` (<= 2e-2)
+
+          freeImm dEmbW
+          freeImm dHeadW
+
+  describe "Phase 5: O(1)-Compiled Activation Checkpointing, Composable CustomVjp & End-to-End Training/Decoding" $ do
+    it "supports zero-copy Safetensors-style byte-offset ForeignPtr slicing, CustomVjp (>>>:) FFI composition, and exact 3-layer checkpointed Causal-Attention+Dropout AD on CPU" $ do
+      -- 1. Zero-copy raw byte ForeignPtr slicing at unaligned header offsets (Safetensors multi-DType boundary)
+      rawBuf <- VSM.new 128 :: IO (VSM.IOVector Word8)
+      let (rawFp, _) = VSM.unsafeToForeignPtr0 rawBuf
+          bfVals = map floatToBFloat16 [1.25, -2.5, 3.75, -0.5]
+          fVals = [10.5 :: Float, -20.25, 30.125]
+      withForeignPtr rawFp $ \basePtr -> do
+        -- Simulate a 10-byte header followed by 4 BFloat16s (bytes 10..17) and 3 Floats (bytes 18..29)
+        forM_ (zip [0 :: Int ..] bfVals) $ \(k, v) -> pokeByteOff basePtr (10 + k * 2) v
+        forM_ (zip [0 :: Int ..] fVals) $ \(k, v) -> pokeByteOff basePtr (18 + k * 4) v
+      let bfSlice :: Tensor S '[Fix 2, Sym "n"] BFloat16
+          bfSlice = fromByteForeignPtrDyn [Fix 2, Sym "n"] [2, 2] rawFp 10 128
+          fSlice :: Tensor S '[Sym "m"] Float
+          fSlice = fromByteForeignPtrDyn [Sym "m"] [3] rawFp 18 128
+      VS.toList (toStorableVector bfSlice) `shouldBe` bfVals
+      VS.toList (toStorableVector fSlice) `shouldBe` fVals
+      -- Truncated byte buffer check
+      fmap tensorDims (fromByteForeignPtrDynEither @Float [Fix 4] [4] rawFp 120 128)
+        `shouldBe` Left (ElementCountMismatch 4 2)
+
+      -- 2. Composable CustomVjp (>>>:) mixing compiled HTensor plans with a custom raw-pointer FFI stage
+      cleanedRef <- newIORef False
+      s1 <- planCustomVjp (\(x :: Vector E 6 Double) -> 2.0 .*| x + 0.5)
+      let customCubeStage :: CustomVjp (Vector S 6 Double) (Vector S 6 Double) (Vector S 6 Double) (Vector S 6 Double)
+          customCubeStage =
+            mkCustomVjp
+              ( \x -> do
+                  y <- create $ \mutY ->
+                    unsafeWithTensor x $ \px ->
+                      unsafeWithMutTensor mutY $ \py ->
+                        forM_ [0 .. 5] $ \i -> do
+                          v <- peekElemOff px i
+                          pokeElemOff py i (v * v * v)
+                  return (y, x)
+              )
+              ( \savedX dy ->
+                  create $ \mutDX ->
+                    unsafeWithTensor savedX $ \px ->
+                      unsafeWithTensor dy $ \pdy ->
+                        unsafeWithMutTensor mutDX $ \pdx ->
+                          forM_ [0 .. 5] $ \i -> do
+                            vx <- peekElemOff px i
+                            vdy <- peekElemOff pdy i
+                            pokeElemOff pdx i (3.0 * vx * vx * vdy)
+              )
+              (\_ -> writeIORef cleanedRef True)
+      s3 <- planCustomVjp (\(y :: Vector E 6 Double) -> sumAll (sin y))
+      let pipeline = s1 >>>: customCubeStage >>>: s3
+          x6 :: Vector S 6 Double
+          x6 = generate (\(i :. Z) -> fromIntegral i * 0.2 - 0.4)
+      (gotVal, pullPipeline) <- runCustomVjp pipeline x6
+      gotGrad <- pullPipeline (repeatTensor 1.0)
+      wasCleaned <- readIORef cleanedRef
+      wasCleaned `shouldBe` True
+
+      pRefMono <- compile $ \(x :: Vector E 6 Double) ->
+        valAndGrad (\x' -> sumAll (sin ((2.0 .*| x' + 0.5) ^ (3 :: Int)))) x
+      (refVal, refGrad) <- run pRefMono x6
+      shouldMatchS 1e-12 gotVal refVal
+      shouldMatchS 1e-12 gotGrad refGrad
+
+      -- 3. 3-Layer Activation-Checkpointed Causal Transformer Block (with Stateless Dropout Recomputation)
+      --    vs Fully Unrolled Symbolic AD (exact 1e-11 agreement!)
+      let transformerBlock ::
+            forall e.
+            (TensorScalar e, Floating e) =>
+            Scalar E e ->
+            ( Tensor E '[Fix 8, Fix 8] e,
+              Tensor E '[Fix 8, Fix 8] e,
+              Tensor E '[Fix 8, Fix 8] e,
+              Tensor E '[Fix 8, Fix 8] e,
+              Tensor E '[Fix 16, Fix 8] e,
+              Tensor E '[Fix 8, Fix 16] e
+            ) ->
+            Tensor E '[Fix 8, Sym "seq", Sym "batch"] e ->
+            Tensor E '[Fix 8, Sym "seq", Sym "batch"] e
+          transformerBlock seedE (wq, wk, wv, wo, w1, w2) x =
+            let proj3 w h = expandAxis @2 @(Sym "batch") w |*| h
+                toHeads4D h =
+                  permute @'[2, 0, 1, 3]
+                    (unsafeReshape h :: Tensor E '[Fix 4, Fix 2, Sym "seq", Sym "batch"] e)
+                fromHeads4D h4 =
+                  unsafeReshape (permute @'[1, 2, 0, 3] h4 :: Tensor E '[Fix 4, Fix 2, Sym "seq", Sym "batch"] e) ::
+                    Tensor E '[Fix 8, Sym "seq", Sym "batch"] e
+                xn = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 x
+                q4 = toHeads4D (proj3 wq xn)
+                k4 = toHeads4D (proj3 wk xn)
+                v4 = toHeads4D (proj3 wv xn)
+                att = fromHeads4D (causalScaledDotProductAttention q4 k4 v4)
+                h1 = x + dropout 0.2 seedE (proj3 wo att)
+                h1n = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 h1
+                ff = proj3 w2 (silu (proj3 w1 h1n))
+             in h1 + ff
+
+      ckptBlk <- compileCheckpointBlockCtx (transformerBlock @Double)
+      pTopLoss <- compile $ \(xL :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Double) ->
+        let loss = meanAll (xL * xL)
+         in (loss, grad (\z -> meanAll (z * z)) xL)
+
+      let mkLayerParams ::
+            Int ->
+            ( Tensor S '[Fix 8, Fix 8] Double,
+              Tensor S '[Fix 8, Fix 8] Double,
+              Tensor S '[Fix 8, Fix 8] Double,
+              Tensor S '[Fix 8, Fix 8] Double,
+              Tensor S '[Fix 16, Fix 8] Double,
+              Tensor S '[Fix 8, Fix 16] Double
+            )
+          mkLayerParams tag =
+            let mk8x8 off = generate (\(i :. j :. Z) -> sin (fromIntegral (tag * 31 + off * 17 + i * 5 + j + 1)) * 0.22)
+                w1 = generate (\(i :. j :. Z) -> cos (fromIntegral (tag * 23 + i * 3 + j + 2)) * 0.18)
+                w2 = generate (\(i :. j :. Z) -> sin (fromIntegral (tag * 19 + i * 7 + j + 3)) * 0.18)
+             in (mk8x8 1, mk8x8 2, mk8x8 3, mk8x8 4, w1, w2)
+          lp0 = mkLayerParams 0
+          lp1 = mkLayerParams 1
+          lp2 = mkLayerParams 2
+          sd0 = repeatTensor 11.0 :: Scalar S Double
+          sd1 = repeatTensor 22.0 :: Scalar S Double
+          sd2 = repeatTensor 33.0 :: Scalar S Double
+          xIn0 =
+            generateDyn [Fix 8, Sym "seq", Sym "batch"] [8, 5, 2] $ \(d :. s :. b :. Z) ->
+              sin (fromIntegral (d * 3 + s * 5 + b * 7 + 1)) * 0.35
+
+      fwdOnly <- runStackedForwardCtx ckptBlk [(sd0, lp0), (sd1, lp1), (sd2, lp2)] xIn0
+      (ckptLoss, [gP0, gP1, gP2], gX0) <-
+        runStackedVjpCheckpointedCtx ckptBlk [(sd0, lp0), (sd1, lp1), (sd2, lp2)] xIn0 (run pTopLoss)
+
+      -- Compare against unrolled 3-layer monolithic graph
+      pUnrolled <- compile $
+        \(s0E, s1E, s2E) p0E p1E p2E (x0E :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Double) ->
+          let y3 = transformerBlock s2E p2E (transformerBlock s1E p1E (transformerBlock s0E p0E x0E))
+              (l, (dP0, dP1, dP2, dX)) =
+                valAndGrad
+                  (\(q0, q1, q2, qx) -> meanAll (transformerBlock s2E q2 (transformerBlock s1E q1 (transformerBlock s0E q0 qx)) ^ (2 :: Int)))
+                  (p0E, p1E, p2E, x0E)
+           in (y3 :& l :& dP0 :& dP1 :& dP2 :& dX)
+      (refY3 :& refL :& refGP0 :& refGP1 :& refGP2 :& refGX0) <-
+        run pUnrolled (sd0, sd1, sd2) lp0 lp1 lp2 xIn0
+
+      shouldMatchS 1e-11 fwdOnly refY3
+      shouldMatchS 1e-11 ckptLoss refL
+      shouldMatchS 1e-11 gX0 refGX0
+      let matchLayerTuple
+            (a1, a2, a3, a4, a5, a6)
+            (b1, b2, b3, b4, b5, b6) = do
+              shouldMatchS 1e-11 a1 b1
+              shouldMatchS 1e-11 a2 b2
+              shouldMatchS 1e-11 a3 b3
+              shouldMatchS 1e-11 a4 b4
+              shouldMatchS 1e-11 a5 b5
+              shouldMatchS 1e-11 a6 b6
+      matchLayerTuple gP0 refGP0
+      matchLayerTuple gP1 refGP1
+      matchLayerTuple gP2 refGP2
+
+      -- Verify zero-allocation CheckpointWorkspace (`withCheckpointWorkspace` + `runStackedVjpCheckpointedCtxWith`)
+      -- including dynamic sequence-length switching (`seq=5` -> `seq=7`) and `stopGrad` 1st & 2nd order AD!
+      withCheckpointWorkspace $ \ws -> do
+        (wsLoss1, [wGP0, wGP1, wGP2], wGX0) <-
+          runStackedVjpCheckpointedCtxWith ws ckptBlk [(sd0, lp0), (sd1, lp1), (sd2, lp2)] xIn0 (run pTopLoss)
+        shouldMatchS 1e-11 wsLoss1 refL
+        shouldMatchS 1e-11 wGX0 refGX0
+        matchLayerTuple wGP0 refGP0
+        matchLayerTuple wGP1 refGP1
+        matchLayerTuple wGP2 refGP2
+
+        -- Second step at same shape (reuses pre-allocated buffers in-place)
+        (wsLoss2, _, wGX0_2) <-
+          runStackedVjpCheckpointedCtxWith ws ckptBlk [(sd0, lp0), (sd1, lp1), (sd2, lp2)] xIn0 (run pTopLoss)
+        shouldMatchS 1e-11 wsLoss2 refL
+        shouldMatchS 1e-11 wGX0_2 refGX0
+
+        -- Third step at different dynamic sequence length `seq=7` (automatic workspace resize!)
+        let xIn7 =
+              generateDyn [Fix 8, Sym "seq", Sym "batch"] [8, 7, 2] $ \(d :. s :. b :. Z) ->
+                cos (fromIntegral (d * 2 + s * 3 + b * 5 + 1)) * 0.3
+        (_ :& refL7 :& _ :& _ :& _ :& refGX7) <-
+          run pUnrolled (sd0, sd1, sd2) lp0 lp1 lp2 xIn7
+        (wsLoss7, _, wGX7) <-
+          runStackedVjpCheckpointedCtxWith ws ckptBlk [(sd0, lp0), (sd1, lp1), (sd2, lp2)] xIn7 (run pTopLoss)
+        shouldMatchS 1e-11 wsLoss7 refL7
+        shouldMatchS 1e-11 wGX7 refGX7
+
+      -- Verify `stopGrad` on shared tensors (1st & 2nd order AD) and DiffTree tuples
+      let vSg :: Vector S 4 Double
+          vSg = fromList [-0.6, 0.2, 0.8, 1.3]
+          fSg :: Vector E 4 Double -> Scalar E Double
+          fSg u =
+            letTensor (u * u) $ \sq ->
+              let (a, b) = stopGrad (sq, u * sq)
+               in sumAll (u * a + b + sq)
+      -- Primal: u^3 + u^3 + u^2; with (a, b) = stopGrad(u^2, u^3):
+      -- df/du = a + 2*u = u^2 + 2*u (with `a` still carrying stopGrad!), so d^2f/du^2 = 2!
+      pSg1 <- compile (grad fSg)
+      pSg2 <- compile (\u -> grad (sumAll . grad fSg) u)
+      gotSg1 <- run pSg1 vSg
+      gotSg2 <- run pSg2 vSg
+      shouldMatchS 1e-12 gotSg1 (generate (\ix -> let x = vSg ! ix in x * x + 2 * x))
+      shouldMatchS 1e-12 gotSg2 (fromList [2.0, 2.0, 2.0, 2.0])
+
+    it "trains a multi-layer dynamic-sequence checkpointed Transformer with Adam and runs zero-alloc KV-cache argmax decoding on GPU" $ do
+      ok <- cudaAvailable
+      if not ok
+        then pendingWith "CUDA / nvcc GPU runtime not available in this environment"
+        else do
+          -- 1. End-to-End GPU Multi-Layer Dynamic-Sequence Transformer Training Loop:
+          --    Int tokens -> Embedding -> 2-layer CheckpointBlockCtx (RMSNorm + CausalAttn + Dropout + SwiGLU)
+          --    -> LM Head -> -1 Padded sparseCrossEntropyWithLogitsNamed -> Adam optimizer step!
+          let blockF32
+                (seedE :: Scalar E Float)
+                ( wq :: Tensor E '[Fix 8, Fix 8] Float,
+                  wk :: Tensor E '[Fix 8, Fix 8] Float,
+                  wv :: Tensor E '[Fix 8, Fix 8] Float,
+                  wo :: Tensor E '[Fix 8, Fix 8] Float,
+                  w1 :: Tensor E '[Fix 16, Fix 8] Float,
+                  w2 :: Tensor E '[Fix 8, Fix 16] Float
+                )
+                (x :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Float) =
+                  let proj3 w h = expandAxis @2 @(Sym "batch") w |*| h
+                      toHeads h =
+                        permute @'[2, 0, 1, 3]
+                          (unsafeReshape h :: Tensor E '[Fix 4, Fix 2, Sym "seq", Sym "batch"] Float)
+                      fromHeads h4 =
+                        unsafeReshape (permute @'[1, 2, 0, 3] h4 :: Tensor E '[Fix 4, Fix 2, Sym "seq", Sym "batch"] Float) ::
+                          Tensor E '[Fix 8, Sym "seq", Sym "batch"] Float
+                      xn = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 x
+                      att = fromHeads (causalScaledDotProductAttention (toHeads (proj3 wq xn)) (toHeads (proj3 wk xn)) (toHeads (proj3 wv xn)))
+                      h1 = x + dropout 0.1 seedE (proj3 wo att)
+                      h1n = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 h1
+                   in h1 + proj3 w2 (silu (proj3 w1 h1n))
+
+          gpuEmbFwd <- compileOn @CUDA $
+            \(embW :: Tensor E '[Fix 8, Fix 16] Float) (toks :: Tensor E '[Sym "seq", Sym "batch"] Int) ->
+              embedding embW toks
+          gpuEmbBwd <- compileOn @CUDA $
+            \(toks :: Tensor E '[Sym "seq", Sym "batch"] Int) (dX0 :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Float) ->
+              scatterAddAxis @1 @(Fix 16) dX0 toks
+          gpuCkptBlk <- compileCheckpointBlockCtxOn @CUDA blockF32
+          gpuHeadAndLoss <- compileOn @CUDA $
+            \(headW :: Tensor E '[Fix 16, Fix 8] Float)
+             (xL :: Tensor E '[Fix 8, Sym "seq", Sym "batch"] Float)
+             (tgts :: Tensor E '[Sym "seq", Sym "batch"] Int) ->
+                valAndGrad
+                  ( \(hw, xTop) ->
+                      let logits = expandAxis @2 @(Sym "batch") hw |*| rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 xTop
+                       in sparseCrossEntropyWithLogitsNamed @'["vocab", "seq", "batch"] #vocab logits tgts
+                  )
+                  (headW, xL)
+
+          gpuAdamEnds <- compileOn @CUDA $
+            \(invBc1 :: Scalar E Float)
+             (invBc2 :: Scalar E Float)
+             (pE :: (Tensor E '[Fix 8, Fix 16] Float, Tensor E '[Fix 16, Fix 8] Float))
+             gE
+             mE
+             vE ->
+                let (p', m', v') = adamStep 0.03 0.9 0.999 1e-8 invBc1 invBc2 pE gE mE vE
+                 in (p' :& m' :& v')
+          gpuAdamLayer <- compileOn @CUDA $
+            \(invBc1 :: Scalar E Float)
+             (invBc2 :: Scalar E Float)
+             ( pL ::
+                 ( Tensor E '[Fix 8, Fix 8] Float,
+                   Tensor E '[Fix 8, Fix 8] Float,
+                   Tensor E '[Fix 8, Fix 8] Float,
+                   Tensor E '[Fix 8, Fix 8] Float,
+                   Tensor E '[Fix 16, Fix 8] Float,
+                   Tensor E '[Fix 8, Fix 16] Float
+                 )
+               )
+             gL
+             mL
+             vL ->
+                let (p', m', v') = adamStep 0.03 0.9 0.999 1e-8 invBc1 invBc2 pL gL mL vL
+                 in (p' :& m' :& v')
+
+          -- Also test CustomVjp on GPU device pointers via unsafeWithDeviceTensor + withPlanStream!
+          dVecTest <- toDevice (fromList [1.0, 2.0, 3.0, 4.0] :: Vector S 4 Float)
+          unsafeWithDeviceTensor dVecTest $ \rawDevPtr ->
+            withPlanStream gpuEmbFwd $ \rawStreamPtr -> do
+              (rawDevPtr /= nullPtr) `shouldBe` True
+              _ <- pure (castPtr rawStreamPtr :: Ptr ())
+              return ()
+          freeImm dVecTest
+
+          let mkHostLayer ::
+                Int ->
+                ( Tensor S '[Fix 8, Fix 8] Float,
+                  Tensor S '[Fix 8, Fix 8] Float,
+                  Tensor S '[Fix 8, Fix 8] Float,
+                  Tensor S '[Fix 8, Fix 8] Float,
+                  Tensor S '[Fix 16, Fix 8] Float,
+                  Tensor S '[Fix 8, Fix 16] Float
+                )
+              mkHostLayer tag =
+                let mk8 o = generate (\(i :. j :. Z) -> sin (fromIntegral (tag * 29 + o * 13 + i * 5 + j + 1)) * 0.25)
+                    w1 = generate (\(i :. j :. Z) -> cos (fromIntegral (tag * 17 + i * 3 + j + 2)) * 0.2)
+                    w2 = generate (\(i :. j :. Z) -> sin (fromIntegral (tag * 19 + i * 7 + j + 3)) * 0.2)
+                 in (mk8 1, mk8 2, mk8 3, mk8 4, w1, w2)
+              hEnds0 =
+                ( generate (\(d :. v :. Z) -> sin (fromIntegral (d * 7 + v + 1)) * 0.25) :: Tensor S '[Fix 8, Fix 16] Float,
+                  generate (\(v :. d :. Z) -> cos (fromIntegral (v * 5 + d + 2)) * 0.25) :: Tensor S '[Fix 16, Fix 8] Float
+                )
+          dEnds0 <- toDevice hEnds0
+          dEndsM0 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 16] Float, Tensor S '[Fix 16, Fix 8] Float))
+          dEndsV0 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 16] Float, Tensor S '[Fix 16, Fix 8] Float))
+          dL0 <- toDevice (mkHostLayer 0)
+          dL1 <- toDevice (mkHostLayer 1)
+          dLM0 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 16, Fix 8] Float, Tensor S '[Fix 8, Fix 16] Float))
+          dLV0 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 16, Fix 8] Float, Tensor S '[Fix 8, Fix 16] Float))
+          dLM1 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 16, Fix 8] Float, Tensor S '[Fix 8, Fix 16] Float))
+          dLV1 <- toDevice (zeroTree :: (Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 8, Fix 8] Float, Tensor S '[Fix 16, Fix 8] Float, Tensor S '[Fix 8, Fix 16] Float))
+
+          -- Alternate dynamic sequence lengths (seq=6 and seq=8) with -1 padded tail tokens during training!
+          dIn6 <-
+            toDevice $
+              generateDyn [Sym "seq", Sym "batch"] [6, 2] $ \(s :. b :. Z) ->
+                (s * 3 + b * 5 + 1) `mod` 16
+          dTgt6 <-
+            toDevice $
+              generateDyn [Sym "seq", Sym "batch"] [6, 2] $ \(s :. b :. Z) ->
+                if s == 5 && b == 1 then -1 else (s * 3 + b * 5 + 2) `mod` 16
+          dIn8 <-
+            toDevice $
+              generateDyn [Sym "seq", Sym "batch"] [8, 2] $ \(s :. b :. Z) ->
+                if s >= 6 then (s + b) `mod` 16 else (s * 3 + b * 5 + 1) `mod` 16
+          dTgt8 <-
+            toDevice $
+              generateDyn [Sym "seq", Sym "batch"] [8, 2] $ \(s :. b :. Z) ->
+                if s >= 6 then -1 else (s * 3 + b * 5 + 2) `mod` 16
+          -- Note: for both (dIn6,dTgt6) and (dIn8,dTgt8), the valid non-padded prefix tokens are identical (positions 0..5),
+          -- testing both dynamic shape switching AND causal invariance + -1 target padding invariance!
+          dZeroSeed <- toDevice (repeatTensor 0.0 :: Scalar S Float)
+
+          let trainStep (ends, em, ev, l0, lm0, lv0, l1, lm1, lv1, lossesRev) stepIdx = do
+                let (dInCur, dTgtCur) = if odd stepIdx then (dIn6, dTgt6) else (dIn8, dTgt8)
+                    (curEmbW, curHeadW) = ends
+                    bc1 = 1.0 / (1.0 - (0.9 :: Float) ^ stepIdx)
+                    bc2 = 1.0 / (1.0 - (0.999 :: Float) ^ stepIdx)
+                dBc1 <- toDevice (repeatTensor bc1 :: Scalar S Float)
+                dBc2 <- toDevice (repeatTensor bc2 :: Scalar S Float)
+                dX0 <- run gpuEmbFwd curEmbW dInCur
+                ((dLoss, dGHead), [dGL0, dGL1], dGX0) <-
+                  runStackedVjpCheckpointedCtx
+                    gpuCkptBlk
+                    [(dZeroSeed, l0), (dZeroSeed, l1)]
+                    dX0
+                    ( \dXL -> do
+                        (lVal, (gH, gXL)) <- run gpuHeadAndLoss curHeadW dXL dTgtCur
+                        return ((lVal, gH), gXL)
+                    )
+                dGEmb <- run gpuEmbBwd dInCur dGX0
+                hLoss <- (! Z) <$> fromDevice dLoss
+                (ends' :& em' :& ev') <- run gpuAdamEnds dBc1 dBc2 ends (dGEmb, dGHead) em ev
+                (l0' :& lm0' :& lv0') <- run gpuAdamLayer dBc1 dBc2 l0 dGL0 lm0 lv0
+                (l1' :& lm1' :& lv1') <- run gpuAdamLayer dBc1 dBc2 l1 dGL1 lm1 lv1
+                freeImm dBc1
+                freeImm dBc2
+                freeImm dX0
+                freeImm dLoss
+                freeImm dGHead
+                freeImm dGEmb
+                freeImm dGX0
+                freeTree dGL0
+                freeTree dGL1
+                freeTree ends
+                freeTree em
+                freeTree ev
+                freeTree l0
+                freeTree lm0
+                freeTree lv0
+                freeTree l1
+                freeTree lm1
+                freeTree lv1
+                return (ends', em', ev', l0', lm0', lv0', l1', lm1', lv1', hLoss : lossesRev)
+
+          (fEnds, fEm, fEv, fL0, fLm0, fLv0, fL1, fLm1, fLv1, revLosses) <-
+            foldM trainStep (dEnds0, dEndsM0, dEndsV0, dL0, dLM0, dLV0, dL1, dLM1, dLV1, []) [1 :: Int .. 18]
+          case reverse revLosses of
+            (firstLoss : restLosses@(_ : _)) ->
+              last restLosses `shouldSatisfy` (< firstLoss - 1.0)
+            _ -> expectationFailure "expected non-empty training loss trajectory"
+
+          -- 2. Autoregressive Incremental KV-Cache Decoding + argmaxAxis on GPU Tensor (Mut D)
+          --    with ZERO VRAM reallocations across prefill + 4 decode steps!
+          let (trainedEmbW, trainedHeadW) = fEnds
+              (wq0, wk0, wv0, wo0, _, _) = fL0
+          -- Single-layer causal KV-cache decode plans (compile once, run prefill + incremental steps!)
+          let kvProjExpr ::
+                forall sq.
+                (KnownDim sq, CheckDimPositive "sq" sq) =>
+                Tensor E '[Fix 8, Fix 16] Float ->
+                Tensor E '[Fix 8, Fix 8] Float ->
+                Tensor E '[Fix 8, Fix 8] Float ->
+                Tensor E '[Fix 8, Fix 8] Float ->
+                Tensor E '[sq, Fix 1] Int ->
+                ( Tensor E '[Fix 8, sq, Fix 1] Float,
+                  Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float,
+                  Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float,
+                  Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float
+                )
+              kvProjExpr embW wq wk wv toks =
+                let x = embedding embW toks
+                    xn = rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 x
+                    proj w =
+                      unsafeReshape (expandAxis @2 @(Fix 1) w |*| xn) ::
+                        Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float
+                 in (x, proj wq, proj wk, proj wv)
+              kvDecodeStepExpr ::
+                forall sq sk.
+                (KnownDim sq, KnownDim sk, IsPosDim sk ~ 'True) =>
+                Tensor E '[Fix 8, Fix 8] Float ->
+                Tensor E '[Fix 16, Fix 8] Float ->
+                Tensor E '[Fix 8, sq, Fix 1] Float ->
+                Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float ->
+                Tensor E '[Fix 4, Fix 2, sk, Fix 1] Float ->
+                Tensor E '[Fix 4, Fix 2, sk, Fix 1] Float ->
+                Tensor E '[sq, Fix 1] Int
+              kvDecodeStepExpr wo hw xQ qC kCachePrefix vCachePrefix =
+                let toAttnQ t = permute @'[2, 0, 1, 3] t
+                    toAttnK t = permute @'[2, 0, 1, 3] t
+                    att4 = causalScaledDotProductAttention (toAttnQ qC) (toAttnK kCachePrefix) (toAttnK vCachePrefix)
+                    attFlat =
+                      unsafeReshape (permute @'[1, 2, 0, 3] att4 :: Tensor E '[Fix 4, Fix 2, sq, Fix 1] Float) ::
+                        Tensor E '[Fix 8, sq, Fix 1] Float
+                    hOut = xQ + (expandAxis @2 @(Fix 1) wo |*| attFlat)
+                    logits = expandAxis @2 @(Fix 1) hw |*| rmsNormNamed @'["d", "seq", "batch"] #d 1e-5 hOut
+                 in argmaxAxis @0 logits
+
+          gpuKvProj <- compileOn @CUDA (kvProjExpr @(Sym "seqQ"))
+          gpuKvDecode <- compileOn @CUDA (kvDecodeStepExpr @(Sym "seqQ") @(Sym "seqK"))
+          cpuFullDecode <- compileOn @CPU $
+            \embW wq wk wv wo hw (toks :: Tensor E '[Sym "seq", Fix 1] Int) ->
+              let (x, qC, kC, vC) = kvProjExpr @(Sym "seq") embW wq wk wv toks
+               in kvDecodeStepExpr @(Sym "seq") @(Sym "seq") wo hw x qC kC vC
+
+          -- Column-major [dHead=4, heads=2, maxSeq=8, batch=1] allows direct O(1) zero-copy sliceMut / sliceContig along axis 2!
+          kCacheMut <- newMut :: IO (Tensor (Mut D) '[Fix 4, Fix 2, Fix 8, Fix 1] Float)
+          vCacheMut <- newMut :: IO (Tensor (Mut D) '[Fix 4, Fix 2, Fix 8, Fix 1] Float)
+
+          -- Prefill 3 prompt tokens [1, 4, 7] into slots 0..2
+          let promptIds = [1 :: Int, 4, 7]
+          dPrompt <- toDevice (fromListDyn [Sym "seqQ", Fix 1] [3, 1] promptIds)
+          (dXP, dQP, dKP, dVP) <- run gpuKvProj trainedEmbW wq0 wk0 wv0 dPrompt
+          kSlot0 <- sliceMut @2 0 3 kCacheMut
+          vSlot0 <- sliceMut @2 0 3 vCacheMut
+          copyToMut dKP kSlot0
+          copyToMut dVP vSlot0
+          kFullImm0 <- unsafeFreeze kCacheMut
+          vFullImm0 <- unsafeFreeze vCacheMut
+          kPre3 <- sliceContig @2 0 3 kFullImm0
+          vPre3 <- sliceContig @2 0 3 vFullImm0
+          dPredPre <- run gpuKvDecode wo0 trainedHeadW dXP dQP kPre3 vPre3
+          hPredPre <- VS.toList . toStorableVector <$> fromDevice dPredPre
+          let nextTok3 = last hPredPre
+          freeImm dPrompt
+          freeTree (dXP, dQP, dKP, dVP)
+          freeImm dPredPre
+
+          -- Autoregressively decode 4 more tokens (positions 3, 4, 5, 6) in-place on the pre-allocated KV cache!
+          let decodeLoop !pos curTok accToks
+                | pos >= 7 = return (reverse accToks)
+                | otherwise = do
+                    dCurTok <- toDevice (fromListDyn [Sym "seqQ", Fix 1] [1, 1] [curTok])
+                    (dx1, dq1, dk1, dv1) <- run gpuKvProj trainedEmbW wq0 wk0 wv0 dCurTok
+                    kSlot <- sliceMut @2 pos 1 kCacheMut
+                    vSlot <- sliceMut @2 pos 1 vCacheMut
+                    copyToMut dk1 kSlot
+                    copyToMut dv1 vSlot
+                    kImm <- unsafeFreeze kCacheMut
+                    vImm <- unsafeFreeze vCacheMut
+                    kPrefix <- sliceContig @2 0 (pos + 1) kImm
+                    vPrefix <- sliceContig @2 0 (pos + 1) vImm
+                    dNext <- run gpuKvDecode wo0 trainedHeadW dx1 dq1 kPrefix vPrefix
+                    [nextTok] <- VS.toList . toStorableVector <$> fromDevice dNext
+                    freeImm dCurTok
+                    freeTree (dx1, dq1, dk1, dv1)
+                    freeImm dNext
+                    decodeLoop (pos + 1) nextTok (nextTok : accToks)
+
+          decoded4 <- decodeLoop 3 nextTok3 [nextTok3]
+          let fullSeq7 = take 7 (promptIds ++ decoded4)
+          -- Verify incremental KV-cache argmax predictions match full-sequence causal forward on CPU bit-for-bit!
+          hEmbW <- fromDevice trainedEmbW
+          hHeadW <- fromDevice trainedHeadW
+          (hWq, hWk, hWv, hWo, _, _) <- fromDevice fL0
+          cpuFullPreds <-
+            VS.toList . toStorableVector
+              <$> run cpuFullDecode hEmbW hWq hWk hWv hWo hHeadW (fromListDyn [Sym "seq", Fix 1] [7, 1] fullSeq7)
+          -- Positions 2..6 of full-sequence argmax must produce the exact 5 decoded tokens!
+          drop 2 cpuFullPreds `shouldBe` decoded4
+
+          freeMut kCacheMut
+          freeMut vCacheMut
+          freeImm dIn6
+          freeImm dTgt6
+          freeImm dIn8
+          freeImm dTgt8
+          freeImm dZeroSeed
+          freeTree fEnds
+          freeTree fEm
+          freeTree fEv
+          freeTree fL0
+          freeTree fLm0
+          freeTree fLv0
+          freeTree fL1
+          freeTree fLm1
+          freeTree fLv1

@@ -12,11 +12,13 @@ module Data.Tensor.Symbolic.Internal
   )
 where
 
+import Data.Tensor.DType (TensorScalar)
 import Data.Tensor.Linear.Base
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import Data.Tensor.Source.Storable
 import Data.Typeable (Typeable)
+import Data.Word (Word64)
 import Foreign.Storable (Storable)
 import GHC.TypeLits (KnownNat)
 
@@ -45,6 +47,9 @@ data Exp e
   | EMin !(Exp e) !(Exp e)
   | ESelectGt !(Exp e) !(Exp e) !(Exp e) !(Exp e)
   | EGuardNz !(Exp e) !(Exp e)
+  | ELinearIdx
+  | ECoordAxis !Int
+  | ERandU01 !Word64 !(Exp e)
   deriving (Eq, Ord, Show)
 
 instance (Num e) => Num (Exp e) where
@@ -134,10 +139,18 @@ instance TensorRepr E where
     ESumAll :: (TensorShape sh) => !(Tensor E sh e) -> Scalar E e
     EReduceAll :: (TensorShape sh) => !SymReduceOp -> !(Tensor E sh e) -> Scalar E e
     EReduceAxis :: (TensorShape sh, TensorShape shOut) => !SymReduceOp -> !Int -> !(Tensor E sh e) -> Tensor E shOut e
+    EArgExtremum :: (TensorShape sh, TensorShape shOut, TensorScalar a) => !Bool -> !Int -> !(Tensor E sh a) -> Tensor E shOut Int
+    EGather :: (TensorShape sh, TensorShape idxSh, TensorShape shOut) => !Int -> !(Tensor E sh e) -> !(Tensor E idxSh Int) -> Tensor E shOut e
+    EGatherAlong :: (TensorShape sh, TensorShape shOut) => !Int -> !(Tensor E sh e) -> !(Tensor E shOut Int) -> Tensor E shOut e
+    EScatterAdd :: (TensorShape srcSh, TensorShape idxSh, TensorShape shOut) => !Int -> !(Tensor E srcSh e) -> !(Tensor E idxSh Int) -> Tensor E shOut e
+    EScatterAddAlong :: (TensorShape sh, TensorShape shOut) => !Int -> !(Tensor E sh e) -> !(Tensor E sh Int) -> Tensor E shOut e
+    ECast :: (TensorShape sh, TensorScalar a, TensorScalar e) => !(Tensor E sh a) -> Tensor E sh e
     ELet :: (TensorShape sh1, TensorShape sh2) => !(Tensor E sh1 e) -> !(Tensor E sh1 e -> Tensor E sh2 e) -> Tensor E sh2 e
+    ELetTyped :: (TensorShape sh1, TensorShape sh2, TensorScalar a) => !(Tensor E sh1 a) -> !(Tensor E sh1 a -> Tensor E sh2 e) -> Tensor E sh2 e
+    EStopGrad :: (TensorShape sh) => !(Tensor E sh e) -> Tensor E sh e
     ERef :: (TensorShape sh) => !Int -> Tensor E sh e
     EAdParam :: (TensorShape sh) => !Int -> Tensor E sh e
-    ESubGraph :: (TensorShape sh, Typeable subG) => ![SomeTensorE e] -> !subG -> !Int -> Tensor E sh e
+    ESubGraph :: (TensorShape sh, Typeable subG) => ![SomeTensorE ()] -> !subG -> !Int -> Tensor E sh e
 
   {-# INLINE tensorDims #-}
   tensorDims :: forall sh e. (TensorShape sh) => Tensor E sh e -> [Int]
@@ -167,6 +180,7 @@ instance Fillable E e where
   {-# INLINE repeatTensorAuto #-}
   repeatTensorAuto x = EPointwise (ELit x) []
 
--- | Poly-kinded existential wrapper for heterogeneous-shape symbolic tensors (used by multi-output & AD).
-data SomeTensorE e where
-  SomeTensorE :: forall k (sh :: [k]) e. (TensorShape sh) => !(Tensor E sh e) -> SomeTensorE e
+-- | Poly-kinded existential wrapper for heterogeneous-shape and heterogeneous-DType symbolic tensors.
+-- The phantom tag @tag@ retains backwards-compatible signatures while allowing multi-DType graphs.
+data SomeTensorE tag where
+  SomeTensorE :: forall k (sh :: [k]) a tag. (TensorShape sh, TensorScalar a) => !(Tensor E sh a) -> SomeTensorE tag

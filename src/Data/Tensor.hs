@@ -11,8 +11,13 @@ module Data.Tensor
     fromStorableVector,
     fromStorableVectorDyn,
     fromStorableVectorDynEither,
+    fromByteForeignPtrDyn,
+    fromByteForeignPtrDynEither,
+    fromForeignPtrDyn,
+    fromForeignPtrDynEither,
     toStorableVector,
     toMStorableVector,
+    toForeignPtr,
     unsafeWithTensor,
     unsafeWithMutTensor,
     fromSource,
@@ -22,10 +27,12 @@ module Data.Tensor
     module Data.Tensor.Symbolic,
     module Data.Tensor.AD,
     module Data.Tensor.Eval,
+    module Data.Tensor.Compose,
   )
 where
 
 import Data.Tensor.AD
+import Data.Tensor.Compose
 import Data.Tensor.Eval
 import Data.Tensor.Linear.Base
 import Data.Tensor.Shape hiding (staticDimsU)
@@ -36,7 +43,12 @@ import Data.Tensor.Source.Storable
     fromStorableVector,
     fromStorableVectorDyn,
     fromStorableVectorDynEither,
+    fromByteForeignPtrDyn,
+    fromByteForeignPtrDynEither,
+    fromForeignPtrDyn,
+    fromForeignPtrDynEither,
     fromUnbox,
+    toForeignPtr,
     toMStorableVector,
     toStorableVector,
     toUnbox,

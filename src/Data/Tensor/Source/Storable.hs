@@ -8,8 +8,13 @@ module Data.Tensor.Source.Storable
     fromStorableVector,
     fromStorableVectorDyn,
     fromStorableVectorDynEither,
+    fromForeignPtrDyn,
+    fromForeignPtrDynEither,
+    fromByteForeignPtrDyn,
+    fromByteForeignPtrDynEither,
     toStorableVector,
     toMStorableVector,
+    toForeignPtr,
     unsafeWithTensor,
     unsafeWithMutTensor,
     fromSource,
@@ -18,14 +23,17 @@ module Data.Tensor.Source.Storable
   )
 where
 
+import Control.Monad (unless)
 import Data.Tensor.Shape
 import Data.Tensor.Source
 import qualified Data.Tensor.Source.Unbox as UT
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import qualified Data.Vector.Unboxed as U
+import Data.Word (Word8)
+import Foreign.ForeignPtr (ForeignPtr, plusForeignPtr)
 import Foreign.Ptr (Ptr)
-import Foreign.Storable (Storable)
+import Foreign.Storable (Storable (sizeOf))
 
 data S
 
@@ -114,6 +122,48 @@ instance (Storable e) => MutableRepr S e where
   {-# INLINE thaw #-}
   thaw :: forall sh. (TensorShape sh) => Tensor S sh e -> IO (Tensor (Mut S) sh e)
   thaw (TStorable dimsU vec) = TMStorable dimsU <$> VS.thaw vec
+
+  {-# INLINE unsafeSliceMutLinear #-}
+  unsafeSliceMutLinear ::
+    forall sh shOut.
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor (Mut S) sh e ->
+    IO (Tensor (Mut S) shOut e)
+  unsafeSliceMutLinear outDims elemOff elemLen (TMStorable _ mv) = do
+    let dimsU = checkValidDimsOrErr @shOut "Data.Tensor.Source.Storable.sliceMut" outDims
+    unless (elemOff >= 0 && elemLen >= 0 && elemOff + elemLen <= VSM.length mv) $
+      error "Data.Tensor.Source.Storable.sliceMut: slice range exceeds backing MVector"
+    return (TMStorable dimsU (VSM.slice elemOff elemLen mv))
+
+  {-# INLINE unsafeSliceImmLinear #-}
+  unsafeSliceImmLinear ::
+    forall sh shOut.
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor S sh e ->
+    IO (Tensor S shOut e)
+  unsafeSliceImmLinear outDims elemOff elemLen (TStorable _ vec) = do
+    let dimsU = checkValidDimsOrErr @shOut "Data.Tensor.Source.Storable.sliceContig" outDims
+    unless (elemOff >= 0 && elemLen >= 0 && elemOff + elemLen <= VS.length vec) $
+      error "Data.Tensor.Source.Storable.sliceContig: slice range exceeds backing Vector"
+    return (TStorable dimsU (VS.slice elemOff elemLen vec))
+
+  {-# INLINE copyToMut #-}
+  copyToMut :: forall sh. (TensorShape sh) => Tensor S sh e -> Tensor (Mut S) sh e -> IO ()
+  copyToMut (TStorable srcDimsU srcVec) (TMStorable dstDimsU dstMv) = do
+    unless (srcDimsU == dstDimsU) $
+      error $
+        "Data.Tensor.Source.Storable.copyToMut: shape mismatch (src="
+          ++ show (U.toList srcDimsU)
+          ++ ", dst="
+          ++ show (U.toList dstDimsU)
+          ++ ")"
+    VS.copy dstMv srcVec
 
 instance (Storable e) => Fillable S e where
   {-# INLINE repeatTensor #-}
@@ -220,6 +270,97 @@ fromStorableVectorDyn sh dims vec =
 {-# INLINE toStorableVector #-}
 toStorableVector :: Tensor S sh e -> VS.Vector e
 toStorableVector (TStorable _ vec) = vec
+
+-- | Safe O(1) zero-copy IO-boundary constructor wrapping an external 'ForeignPtr'
+-- (e.g. @mmap@-backed Safetensors / C / Rust buffer) at element offset @elemOff@.
+fromForeignPtrDynEither ::
+  forall sh ->
+  (TensorShape sh, Storable e) =>
+  [Int] ->
+  ForeignPtr e ->
+  Int ->
+  Either ShapeError (Tensor S sh e)
+fromForeignPtrDynEither sh dims fp elemOff
+  | elemOff < 0 = Left (ElementCountMismatch 0 elemOff)
+  | otherwise = do
+      validDims <- validateRuntimeDims (shapeSpecs @sh) dims
+      let len = product validDims
+      return (TStorable (U.fromList validDims) (VS.unsafeFromForeignPtr fp elemOff len))
+
+-- | Zero-copy 'ForeignPtr' constructor throwing on invalid runtime dimensions.
+fromForeignPtrDyn ::
+  forall sh ->
+  (TensorShape sh, Storable e) =>
+  [Int] ->
+  ForeignPtr e ->
+  Int ->
+  Tensor S sh e
+fromForeignPtrDyn sh dims fp elemOff =
+  case fromForeignPtrDynEither sh dims fp elemOff of
+    Right t -> t
+    Left err ->
+      error $
+        "Data.Tensor.Source.Storable.fromForeignPtrDyn: shape validation failed for "
+          ++ formatSpecs (shapeSpecs @sh)
+          ++ " with dims="
+          ++ show dims
+          ++ " ("
+          ++ show err
+          ++ ")"
+
+-- | Safe O(1) zero-copy IO-boundary constructor slicing a typed 'Tensor S' at an arbitrary
+-- @byteOffset@ inside a raw byte 'ForeignPtr' of capacity @totalBufBytes@
+-- (ideal for @mmap@-backed @.safetensors@ multi-DType model files in external packages).
+fromByteForeignPtrDynEither ::
+  forall e.
+  forall sh ->
+  (TensorShape sh, Storable e) =>
+  [Int] ->
+  ForeignPtr Word8 ->
+  Int ->
+  Int ->
+  Either ShapeError (Tensor S sh e)
+fromByteForeignPtrDynEither sh dims rawFp byteOff totalBufBytes
+  | byteOff < 0 || totalBufBytes < 0 = Left (ElementCountMismatch 0 byteOff)
+  | otherwise = do
+      validDims <- validateRuntimeDims (shapeSpecs @sh) dims
+      let len = product validDims
+          elemBytes = sizeOf (undefined :: e)
+          reqBytes = len * elemBytes
+          availBytes = totalBufBytes - byteOff
+      if availBytes < reqBytes
+        then Left (ElementCountMismatch len (max 0 availBytes `quot` max 1 elemBytes))
+        else
+          let typedFp :: ForeignPtr e
+              typedFp = plusForeignPtr rawFp byteOff
+           in Right (TStorable (U.fromList validDims) (VS.unsafeFromForeignPtr0 typedFp len))
+
+-- | Zero-copy raw byte 'ForeignPtr' constructor throwing on invalid dimensions or truncated byte bounds.
+fromByteForeignPtrDyn ::
+  forall sh ->
+  (TensorShape sh, Storable e) =>
+  [Int] ->
+  ForeignPtr Word8 ->
+  Int ->
+  Int ->
+  Tensor S sh e
+fromByteForeignPtrDyn sh dims rawFp byteOff totalBufBytes =
+  case fromByteForeignPtrDynEither sh dims rawFp byteOff totalBufBytes of
+    Right t -> t
+    Left err ->
+      error $
+        "Data.Tensor.Source.Storable.fromByteForeignPtrDyn: validation failed for "
+          ++ formatSpecs (shapeSpecs @sh)
+          ++ " with dims="
+          ++ show dims
+          ++ " ("
+          ++ show err
+          ++ ")"
+
+-- | O(1) zero-copy extraction of @(foreignPtr, elemOffset, elemLength)@ from a host 'Tensor S'.
+{-# INLINE toForeignPtr #-}
+toForeignPtr :: (Storable e) => Tensor S sh e -> (ForeignPtr e, Int, Int)
+toForeignPtr (TStorable _ vec) = VS.unsafeToForeignPtr vec
 
 {-# INLINE toMStorableVector #-}
 toMStorableVector :: Tensor (Mut S) sh e -> VSM.IOVector e

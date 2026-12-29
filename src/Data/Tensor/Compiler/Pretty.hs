@@ -19,6 +19,8 @@ import Data.Tensor.Compiler.Optimize
 import Data.Tensor.Compiler.SymDim
 
 prettyScalarLit :: ScalarLit -> String
+prettyScalarLit (LitF16 x) = show x ++ "h"
+prettyScalarLit (LitBF16 x) = show x ++ "bf"
 prettyScalarLit (LitF32 x) = show x ++ "f"
 prettyScalarLit (LitF64 x) = show x
 prettyScalarLit (LitI64 n) = show n
@@ -52,6 +54,12 @@ prettyScalar s = case s of
     "(" ++ prettyScalar l ++ " > " ++ prettyScalar r ++ " ? " ++ prettyScalar a ++ " : " ++ prettyScalar b ++ ")"
   SGuardNz c v ->
     "(" ++ prettyScalar c ++ " != 0 ? " ++ prettyScalar v ++ " : 0)"
+  SIota lay ->
+    "iota@" ++ prettyLayout lay
+  SRandU01 salt a lay ->
+    "rand_u01#" ++ show salt ++ "(" ++ prettyScalar a ++ ", @" ++ prettyLayout lay ++ ")"
+  SCast dt a ->
+    "cast<" ++ show dt ++ ">(" ++ prettyScalar a ++ ")"
 
 prettyScalarBlock :: ScalarBlock -> String
 prettyScalarBlock (ScalarBlock [] res) = prettyScalar res
@@ -102,6 +110,13 @@ prettyNodeOp op = case op of
       ++ "], "
       ++ prettyScalarBlock blk
       ++ ")"
+  OpArgExtremum isMax vr rlen ->
+    (if isMax then "argmax" else "argmin")
+      ++ "(len="
+      ++ show rlen
+      ++ ", "
+      ++ prettyViewRef vr
+      ++ ")"
   OpContract cs ->
     let batchPrefix = if not (sdIsOne (ctBatch cs)) then show (ctBatch cs) ++ "x" else ""
         dimsStr = "[" ++ batchPrefix ++ show (ctM cs) ++ "x" ++ show (ctK cs) ++ "x" ++ show (ctN cs) ++ "]"
@@ -131,6 +146,34 @@ prettyNodeOp op = case op of
         | p <- ps
         ]
       ++ "])"
+  OpGather gs ->
+    "gather(data="
+      ++ prettyViewRef (gsData gs)
+      ++ ", idx="
+      ++ prettyViewRef (gsIndices gs)
+      ++ ", ["
+      ++ show (gsInner gs)
+      ++ "x"
+      ++ show (gsAxisLen gs)
+      ++ "->"
+      ++ show (gsIdxLen gs)
+      ++ "x"
+      ++ show (gsOuter gs)
+      ++ "])"
+  OpScatterAdd gs ->
+    "scatter_add(src="
+      ++ prettyViewRef (gsData gs)
+      ++ ", idx="
+      ++ prettyViewRef (gsIndices gs)
+      ++ ", ["
+      ++ show (gsInner gs)
+      ++ "x"
+      ++ show (gsIdxLen gs)
+      ++ "->"
+      ++ show (gsAxisLen gs)
+      ++ "x"
+      ++ show (gsOuter gs)
+      ++ "])"
 
 prettyGraph :: Graph -> String
 prettyGraph g =
@@ -159,6 +202,7 @@ prettyGraph g =
       "  %"
         ++ show (nodeId n)
         ++ " : "
+        ++ show (nodeDType n)
         ++ show (nodeDims n)
         ++ " = "
         ++ prettyNodeOp (nodeOp n)

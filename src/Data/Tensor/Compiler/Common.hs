@@ -17,7 +17,9 @@ module Data.Tensor.Compiler.Common
     someTensorDeclaredDims,
     someTensorDeclaredSize,
     someTensorActualSize,
+    someTensorElemBytes,
     SymbolicInputs (..),
+    NormalizeInTree,
     SymbolicOutputs (..),
     Compilable (..),
     RunParam (..),
@@ -43,6 +45,7 @@ module Data.Tensor.Compiler.Common
     sharedLibExt,
     dynOpen,
     dynSym,
+    ensureDefaultOmpWaitPolicy,
     currentProcessIdStr,
     hash128,
     padHex16,
@@ -68,12 +71,13 @@ module Data.Tensor.Compiler.Common
   )
 where
 
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
 import Control.Exception (SomeException, bracket, catch, onException)
 import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum, toLower)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
-import Data.Kind (Constraint, Type)
+import Data.Kind (Type)
 import Data.Tensor.Compiler.IR
 import Data.Tensor.Shape
 import Data.Tensor.Source
@@ -86,7 +90,7 @@ import Data.Word (Word64)
 import Foreign.C.Types (CSize (..))
 import Foreign.Marshal.Array (withArray)
 import Foreign.Ptr (FunPtr, Ptr, castPtr, nullPtr, ptrToWordPtr)
-import Foreign.Storable (Storable)
+import Foreign.Storable (Storable (sizeOf))
 import GHC.Exts (proxy#)
 import GHC.Generics (Generic (..), K1 (..), M1 (..), (:*:) (..))
 import GHC.TypeLits (KnownSymbol, symbolVal')
@@ -97,15 +101,21 @@ import System.Directory
     getXdgDirectory,
     removeFile,
   )
-import System.Environment (lookupEnv)
+import System.Environment (lookupEnv, setEnv)
 import System.Exit (ExitCode (..))
+import System.IO.Unsafe (unsafePerformIO)
 import System.Process (readProcessWithExitCode)
 
 #ifdef mingw32_HOST_OS
+import Foreign.C.String (CString, withCString)
+import Foreign.C.Types (CInt (..))
 import Foreign.Ptr (castPtrToFunPtr)
 import System.Win32.DLL (getProcAddress, loadLibrary)
 import System.Win32.Process (getCurrentProcessId)
 import System.Win32.Types (HMODULE)
+
+foreign import ccall unsafe "_putenv"
+  c_putenv :: CString -> IO CInt
 
 type DynLib = HMODULE
 
@@ -120,6 +130,11 @@ dynSym dl sym = castPtrToFunPtr <$> getProcAddress dl sym
 
 currentProcessIdStr :: IO String
 currentProcessIdStr = show <$> getCurrentProcessId
+
+syncCRuntimeOmpPassive :: IO ()
+syncCRuntimeOmpPassive = do
+  _ <- withCString "OMP_WAIT_POLICY=PASSIVE" c_putenv
+  return ()
 #else
 import System.Posix.DynamicLinker (RTLDFlags (..), dlopen, dlsym)
 import System.Posix.Process (getProcessID)
@@ -142,7 +157,31 @@ dynSym = dlsym
 
 currentProcessIdStr :: IO String
 currentProcessIdStr = show <$> getProcessID
+
+syncCRuntimeOmpPassive :: IO ()
+syncCRuntimeOmpPassive = return ()
 #endif
+
+{-# NOINLINE ompWaitPolicyInitLock #-}
+ompWaitPolicyInitLock :: MVar Bool
+ompWaitPolicyInitLock = unsafePerformIO (newMVar False)
+
+-- | Default @OMP_WAIT_POLICY=PASSIVE@ before loading the first OpenMP JIT shared library
+-- (unless the user explicitly set @OMP_WAIT_POLICY@), preventing OpenMP worker threads
+-- from busy-spinning at 100% CPU while OpenBLAS pthreads and GHC RTS threads execute.
+ensureDefaultOmpWaitPolicy :: IO ()
+ensureDefaultOmpWaitPolicy =
+  modifyMVar_ ompWaitPolicyInitLock $ \done ->
+    if done
+      then return True
+      else do
+        mPol <- lookupEnv "OMP_WAIT_POLICY"
+        case nonEmptyEnv mPol of
+          Just _ -> return True
+          Nothing -> do
+            setEnv "OMP_WAIT_POLICY" "PASSIVE"
+            syncCRuntimeOmpPassive
+            return True
 
 -- | Right-associative heterogeneous tensor-tree combinator for arbitrary-arity
 -- multi-output compilation and reverse-mode AD (e.g. @w1 :& b1 :& w2 :& b2 :& w3 :& b3@).
@@ -154,6 +193,7 @@ data a :& b = !a :& !b
 -- | Representation-polymorphic poly-kinded existential tensor wrapper.
 data SomeTensor (r :: Type) e where
   SomeTensor :: (TensorShape sh) => !(Tensor r sh e) -> SomeTensor r e
+  SomeTypedTensor :: forall k (sh :: [k]) a r e. (TensorShape sh, Storable a) => !(Tensor r sh a) -> SomeTensor r e
 
 -- | Representation-polymorphic poly-kinded existential mutable tensor wrapper.
 data SomeMutTensor (r :: Type) e where
@@ -163,12 +203,18 @@ type SomeTensorS e = SomeTensor S e
 
 someTensorDeclaredDims :: (TensorRepr r) => SomeTensor r e -> [Int]
 someTensorDeclaredDims (SomeTensor t) = tensorDims t
+someTensorDeclaredDims (SomeTypedTensor t) = tensorDims t
 
 someTensorDeclaredSize :: (TensorRepr r) => SomeTensor r e -> Int
 someTensorDeclaredSize = product . someTensorDeclaredDims
 
 someTensorActualSize :: (Storable e) => SomeTensor S e -> Int
 someTensorActualSize (SomeTensor t) = VS.length (toStorableVector t)
+someTensorActualSize (SomeTypedTensor t) = VS.length (toStorableVector t)
+
+someTensorElemBytes :: forall e. (Storable e) => SomeTensor S e -> Int
+someTensorElemBytes (SomeTensor (_ :: Tensor S sh e)) = sizeOf (undefined :: e)
+someTensorElemBytes (SomeTypedTensor (_ :: Tensor S sh a)) = sizeOf (undefined :: a)
 
 -- ============================================================================
 -- Symbolic Input & Output Tree Lowering
@@ -176,25 +222,21 @@ someTensorActualSize (SomeTensor t) = VS.length (toStorableVector t)
 
 class GSymbolicInputs f where
   type GSymInTree f :: Type
-  type GSymInElem f :: Type
   gMkSymbolicInputs :: Int -> (f p, Int)
 
 instance (GSymbolicInputs f) => GSymbolicInputs (M1 i c f) where
   type GSymInTree (M1 i c f) = GSymInTree f
-  type GSymInElem (M1 i c f) = GSymInElem f
   gMkSymbolicInputs k = let (x, k') = gMkSymbolicInputs k in (M1 x, k')
 
 instance (SymbolicInputs a) => GSymbolicInputs (K1 i a) where
   type GSymInTree (K1 i a) = SymInTree a
-  type GSymInElem (K1 i a) = SymInElem a
   gMkSymbolicInputs k = let (x, k') = mkSymbolicInputs k in (K1 x, k')
 
 instance
-  (GSymbolicInputs a, GSymbolicInputs b, GSymInElem a ~ GSymInElem b) =>
+  (GSymbolicInputs a, GSymbolicInputs b) =>
   GSymbolicInputs (a :*: b)
   where
   type GSymInTree (a :*: b) = GSymInTree a :& GSymInTree b
-  type GSymInElem (a :*: b) = GSymInElem a
   gMkSymbolicInputs k0 =
     let (a, k1) = gMkSymbolicInputs k0
         (b, k2) = gMkSymbolicInputs k1
@@ -203,95 +245,65 @@ instance
 class SymbolicInputs a where
   type SymInTree a :: Type
   type SymInTree a = GSymInTree (Rep a)
-  type SymInElem a :: Type
-  type SymInElem a = GSymInElem (Rep a)
-  type SymInCompat a (e :: Type) :: Constraint
-  type SymInCompat a e = (SymInElem a ~ e)
   mkSymbolicInputs :: Int -> (a, Int)
   default mkSymbolicInputs :: (Generic a, GSymbolicInputs (Rep a)) => Int -> (a, Int)
   mkSymbolicInputs k = let (r, k') = gMkSymbolicInputs k in (to r, k')
 
 instance (TensorShape sh) => SymbolicInputs (Tensor E sh e) where
-  type SymInTree (Tensor E sh e) = Sh sh
-  type SymInElem (Tensor E sh e) = e
+  type SymInTree (Tensor E sh e) = TypedSh sh e
   mkSymbolicInputs k = (input k, k + 1)
 
 instance (KnownSymbol name) => SymbolicInputs (DimArg name) where
   type SymInTree (DimArg name) = DimTag name
-  type SymInElem (DimArg name) = ()
-  type SymInCompat (DimArg name) e = ()
   mkSymbolicInputs k = (DimArg 0, k)
 
 instance
-  (SymbolicInputs a, SymbolicInputs b, SymInElem a ~ SymInElem b) =>
+  (SymbolicInputs a, SymbolicInputs b) =>
   SymbolicInputs (a :& b)
 
 instance
-  (SymbolicInputs a, SymbolicInputs b, SymInElem a ~ SymInElem b) =>
+  (SymbolicInputs a, SymbolicInputs b) =>
   SymbolicInputs (a, b)
   where
   type SymInTree (a, b) = (SymInTree a, SymInTree b)
-  type SymInElem (a, b) = SymInElem a
 
 instance
-  ( SymbolicInputs a,
-    SymbolicInputs b,
-    SymbolicInputs c,
-    SymInElem a ~ SymInElem b,
-    SymInElem a ~ SymInElem c
-  ) =>
+  (SymbolicInputs a, SymbolicInputs b, SymbolicInputs c) =>
   SymbolicInputs (a, b, c)
   where
   type SymInTree (a, b, c) = (SymInTree a, SymInTree b, SymInTree c)
-  type SymInElem (a, b, c) = SymInElem a
 
 instance
-  ( SymbolicInputs a,
-    SymbolicInputs b,
-    SymbolicInputs c,
-    SymbolicInputs d,
-    SymInElem a ~ SymInElem b,
-    SymInElem a ~ SymInElem c,
-    SymInElem a ~ SymInElem d
-  ) =>
+  (SymbolicInputs a, SymbolicInputs b, SymbolicInputs c, SymbolicInputs d) =>
   SymbolicInputs (a, b, c, d)
   where
   type SymInTree (a, b, c, d) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d)
-  type SymInElem (a, b, c, d) = SymInElem a
 
 instance
-  ( SymbolicInputs a,
-    SymbolicInputs b,
-    SymbolicInputs c,
-    SymbolicInputs d,
-    SymbolicInputs g,
-    SymInElem a ~ SymInElem b,
-    SymInElem a ~ SymInElem c,
-    SymInElem a ~ SymInElem d,
-    SymInElem a ~ SymInElem g
-  ) =>
+  (SymbolicInputs a, SymbolicInputs b, SymbolicInputs c, SymbolicInputs d, SymbolicInputs g) =>
   SymbolicInputs (a, b, c, d, g)
   where
   type SymInTree (a, b, c, d, g) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d, SymInTree g)
-  type SymInElem (a, b, c, d, g) = SymInElem a
 
 instance
-  ( SymbolicInputs a,
-    SymbolicInputs b,
-    SymbolicInputs c,
-    SymbolicInputs d,
-    SymbolicInputs g,
-    SymbolicInputs h,
-    SymInElem a ~ SymInElem b,
-    SymInElem a ~ SymInElem c,
-    SymInElem a ~ SymInElem d,
-    SymInElem a ~ SymInElem g,
-    SymInElem a ~ SymInElem h
-  ) =>
+  (SymbolicInputs a, SymbolicInputs b, SymbolicInputs c, SymbolicInputs d, SymbolicInputs g, SymbolicInputs h) =>
   SymbolicInputs (a, b, c, d, g, h)
   where
   type SymInTree (a, b, c, d, g, h) = (SymInTree a, SymInTree b, SymInTree c, SymInTree d, SymInTree g, SymInTree h)
-  type SymInElem (a, b, c, d, g, h) = SymInElem a
+
+-- | Normalize input shape-tree descriptors relative to a plan's primary output element type @e@:
+-- homogeneous leaves @TypedSh sh e@ collapse to @Sh sh@ (preserving 100% backwards-compatible
+-- @Plan@ types), while heterogeneous leaves @TypedSh sh a@ (@a /= e@) retain their explicit @a@.
+type family NormalizeInTree (e :: Type) (t :: Type) :: Type where
+  NormalizeInTree e (TypedSh sh e) = Sh sh
+  NormalizeInTree _ (TypedSh sh a) = TypedSh sh a
+  NormalizeInTree _ (DimTag name) = DimTag name
+  NormalizeInTree e (a :& b) = NormalizeInTree e a :& NormalizeInTree e b
+  NormalizeInTree e (a, b) = (NormalizeInTree e a, NormalizeInTree e b)
+  NormalizeInTree e (a, b, c) = (NormalizeInTree e a, NormalizeInTree e b, NormalizeInTree e c)
+  NormalizeInTree e (a, b, c, d) = (NormalizeInTree e a, NormalizeInTree e b, NormalizeInTree e c, NormalizeInTree e d)
+  NormalizeInTree e (a, b, c, d, g) = (NormalizeInTree e a, NormalizeInTree e b, NormalizeInTree e c, NormalizeInTree e d, NormalizeInTree e g)
+  NormalizeInTree e (a, b, c, d, g, h) = (NormalizeInTree e a, NormalizeInTree e b, NormalizeInTree e c, NormalizeInTree e d, NormalizeInTree e g, NormalizeInTree e h)
 
 class GSymbolicOutputs f where
   type GSymOutTree f :: Type
@@ -482,10 +494,10 @@ instance
   Compilable (a, b, c, d, g, h)
 
 instance
-  (SymbolicInputs a, Compilable r, SymInCompat a (CompiledElem r)) =>
+  (SymbolicInputs a, Compilable r) =>
   Compilable (a -> r)
   where
-  type CompiledInputs (a -> r) = SymInTree a ': CompiledInputs r
+  type CompiledInputs (a -> r) = NormalizeInTree (CompiledElem r) (SymInTree a) ': CompiledInputs r
   type CompiledShape (a -> r) = CompiledShape r
   type CompiledElem (a -> r) = CompiledElem r
   toSymbolicOutputsFn k f =
@@ -497,7 +509,8 @@ instance
 -- ============================================================================
 
 -- | Single input argument slot in a compiled 'Data.Tensor.Compiler.Backend.Plan'
--- (either a tensor / tensor tree 'ShapeTree' or a runtime symbolic dimension 'DimTag').
+-- (either a tensor / tensor tree 'ShapeTree', a typed heterogeneous leaf 'TypedSh',
+-- or a runtime symbolic dimension 'DimTag').
 class RunParam (s :: Type) where
   type RunParamVal (r :: Type) s (e :: Type) :: Type
   collectRunParam ::
@@ -513,29 +526,37 @@ instance (TensorShape sh) => RunParam (Sh sh) where
   type RunParamVal r (Sh sh) e = Tensor r sh e
   collectRunParam t (dims, ts) = (dims, SomeTensor t : ts)
 
-instance (ShapeTree a, ShapeTree b) => RunParam (a :& b) where
-  type RunParamVal r (a :& b) e = TreeVal r (a :& b) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (TensorShape sh, Storable a) => RunParam (TypedSh sh a) where
+  type RunParamVal r (TypedSh sh a) e = Tensor r sh a
+  collectRunParam t (dims, ts) = (dims, SomeTypedTensor t : ts)
 
-instance (ShapeTree a, ShapeTree b) => RunParam (a, b) where
-  type RunParamVal r (a, b) e = TreeVal r (a, b) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (RunParam a, RunParam b) => RunParam (a :& b) where
+  type RunParamVal r (a :& b) e = RunParamVal r a e :& RunParamVal r b e
+  collectRunParam (xa :& xb) acc = collectRunParam @b xb (collectRunParam @a xa acc)
 
-instance (ShapeTree a, ShapeTree b, ShapeTree c) => RunParam (a, b, c) where
-  type RunParamVal r (a, b, c) e = TreeVal r (a, b, c) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (RunParam a, RunParam b) => RunParam (a, b) where
+  type RunParamVal r (a, b) e = (RunParamVal r a e, RunParamVal r b e)
+  collectRunParam (xa, xb) acc = collectRunParam @b xb (collectRunParam @a xa acc)
 
-instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d) => RunParam (a, b, c, d) where
-  type RunParamVal r (a, b, c, d) e = TreeVal r (a, b, c, d) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (RunParam a, RunParam b, RunParam c) => RunParam (a, b, c) where
+  type RunParamVal r (a, b, c) e = (RunParamVal r a e, RunParamVal r b e, RunParamVal r c e)
+  collectRunParam (xa, xb, xc) acc =
+    collectRunParam @c xc (collectRunParam @b xb (collectRunParam @a xa acc))
 
-instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g) => RunParam (a, b, c, d, g) where
-  type RunParamVal r (a, b, c, d, g) e = TreeVal r (a, b, c, d, g) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (RunParam a, RunParam b, RunParam c, RunParam d) => RunParam (a, b, c, d) where
+  type RunParamVal r (a, b, c, d) e = (RunParamVal r a e, RunParamVal r b e, RunParamVal r c e, RunParamVal r d e)
+  collectRunParam (xa, xb, xc, xd) acc =
+    collectRunParam @d xd (collectRunParam @c xc (collectRunParam @b xb (collectRunParam @a xa acc)))
 
-instance (ShapeTree a, ShapeTree b, ShapeTree c, ShapeTree d, ShapeTree g, ShapeTree h) => RunParam (a, b, c, d, g, h) where
-  type RunParamVal r (a, b, c, d, g, h) e = TreeVal r (a, b, c, d, g, h) e
-  collectRunParam x (dims, ts) = (dims, reverse (toTreeInputs x) ++ ts)
+instance (RunParam a, RunParam b, RunParam c, RunParam d, RunParam g) => RunParam (a, b, c, d, g) where
+  type RunParamVal r (a, b, c, d, g) e = (RunParamVal r a e, RunParamVal r b e, RunParamVal r c e, RunParamVal r d e, RunParamVal r g e)
+  collectRunParam (xa, xb, xc, xd, xg) acc =
+    collectRunParam @g xg (collectRunParam @d xd (collectRunParam @c xc (collectRunParam @b xb (collectRunParam @a xa acc))))
+
+instance (RunParam a, RunParam b, RunParam c, RunParam d, RunParam g, RunParam h) => RunParam (a, b, c, d, g, h) where
+  type RunParamVal r (a, b, c, d, g, h) e = (RunParamVal r a e, RunParamVal r b e, RunParamVal r c e, RunParamVal r d e, RunParamVal r g e, RunParamVal r h e)
+  collectRunParam (xa, xb, xc, xd, xg, xh) acc =
+    collectRunParam @h xh (collectRunParam @g xg (collectRunParam @d xd (collectRunParam @c xc (collectRunParam @b xb (collectRunParam @a xa acc)))))
 
 -- | Unified shape-tree algebra over any storage representation @r@ (host 'S',
 -- GPU 'Data.Tensor.Compiler.CUDA.D', or mutable @Mut r@).
@@ -1120,22 +1141,36 @@ resolveHostInputs caller g explicitDims inputs = do
         | slot <- IM.keys (gInputShapes g)
         ]
       (dimEnv, dimValues) = unifyGraphInputs caller g explicitDims slotShapes
-  forM_ slotShapes $ \(slot, declDims) ->
+  forM_ slotShapes $ \(slot, declDims) -> do
     let inp = inputs !! slot
         declSz = product declDims
         actualSz = someTensorActualSize inp
-     in unless (actualSz == declSz) $
-          error $
-            caller
-              ++ ": input slot "
-              ++ show slot
-              ++ " backing vector size mismatch (declared shape "
-              ++ show declDims
-              ++ " ["
-              ++ show declSz
-              ++ " elems], got actual="
-              ++ show actualSz
-              ++ ")"
+        actualElemBytes = someTensorElemBytes inp
+        expectedElemBytes = dtypeBytes (gInputDTypes g IM.! slot)
+    unless (actualElemBytes == expectedElemBytes) $
+      error $
+        caller
+          ++ ": input slot "
+          ++ show slot
+          ++ " element byte-width mismatch (expected "
+          ++ show expectedElemBytes
+          ++ " bytes for "
+          ++ show (gInputDTypes g IM.! slot)
+          ++ ", got "
+          ++ show actualElemBytes
+          ++ " bytes)"
+    unless (actualSz == declSz) $
+      error $
+        caller
+          ++ ": input slot "
+          ++ show slot
+          ++ " backing vector size mismatch (declared shape "
+          ++ show declDims
+          ++ " ["
+          ++ show declSz
+          ++ " elems], got actual="
+          ++ show actualSz
+          ++ ")"
   return (dimEnv, dimValues)
 
 validateHostInputs :: (Storable e) => String -> Graph -> [SomeTensor S e] -> IO ()
@@ -1146,14 +1181,19 @@ validateHostInputs caller g inputs = do
 withConstPtrs :: [ConstVec] -> ([Ptr ()] -> IO a) -> IO a
 withConstPtrs [] cont = cont []
 withConstPtrs (c : cs) cont = case c of
+  ConstF16 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
+  ConstBF16 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
   ConstF32 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
   ConstF64 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
   ConstI64 v -> VS.unsafeWith v $ \p -> withConstPtrs cs (\ps -> cont (castPtr p : ps))
 
 withInputPtrs :: (Storable e) => [SomeTensor S e] -> ([Ptr ()] -> IO a) -> IO a
 withInputPtrs [] cont = cont []
-withInputPtrs (SomeTensor t : ts) cont =
-  unsafeWithTensor t $ \p -> withInputPtrs ts (\ps -> cont (castPtr p : ps))
+withInputPtrs (st : ts) cont = case st of
+  SomeTensor t ->
+    unsafeWithTensor t $ \p -> withInputPtrs ts (\ps -> cont (castPtr p : ps))
+  SomeTypedTensor t ->
+    unsafeWithTensor t $ \p -> withInputPtrs ts (\ps -> cont (castPtr p : ps))
 
 withPtrArrayOrNull :: [Ptr ()] -> (Ptr (Ptr ()) -> IO a) -> IO a
 withPtrArrayOrNull [] cont = cont nullPtr

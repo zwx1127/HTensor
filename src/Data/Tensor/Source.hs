@@ -15,6 +15,10 @@ module Data.Tensor.Source
     generalizeShape,
     MutableRepr (..),
     newMutDyn,
+    sliceMut,
+    sliceMutNamed,
+    sliceContig,
+    sliceContigNamed,
     Fillable (..),
     repeatTensorDyn,
     zeroTensor,
@@ -113,6 +117,135 @@ class (TensorRepr r, TensorRepr (Mut r)) => MutableRepr r e where
   -- | Deterministically release backing resources of an immutable tensor (idempotent; no-op on GC-managed host memory).
   freeImm :: Tensor r sh e -> IO ()
   freeImm _ = return ()
+
+  -- | Low-level O(1) zero-copy linear sub-buffer view on a mutable tensor.
+  unsafeSliceMutLinear ::
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor (Mut r) sh e ->
+    IO (Tensor (Mut r) shOut e)
+
+  -- | Low-level O(1) zero-copy linear sub-buffer view on an immutable tensor.
+  unsafeSliceImmLinear ::
+    (TensorShape sh, TensorShape shOut) =>
+    [Int] ->
+    Int ->
+    Int ->
+    Tensor r sh e ->
+    IO (Tensor r shOut e)
+
+  -- | Same-domain in-place copy from an immutable tensor into a pre-allocated mutable buffer (@S -> Mut S@ or @D -> Mut D@).
+  copyToMut :: (TensorShape sh) => Tensor r sh e -> Tensor (Mut r) sh e -> IO ()
+
+resolveContigSlice ::
+  forall ax shOut sh.
+  (ValidContigSlice ax sh shOut) =>
+  String ->
+  [Int] ->
+  Int ->
+  Int ->
+  ([Int], Int, Int)
+resolveContigSlice caller srcDims start len =
+  let axVal = natInt ax
+      (pre, rest) = splitAt axVal srcDims
+   in case rest of
+        (dAx : post)
+          | start < 0 || len < 0 || start + len > dAx ->
+              error $
+                caller
+                  ++ ": slice ["
+                  ++ show start
+                  ++ " .. "
+                  ++ show (start + len - 1)
+                  ++ "] out of bounds for axis "
+                  ++ show axVal
+                  ++ " extent "
+                  ++ show dAx
+                  ++ " (shape "
+                  ++ formatDims srcDims
+                  ++ ")"
+          | not (all (== 1) post) ->
+              error $
+                caller
+                  ++ ": non-unit trailing runtime dimensions "
+                  ++ show post
+                  ++ " after axis "
+                  ++ show axVal
+          | otherwise ->
+              let candDims = pre ++ [len] ++ post
+                  innerStride = product pre
+               in case validateRuntimeDims (shapeSpecs @shOut) candDims of
+                    Right validOutDims ->
+                      (validOutDims, start * innerStride, len * innerStride)
+                    Left err ->
+                      error $
+                        caller
+                          ++ ": invalid sliced target shape "
+                          ++ formatDims candDims
+                          ++ " for "
+                          ++ formatSpecs (shapeSpecs @shOut)
+                          ++ " ("
+                          ++ show err
+                          ++ ")"
+        [] -> error (caller ++ ": axis " ++ show axVal ++ " out of bounds")
+
+-- | O(1) zero-copy contiguous sub-buffer view of a mutable tensor (@Mut S@ or @Mut D@)
+-- along axis @ax@ covering @[start .. start + len - 1]@.
+-- Can be passed directly as an output destination to @runInto@ / @runIntoAsync@
+-- (enabling zero-allocation incremental caches, ring buffers, and streaming writes).
+{-# INLINE sliceMut #-}
+sliceMut ::
+  forall ax shOut r sh e.
+  (MutableRepr r e, ValidContigSlice ax sh shOut) =>
+  Int ->
+  Int ->
+  Tensor (Mut r) sh e ->
+  IO (Tensor (Mut r) shOut e)
+sliceMut start len srcMut =
+  let (outDims, elemOff, elemLen) =
+        resolveContigSlice @ax @shOut @sh "Data.Tensor.Source.sliceMut" (tensorDims srcMut) start len
+   in unsafeSliceMutLinear outDims elemOff elemLen srcMut
+
+-- | Named-axis variant of 'sliceMut' (e.g. @sliceMutNamed \@'[\"d\", \"seq\"] #seq pos 1 kvBuf@).
+{-# INLINE sliceMutNamed #-}
+sliceMutNamed ::
+  forall names name shOut r sh e.
+  (MutableRepr r e, ValidNamedContigSlice names name sh shOut) =>
+  Axis name ->
+  Int ->
+  Int ->
+  Tensor (Mut r) sh e ->
+  IO (Tensor (Mut r) shOut e)
+sliceMutNamed _ = sliceMut @(LookupAxis name names) @shOut
+
+-- | O(1) zero-copy contiguous sub-buffer view of an immutable tensor (@S@ or @D@)
+-- along axis @ax@ covering @[start .. start + len - 1]@.
+{-# INLINE sliceContig #-}
+sliceContig ::
+  forall ax shOut r sh e.
+  (MutableRepr r e, ValidContigSlice ax sh shOut) =>
+  Int ->
+  Int ->
+  Tensor r sh e ->
+  IO (Tensor r shOut e)
+sliceContig start len srcImm =
+  let (outDims, elemOff, elemLen) =
+        resolveContigSlice @ax @shOut @sh "Data.Tensor.Source.sliceContig" (tensorDims srcImm) start len
+   in unsafeSliceImmLinear outDims elemOff elemLen srcImm
+
+-- | Named-axis variant of 'sliceContig' (e.g. @sliceContigNamed \@'[\"d\", \"seq\"] #seq 0 curLen kvImm@).
+{-# INLINE sliceContigNamed #-}
+sliceContigNamed ::
+  forall names name shOut r sh e.
+  (MutableRepr r e, ValidNamedContigSlice names name sh shOut) =>
+  Axis name ->
+  Int ->
+  Int ->
+  Tensor r sh e ->
+  IO (Tensor r shOut e)
+sliceContigNamed _ = sliceContig @(LookupAxis name names) @shOut
 
 -- | Visible @RequiredTypeArguments@ dynamic mutable allocator
 -- (e.g. @newMutDyn [Fix 64, Sym "seq"] [64, 128] :: IO (Tensor (Mut S) '[Fix 64, Sym "seq"] Float)@).

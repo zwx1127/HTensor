@@ -34,7 +34,9 @@ copyright:           Copyright (c) 2026 Asuka
 category:            Math, Linear Algebra, Numerical
 build-type:          Simple
 tested-with:         GHC == 9.14.2
-extra-doc-files:     README.md
+extra-doc-files:
+    README.md
+    README.zh-CN.md
 
 source-repository head
   type:     git
@@ -64,6 +66,7 @@ library
         unix >= 2.8 && < 2.9
   exposed-modules:
       Data.Tensor
+    , Data.Tensor.DType
     , Data.Tensor.Shape
     , Data.Tensor.Source
     , Data.Tensor.Source.Storable
@@ -73,6 +76,7 @@ library
     , Data.Tensor.AD
     , Data.Tensor.NN
     , Data.Tensor.Eval
+    , Data.Tensor.Compose
     , Data.Tensor.Linear
     , Data.Tensor.Linear.Base
     , Data.Tensor.Compiler
