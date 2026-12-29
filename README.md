@@ -355,14 +355,19 @@ Configure programmatically via `compileWith` / `compileOnWith` (`strictConfig`, 
 ## Build, Test & Benchmark
 
 ```bash
-# Build library, test suite, and benchmark executable
-cabal build all --enable-tests
+# Build library, test suite, and benchmark suite
+cabal build all --enable-tests --enable-benchmarks
 
 # Run the Hspec test suite (CPU tests always run; CUDA tests run automatically when a GPU is present)
 cabal test
 
-# Run CPU & CUDA benchmarks
-cabal run HTensor-bench
+# Run the full CPU & CUDA benchmark suite
+cabal bench
+
+# Filter sections, run quick CI smoke mode, or export CSV metrics
+cabal run HTensor-bench -- --help
+cabal run HTensor-bench -- --quick --cpu-only
+cabal run HTensor-bench -- --filter CUDA-7 --csv bench.csv
 ```
 
 ### Benchmark Results
@@ -375,77 +380,83 @@ Measured via `cabal run HTensor-bench` in default `balanced` math mode on:
 > **Methodology & Transparency:**
 > - **Timing**: Monotonic nanosecond clock (`GHC.Clock.getMonotonicTimeNSec`), adaptive warmup (≥ 150 ms), 9 independent timed batches (~40 ms each), reporting **median** and **IQR** (`Q3 − Q1`).
 > - **CUDA Sync**: `runInto` on `Plan CUDA` calls `cudaStreamSynchronize` on every iteration (measuring per-step latency); `runIntoAsync + syncPlan` batches launches on the plan stream with `syncPlan` strictly inside the timed window (measuring steady-state GPU throughput).
-> - **Correctness**: Fused vs. unfused, E-Graph vs. strict, sparse vs. dense one-hot cross-entropy (`maxDiff < 1e-5`), and incremental KV-cache vs. full-sequence argmax decoding are numerically verified before timing.
-> - **Attribution**: GEMM contractions lower directly to OpenBLAS (CPU) / cuBLAS (CUDA); HTensor's contribution is compile-time shape safety, zero-copy layout views, kernel fusion, E-Graph rewrites, single-plan AD (`stopGrad`, zero-scratch sparse cross-entropy), activation-checkpointed workspace reuse, and CUDA Graph dispatch.
-> - **Compile vs. Execution Latency**: Tables below measure steady-state execution of pre-compiled `Plan`s. Warm XDG disk-cache plan loading takes **~3.1–3.5 ms** (in-process cache hit **~1.5–2.2 ms**) for the 2-layer MLP AD plan, and **~20.8–22.7 ms** for a full Causal Transformer `CheckpointBlockCtx` (serving any network depth `L` in `O(1)` compile time, **4.04×** faster than compiling even a 3-layer unrolled graph at `83.9 ms`; cold first-run NVCC compilation takes **~4.8–5.2 s**).
+> - **Correctness**: Every benchmark section numerically verifies its outputs before timing — including fused vs. unfused (`maxDiff < 1e-12`), E-Graph vs. `strict`, dynamic `[Dim]` vs. static `[Nat]`, TF32/BF16/FP16 vs. FP32 GEMM, sparse vs. dense cross-entropy (`maxDiff < 1e-5`), `OpScatterAdd` vs. `vjp (embedding ...)`, AMP-BF16 `FP32` Adam second-moment accumulation (`v' > 0`), and 4-layer incremental KV-cache vs. last-token full-prefix argmax decoding.
+> - **Attribution**: GEMM contractions lower directly to OpenBLAS (CPU) / cuBLAS (CUDA); HTensor's contribution is compile-time shape safety, compile-once dynamic `[Dim]` execution, zero-copy layout views, kernel fusion, E-Graph rewrites, single-plan AD, activation-checkpointed workspace reuse, and shape-bucketed CUDA Graph dispatch.
+> - **Compile vs. Execution Latency**: Tables below measure steady-state execution of pre-compiled `Plan`s (`HTensor-bench` automatically labels `[cold JIT]`, `[disk cache]`, and `[mem cache]`): warm XDG disk-cache loading takes **~3.9–5.6 ms** (in-process cache hit **~3.8–4.7 ms**) for the 2-layer MLP AD plan, and **20.3 ms (`FP32`) / 23.2 ms (`BF16`)** for a full Causal Transformer `CheckpointBlockCtx` (serving any depth `L` in `O(1)` compile time, **4.25×** faster than loading even a 3-layer unrolled graph at `86.4 ms`; cold first-run NVCC compilation takes **~4.8–5.2 s**).
 
 #### 1. Compiler Optimizations (Kernel Fusion & E-Graph Rewrites)
 
 | Optimization Benchmark | Backend | Baseline | HTensor Optimized | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| **Kernel Fusion**: 5-op chain (`1024×1024` `Double`, 32 MB logical I/O) | CPU | 3.7048 ms (9.1 GB/s, 5 plans) | **1.0524 ms** (IQR 0.11 ms · **31.9 GB/s**, 0 scratch) | **3.52×–3.62×** |
-| **Kernel Fusion**: 5-op chain (`4096×2048` `Double`, 256 MB > 64 MB L2) | CUDA | 1.2982 ms (206.8 GB/s, 5 plans) | **0.5086 ms** sync / **0.4974 ms** async (**539.7 GB/s**, `double2`) | **2.55× / 2.61×** |
-| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`1024×1024×16` `Float`) | CPU | 3.8113 ms (`strict`, 2.18 GFLOPs) | **0.3696 ms** (`balanced`, 0.07 GFLOPs) | **10.31×** |
-| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`2048×2048×16` `Float`) | CUDA | 0.5101 ms sync / 0.4884 ms async | **0.0574 ms** sync / **0.0471 ms** async | **8.88× / 10.38×** |
+| **Kernel Fusion**: 5-op chain (`1024×1024` `Double`, 32 MiB logical I/O) | CPU | 3.8213 ms (8.8 GB/s, 5 plans, 96 MiB DRAM) | **1.0243 ms** (IQR 0.058 ms · **32.8 GB/s**, 0 scratch) | **3.73×** |
+| **Kernel Fusion**: 5-op chain (`4096×2048` `Double`, 256 MiB > 64 MB L2) | CUDA | 1.2955 ms (207.2 GB/s, 5 plans, per-op sync) | **0.5078 ms** sync / **0.4967 ms** async (**540.5 GB/s**, `double2`) | **2.55× / 2.61×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`1024×1024×16` `Float`) | CPU | 4.1286 ms (`strict`, 2.18 GFLOPs) | **0.4405 ms** (`balanced`, 0.07 GFLOPs) | **9.37×** |
+| **E-Graph Complexity**: `trace(A*B) → sum(A ⊙ B^T)` (`1024×1024` `Float`) | CPU | 3.6875 ms (`strict`, `O(N^3)` 2.15 GFLOPs) | **0.4516 ms** (`balanced`, `O(N^2)` 2.10 MFLOPs, 0 scratch) | **8.16×** |
+| **E-Graph Assoc**: `(A*B)*C → A*(B*C)` (`2048×2048×16` `Float`) | CUDA | 0.5064 ms sync / 0.4874 ms async | **0.0564 ms** sync / **0.0459 ms** async | **8.98× / 10.62×** |
 
-#### 2. End-to-End Single-Plan Reverse-Mode AD (`valAndGrad`: Forward + Loss + Backward + SGD)
+#### 2. End-to-End Single-Plan Reverse-Mode AD & Compile-Once Dynamic `[Dim]` Shapes
 
-| 2-Layer MLP (`tanh` + MSE + SGD) | Backend & Dispatch Mode | Graph Optimization | Median Step Latency (IQR) | Throughput |
+| 2-Layer MLP (`tanh` + MSE + `valAndGrad` + SGD) | Backend & Dispatch Mode | Graph / Shape Mode | Median Step Latency (IQR) | Throughput |
 | --- | --- | --- | ---: | ---: |
-| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | `45 → 22` nodes, `11 → 6` scratch | 0.5575 ms (0.0108 ms) | **230k samples/s** |
-| `128×64 → 128 → 32` (`Float`) | CUDA direct launch (no CUDA Graph) | `45 → 20` nodes, `9 → 5` scratch | 0.1560 ms (0.0038 ms) | 821k samples/s |
-| `128×64 → 128 → 32` (`Float`) | CUDA Graph replay (sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0498 ms** / **0.0336 ms** (0.0004 ms) | **3.81M samples/s (4.65×–4.93× Graph speedup)** |
-| `512×256 → 512 → 64` (`Float`) | CUDA Graph replay (sync / async) | `45 → 20` nodes, `9 → 5` scratch | **0.0681 ms** / **0.0542 ms** (0.0006 ms) | **9.45M samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | Static `[Nat]`, `45 → 22` nodes, `11 → 6` scratch | 0.5696 ms (0.0103 ms) | **225k samples/s** |
+| `b×64 → 128 → 32` (`Float`, `b=256`) | CPU (`runInto`) | Static `[Nat]` vs. Dynamic `[Sym "b"]` (`1.09×` ratio) | 0.5860 ms vs. **0.6413 ms** (0.0193 ms) | 437k vs. **399k samples/s** |
+| `b×64 → 128 → 32` (`Float`, `b ∈ {64,128,256,512}`) | CPU (`runInto`, 1 compiled `Plan`) | Dynamic 4-bucket sweep (960 samples, 0 recompiles) | **3.4920 ms** (0.0621 ms) | **275k samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CUDA direct launch (no CUDA Graph) | Static `[Nat]`, `45 → 20` nodes, `9 → 5` scratch | 0.1554 ms (0.0160 ms) | 824k samples/s |
+| `128×64 → 128 → 32` (`Float`) | CUDA Graph replay (sync / async) | Static `[Nat]`, `45 → 20` nodes, `9 → 5` scratch | **0.0487 ms** / **0.0335 ms** (0.0004 ms) | **3.82M samples/s (4.64× Graph speedup)** |
+| `512×256 → 512 → 64` (`Float`) | CUDA Graph replay (sync / async) | Static `[Nat]`, `45 → 20` nodes, `9 → 5` scratch | **0.0677 ms** / **0.0542 ms** (0.0002 ms) | **9.44M samples/s** |
+| `b×256 → 512 → 64` (`Float`, `b=512`) | CUDA Graph replay (async) | Static `[Nat]` vs. Dynamic `[Sym "b"]` (`1.08×` ratio) | 0.0545 ms vs. **0.0587 ms** (0.0006 ms) | 9.39M vs. **8.72M samples/s** |
+| `b×256 → 512 → 64` (`Float`, `b ∈ {128,256,384,512}`) | CUDA 32-slot shape-keyed Graph cache | Dynamic 4-bucket sweep: direct `0.6437 ms` → cached Graph | **0.2013 ms** (0.0008 ms) | **6.36M samples/s (3.20× Graph speedup)** |
 
 #### 3. Zero-Copy Layout Algebra & BLAS / cuBLAS Throughput (`Float`)
 
 | Workload | Backend & Mode | Median Latency (IQR) | Throughput |
 | --- | --- | ---: | ---: |
-| GEMM + Transpose (`512×512`) | CPU `run` / `runInto` | 0.5607 ms / **0.5228 ms** (0.036 ms) | 478.7 / **513.5 GFLOPS** |
-| GEMM + Transpose (`1024×1024`) | CPU `run` / `runInto` | 4.0986 ms / **3.5057 ms** (0.298 ms) | 524.0 / **612.6 GFLOPS** |
-| `slice2D` GEMM (`512×512` in `640×640`, 0 scratch) | CPU `runInto` | **0.4974 ms** (0.037 ms) | **539.7 GFLOPS** |
-| Batched `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | **0.1874 ms** (0.012 ms) | **358.1 GFLOPS** |
-| GEMM + Transpose (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.3139 ms / 0.0807 ms / **0.0683 ms** | 1.63 / 26.6 / **31.5 TFLOPS** |
-| GEMM + Transpose (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4560 ms / **0.4527 ms** (0.007 ms) | 37.7 / **38.0 TFLOPS** |
-| GEMM + Transpose (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | **3.4778 ms** / 3.5299 ms (0.035 ms) | **39.5 TFLOPS** |
-| Batched `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0422 ms / **0.0312 ms** (0.0002 ms) | 12.7 / **17.2 TFLOPS** |
+| GEMM + Transpose (`512×512`) | CPU `run` / `runInto` | 0.6058 ms / **0.5191 ms** (0.066 ms) | 443.1 / **517.1 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CPU `run` / `runInto` | 3.9464 ms / **3.7181 ms** (0.235 ms) | 544.2 / **577.6 GFLOPS** |
+| `slice2D` GEMM (`512×512` in `640×640`, 0 scratch) | CPU `runInto` | **0.5064 ms** (0.066 ms) | **530.1 GFLOPS** |
+| Batched `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | **0.1957 ms** (0.006 ms) | **342.8 GFLOPS** |
+| GEMM + Transpose (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.3136 ms / 0.0816 ms / **0.0686 ms** | 1.63 / 26.3 / **31.3 TFLOPS** |
+| GEMM + Transpose (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4591 ms / **0.4504 ms** (0.006 ms) | 37.4 / **38.1 TFLOPS** |
+| GEMM + Transpose (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | **3.5176 ms** / **3.5176 ms** (0.039 ms) | **39.1 TFLOPS** |
+| Batched `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0415 ms / **0.0312 ms** (0.0003 ms) | 12.9 / **17.2 TFLOPS** |
 
 #### 4. Multi-Precision & Tensor Core GEMM Throughput (`4096×4096`, `137.44 GFLOPs/op`, CUDA)
 
 | Precision & Scalar Type | cuBLAS Compute Mode | Median Latency (IQR) | Throughput | Speedup vs. FP32 |
 | --- | --- | ---: | ---: | ---: |
-| **FP32** (`Float`) | IEEE-754 `cublasSgemm` | 3.4725 ms (0.0365 ms) | **39.58 TFLOPS** | 1.00× |
-| **TF32** (`Float`, `tf32Config`) | Tensor Core (`CUBLAS_TF32_TENSOR_OP_MATH`) | 2.6241 ms (0.0254 ms) | **52.37 TFLOPS** | **1.32×** |
-| **BF16** (`BFloat16`) | Tensor Core (`CUDA_R_16BF` + FP32 accum) | 1.3233 ms (0.0149 ms) | **103.86 TFLOPS** | **2.62×** (+ 2× VRAM savings) |
-| **FP16** (`Float16`) | Tensor Core (`CUDA_R_16F` + FP32 accum) | **1.1623 ms** (0.0110 ms) | **118.25 TFLOPS** | **2.99×** (+ 2× VRAM savings) |
+| **FP32** (`Float`) | IEEE-754 `cublasSgemm` | 3.5006 ms (0.0364 ms) | **39.26 TFLOPS** | 1.00× |
+| **TF32** (`Float`, `tf32Config`) | Tensor Core (`CUBLAS_TF32_TENSOR_OP_MATH`) | 2.6220 ms (0.0102 ms) | **52.42 TFLOPS** | **1.34×** |
+| **BF16** (`BFloat16`) | Tensor Core (`CUDA_R_16BF` + FP32 accum) | 1.3252 ms (0.0130 ms) | **103.71 TFLOPS** | **2.64×** (+ 2× VRAM savings) |
+| **FP16** (`Float16`) | Tensor Core (`CUDA_R_16F` + FP32 accum) | **1.1594 ms** (0.0100 ms) | **118.55 TFLOPS** | **3.02×** (+ 2× VRAM savings) |
 
 #### 5. Sparse `OpGather` / `OpScatterAdd` Cross-Entropy & Embedding (`ZeroOut` `-1` Padding Semantics)
 
 | Sparse Workload | Backend | Dense One-Hot Baseline | Sparse HTensor (`Int` Indices) | Speedup & Memory Savings |
 | --- | --- | ---: | ---: | ---: |
-| **Cross-Entropy Fwd + Bwd** (`Vocab=16384, Tokens=512`) | CPU | 16.4262 ms (`32 MB` target) | **13.3327 ms** (`4 KB` target) | **1.23×–1.28× faster · 8,192× smaller target** |
-| **LLM Vocab Cross-Entropy Fwd + Bwd** (`Vocab=32000, Tokens=2048`, `250 MiB` logits) | CUDA | 2.4713 ms (`250 MB` target) | **1.8762 ms** (IQR 0.004 ms · `16 KB` target) | **1.32× faster · 16,000× smaller target VRAM** |
-| **Embedding Lookup Fwd (`OpGather`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0145 ms** (IQR 0.0001 ms) | **283.1M tokens/s** |
-| **Embedding Adjoint Bwd (`OpScatterAdd`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0852 ms** (IQR 0.0011 ms) | **48.1M tokens/s** (hardware `atomicAdd`) |
+| **Cross-Entropy Fwd + Bwd** (`Vocab=16384, Tokens=512`) | CPU | 16.8755 ms (`32 MiB` target) | **13.1691 ms** (`4 KiB` target) | **1.28× faster · 8,192× smaller target** |
+| **LLM Vocab Cross-Entropy Fwd + Bwd** (`Vocab=32000, Tokens=2048`, `250 MiB` logits) | CUDA | 2.4255 ms (`250 MiB` target) | **1.8616 ms** (IQR 0.009 ms · `16 KiB` target) | **1.30× faster · 16,000× smaller target VRAM** |
+| **Embedding Lookup Fwd (`OpGather`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0143 ms** (IQR 0.0007 ms) | **287.3M tokens/s** |
+| **Embedding Adjoint Bwd (`OpScatterAdd`)** (`d=512, Vocab=32000, 4096 tokens`) | CUDA | — | **0.0865 ms** (IQR 0.0012 ms) | **47.4M tokens/s** (hardware `atomicAdd`) |
 
-#### 6. Checkpointed Causal Transformer Training & Zero-Alloc KV-Cache Decoding (CUDA)
+#### 6. Checkpointed Causal Transformer Training (`AMP-BF16` + VRAM Savings) & 4-Layer KV-Cache Decoding (CUDA)
 
-- **Compile-Once Checkpointed Causal Transformer Training** (`d=256, heads=8, dFF=1024, Vocab=8192, seq=256, batch=8` = `2,048 tokens/step`; `embedding` + `L`-layer `CheckpointBlockCtx` with `RMSNorm`, zero-mask `SIota` Causal Attention, stateless Philox `Dropout`, `SiLU` FFN + `-1` padded `sparseCrossEntropyWithLogitsNamed` + full-parameter `Adam` via zero-allocation `withCheckpointWorkspace`):
+- **Compile-Once Checkpointed Causal Transformer Training** (`d=256, heads=8, dFF=1024, Vocab=8192, seq=256, batch=8` = `2,048 tokens/step`; `embedding` + `L`-layer `CheckpointBlockCtx` with `RMSNorm`, zero-mask `SIota` Causal Attention, stateless Philox `Dropout`, `SiLU` FFN + `-1` padded `FP32`-master `sparseCrossEntropyWithLogitsNamed` + full-parameter **`FP32` Master-Weight & Moment `Adam`** (`beta1=0.9, beta2=0.999, eps=1e-6`) via zero-allocation `withCheckpointWorkspace`):
+  - **12-Layer Activation + Scratch VRAM**: **`208.2 MiB` (`FP32`, `6.89×` smaller)** and **`108.1 MiB` (`AMP-BF16`, `13.26×` smaller)** vs. **~`1,433.6 MiB`** unrolled (`358.4 MiB` already required for just 3 layers unrolled).
 
-| Stack Depth & Precision | Median Step Latency (IQR) | Training Throughput | BF16 Speedup vs. FP32 |
+| Stack Depth & Precision | Transient Act + Scratch VRAM | Median Step Latency (IQR) | Training Throughput | AMP-BF16 Speedup vs. FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| **4-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 192.2 MiB | 9.65 ms (0.11 ms) | **212.2k tokens/s** | 1.00× |
+| **4-Layer** Fwd + Checkpointed Bwd + Master Adam (`AMP-BF16`) | **100.1 MiB** | **6.60 ms** (0.06 ms) | **310.1k tokens/s** | **1.46×** |
+| **12-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 208.2 MiB | 24.45 ms (0.19 ms) | **83.8k tokens/s** | 1.00× |
+| **12-Layer** Fwd + Checkpointed Bwd + Master Adam (`AMP-BF16`) | **108.1 MiB** | **16.26 ms** (0.13 ms) | **126.0k tokens/s** | **1.50×** |
+
+- **4-Layer Autoregressive Incremental KV-Cache Decoding** (`L=4, d=512, heads=8, dFF=2048, Vocab=16384, batch=1`; zero-allocation `sliceMut` write + `sliceContig` prefix read + `argmaxAxis` vs. pipelined 4-layer full-prefix recomputation gathering **only the last token** before the `16384 × 512` LM Head):
+
+| Context Length (`ctx`) | 4-Layer Full Recompute (Last-Token LM Head) | 4-Layer Incremental KV-Cache (`sliceMut` / `sliceContig`) | Decode Speedup |
 | --- | ---: | ---: | ---: |
-| **4-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 9.76 ms (0.04 ms) | **209.8k tokens/s** | 1.00× |
-| **4-Layer** Fwd + Checkpointed Bwd + Adam (`BF16`) | **6.17 ms** (0.04 ms) | **332.0k tokens/s** | **1.58×** |
-| **12-Layer** Fwd + Checkpointed Bwd + Adam (`FP32`) | 24.05 ms (0.09 ms) | **85.1k tokens/s** | 1.00× |
-| **12-Layer** Fwd + Checkpointed Bwd + Adam (`BF16`) | **15.69 ms** (0.16 ms) | **130.5k tokens/s** | **1.54×** |
-
-- **Autoregressive Incremental KV-Cache Decoding** (`d=512, heads=8, Vocab=16384, batch=1`; zero-allocation `sliceMut` write + `sliceContig` prefix read + `argmaxAxis` with CUDA Graph replay vs. full-sequence recomputation):
-
-| Context Length (`ctx`) | Full-Sequence Recompute | Incremental KV-Cache (`sliceMut` / `sliceContig`) | Decode Speedup |
-| --- | ---: | ---: | ---: |
-| `ctx = 64` | 0.1118 ms/tok (8,947 tok/s) | **0.1012 ms/tok (9,877 tok/s)** | **1.10×** |
-| `ctx = 256` | 0.2611 ms/tok (3,830 tok/s) | **0.1044 ms/tok (9,583 tok/s)** | **2.50×** |
-| `ctx = 1024` | 1.1530 ms/tok (867 tok/s) | **0.1243 ms/tok (8,042 tok/s)** | **9.27×** |
+| `ctx = 64` | 0.3901 ms/tok (2,563 tok/s) | 0.3995 ms/tok (2,503 tok/s) | 0.98× *(short-ctx GEMM crossover)* |
+| `ctx = 256` | 0.7623 ms/tok (1,312 tok/s) | **0.3840 ms/tok (2,604 tok/s)** | **1.98×** |
+| `ctx = 1024` | 3.1929 ms/tok (313 tok/s) | **0.4675 ms/tok (2,139 tok/s)** | **6.83×** |
 
 <details>
 <summary>Sample <code>prettyOptReport</code> output (Neural Forward + Error Grad: 12 nodes → 6 nodes, 1 scratch slot)</summary>

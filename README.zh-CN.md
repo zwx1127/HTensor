@@ -355,14 +355,19 @@ source-repository-package
 ## 编译、测试与基准评测
 
 ```bash
-# 编译库、测试套件与基准评测可执行程序
-cabal build all --enable-tests
+# 编译库、测试套件与基准评测套件
+cabal build all --enable-tests --enable-benchmarks
 
 # 运行 Hspec 测试套件（CPU 测试始终运行；检测到可用 GPU 时自动运行 CUDA 测试）
 cabal test
 
-# 运行 CPU 与 CUDA 基准评测套件
-cabal run HTensor-bench
+# 运行完整 CPU 与 CUDA 基准评测套件
+cabal bench
+
+# 按名称过滤评测项、运行快速 CI 冒烟模式或导出 CSV 数据
+cabal run HTensor-bench -- --help
+cabal run HTensor-bench -- --quick --cpu-only
+cabal run HTensor-bench -- --filter CUDA-7 --csv bench.csv
 ```
 
 ### 基准评测结果
@@ -375,77 +380,83 @@ cabal run HTensor-bench
 > **评测方法与透明度说明：**
 > - **计时统计**：采用单调纳秒时钟（`GHC.Clock.getMonotonicTimeNSec`），自适应预热（≥ 150 ms），独立采集 9 组样本批次（每组约 40 ms），报告稳健的**中位数（Median）**与**四分位距（IQR = `Q3 − Q1`）**。
 > - **CUDA 同步口径**：`runInto` 每次调用均执行 `cudaStreamSynchronize`（反映单步端到端延迟）；`runIntoAsync + syncPlan` 在同一流上批量流水线发射并在计时窗口内严格执行 `syncPlan`（反映 GPU 稳态吞吐）。
-> - **正确性校验**：所有算子融合、E-Graph 重写、稀疏对比稠密交叉熵（`maxDiff < 1e-5`）及增量 KV-Cache 对比全序列解码均在计时前完成数值一致性校验。
-> - **性能归因**：稠密矩阵乘直接降维至 OpenBLAS（CPU）/ cuBLAS（CUDA）；HTensor 的核心增益来自编译期形状安全、零拷贝布局视图、多算子融合、E-Graph 代数重写、单图反向 AD（含 `stopGrad` 与零临时大张量稀疏交叉熵）、零分配激活检查点工作区以及 CUDA Graph 单次 API 回放调度。
-> - **编译耗时 vs 执行耗时**：下表测量预编译 `Plan` 的稳态执行性能。2 层 MLP 反向 AD 图的热磁盘缓存加载约 **3.1–3.5 ms**（进程内缓存命中约 **1.5–2.2 ms**）；完整 Causal Transformer 的 `CheckpointBlockCtx` 热缓存加载仅需 **20.8–22.7 ms**（以 `O(1)` 常数编译耗时支撑任意深度 `L`，较仅 3 层展开单图的 `83.9 ms` 快 **4.04×**；首次冷启动 NVCC 编译约 **4.8–5.2 s**）。
+> - **全覆盖正确性校验**：每一项评测均在计时前完成数值一致性校验——涵盖算子融合对比未融合（`maxDiff < 1e-12`）、E-Graph 重写对比 `strict`、动态 `[Dim]` 对比静态 `[Nat]`、TF32/BF16/FP16 对比 FP32 GEMM、稀疏对比稠密交叉熵（`maxDiff < 1e-5`）、`OpScatterAdd` 对比 `vjp (embedding ...)`、AMP-BF16 下 `FP32` Adam 二阶矩非零累积（`v' > 0`），以及 4 层增量 KV-Cache 对比末位 Token 全前缀解码。
+> - **性能归因**：稠密矩阵乘直接降维至 OpenBLAS（CPU）/ cuBLAS（CUDA）；HTensor 的核心增益来自编译期形状安全、一次编译动态 `[Dim]` 执行、零拷贝布局视图、多算子融合、E-Graph 代数重写、单图反向 AD、零分配激活检查点工作区以及按形状分桶的 CUDA Graph 单次 API 回放。
+> - **编译耗时 vs 执行耗时**：下表测量预编译 `Plan` 的稳态执行性能（评测程序自动识别并标注 `[cold JIT]`、`[disk cache]` 与 `[mem cache]`）。2 层 MLP 反向 AD 图的热磁盘缓存加载约 **3.9–5.6 ms**（进程内缓存命中约 **3.8–4.7 ms**）；完整 Causal Transformer 的 `CheckpointBlockCtx` 热缓存加载仅需 **20.3 ms（`FP32`）/ 23.2 ms（`BF16`）**（以 `O(1)` 常数编译耗时支撑任意深度 `L`，较仅 3 层展开单图的 `86.4 ms` 快 **4.25×**；首次冷启动 NVCC 编译约 **4.8–5.2 s**）。
 
 #### 1. 编译器优化（算子融合与 E-Graph 代数重写）
 
 | 优化评测项 | 后端 | 未优化基线 | HTensor 优化后 | 加速比 |
 | --- | --- | ---: | ---: | ---: |
-| **算子融合**：5 算子逐元素链（`1024×1024` `Double`，32 MB 逻辑 I/O） | CPU | 3.7048 ms (9.1 GB/s, 5 plans) | **1.0524 ms** (IQR 0.11 ms · **31.9 GB/s**, 0 临时缓冲) | **3.52×–3.62×** |
-| **算子融合**：5 算子逐元素链（`4096×2048` `Double`，256 MB > 64 MB L2） | CUDA | 1.2982 ms (206.8 GB/s, 5 plans) | **0.5086 ms** 同步 / **0.4974 ms** 异步 (**539.7 GB/s**, `double2`) | **2.55× / 2.61×** |
-| **E-Graph 重结合**：`(A*B)*C → A*(B*C)`（`1024×1024×16` `Float`） | CPU | 3.8113 ms (`strict`, 2.18 GFLOPs) | **0.3696 ms** (`balanced`, 0.07 GFLOPs) | **10.31×** |
-| **E-Graph 重结合**：`(A*B)*C → A*(B*C)`（`2048×2048×16` `Float`） | CUDA | 0.5101 ms 同步 / 0.4884 ms 异步 | **0.0574 ms** 同步 / **0.0471 ms** 异步 | **8.88× / 10.38×** |
+| **算子融合**：5 算子逐元素链（`1024×1024` `Double`，32 MiB 逻辑 I/O） | CPU | 3.8213 ms (8.8 GB/s, 5 plans, 96 MiB 访存) | **1.0243 ms** (IQR 0.058 ms · **32.8 GB/s**, 0 临时缓冲) | **3.73×** |
+| **算子融合**：5 算子逐元素链（`4096×2048` `Double`，256 MiB > 64 MB L2） | CUDA | 1.2955 ms (207.2 GB/s, 5 plans, 逐核同步) | **0.5078 ms** 同步 / **0.4967 ms** 异步 (**540.5 GB/s**, `double2`) | **2.55× / 2.61×** |
+| **E-Graph 重结合**：`(A*B)*C → A*(B*C)`（`1024×1024×16` `Float`） | CPU | 4.1286 ms (`strict`, 2.18 GFLOPs) | **0.4405 ms** (`balanced`, 0.07 GFLOPs) | **9.37×** |
+| **E-Graph 复杂度降阶**：`trace(A*B) → sum(A ⊙ B^T)`（`1024×1024` `Float`） | CPU | 3.6875 ms (`strict`, `O(N^3)` 2.15 GFLOPs) | **0.4516 ms** (`balanced`, `O(N^2)` 2.10 MFLOPs, 0 临时缓冲) | **8.16×** |
+| **E-Graph 重结合**：`(A*B)*C → A*(B*C)`（`2048×2048×16` `Float`） | CUDA | 0.5064 ms 同步 / 0.4874 ms 异步 | **0.0564 ms** 同步 / **0.0459 ms** 异步 | **8.98× / 10.62×** |
 
-#### 2. 单 Plan 端到端反向模式 AD（`valAndGrad`：前向 + Loss + 反向梯度 + SGD）
+#### 2. 单 Plan 端到端反向模式 AD 与一次编译动态维度（`[Dim]`）
 
-| 2 层 MLP（`tanh` + MSE + SGD） | 后端与调度模式 | 图节点与内存槽位优化 | 中位单步延迟 (IQR) | 训练吞吐 |
+| 2 层 MLP（`tanh` + MSE + `valAndGrad` + SGD） | 后端与调度模式 | 计算图 / 形状模式 | 中位单步延迟 (IQR) | 训练吞吐 |
 | --- | --- | --- | ---: | ---: |
-| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | `45 → 22` 节点，`11 → 6` 槽位 | 0.5575 ms (0.0108 ms) | **230k samples/s** |
-| `128×64 → 128 → 32` (`Float`) | CUDA 逐核直发（禁用 CUDA Graph） | `45 → 20` 节点，`9 → 5` 槽位 | 0.1560 ms (0.0038 ms) | 821k samples/s |
-| `128×64 → 128 → 32` (`Float`) | CUDA Graph 回放（同步 / 异步） | `45 → 20` 节点，`9 → 5` 槽位 | **0.0498 ms** / **0.0336 ms** (0.0004 ms) | **3.81M samples/s（4.65×–4.93× Graph 提速）** |
-| `512×256 → 512 → 64` (`Float`) | CUDA Graph 回放（同步 / 异步） | `45 → 20` 节点，`9 → 5` 槽位 | **0.0681 ms** / **0.0542 ms** (0.0006 ms) | **9.45M samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CPU (`runInto`) | 静态 `[Nat]`，`45 → 22` 节点，`11 → 6` 槽位 | 0.5696 ms (0.0103 ms) | **225k samples/s** |
+| `b×64 → 128 → 32` (`Float`, `b=256`) | CPU (`runInto`) | 静态 `[Nat]` vs 动态 `[Sym "b"]`（延迟比 `1.09×`） | 0.5860 ms vs **0.6413 ms** (0.0193 ms) | 437k vs **399k samples/s** |
+| `b×64 → 128 → 32` (`Float`, `b ∈ {64,128,256,512}`) | CPU（单一编译 `Plan`） | 动态 4 分桶连续切换（960 样本，0 重编译） | **3.4920 ms** (0.0621 ms) | **275k samples/s** |
+| `128×64 → 128 → 32` (`Float`) | CUDA 逐核直发（禁用 CUDA Graph） | 静态 `[Nat]`，`45 → 20` 节点，`9 → 5` 槽位 | 0.1554 ms (0.0160 ms) | 824k samples/s |
+| `128×64 → 128 → 32` (`Float`) | CUDA Graph 回放（同步 / 异步） | 静态 `[Nat]`，`45 → 20` 节点，`9 → 5` 槽位 | **0.0487 ms** / **0.0335 ms** (0.0004 ms) | **3.82M samples/s（4.64× Graph 提速）** |
+| `512×256 → 512 → 64` (`Float`) | CUDA Graph 回放（同步 / 异步） | 静态 `[Nat]`，`45 → 20` 节点，`9 → 5` 槽位 | **0.0677 ms** / **0.0542 ms** (0.0002 ms) | **9.44M samples/s** |
+| `b×256 → 512 → 64` (`Float`, `b=512`) | CUDA Graph 回放（异步） | 静态 `[Nat]` vs 动态 `[Sym "b"]`（延迟比 `1.08×`） | 0.0545 ms vs **0.0587 ms** (0.0006 ms) | 9.39M vs **8.72M samples/s** |
+| `b×256 → 512 → 64` (`Float`, `b ∈ {128,256,384,512}`) | CUDA 32 槽位形状键控 Graph 缓存 | 动态 4 分桶切换：直发 `0.6437 ms` → Graph 缓存回放 | **0.2013 ms** (0.0008 ms) | **6.36M samples/s（3.20× Graph 提速）** |
 
 #### 3. 零拷贝布局代数与 OpenBLAS / cuBLAS 矩阵吞吐（`Float`）
 
 | 计算负载 | 后端与执行模式 | 中位延迟 (IQR) | 实测算力 |
 | --- | --- | ---: | ---: |
-| GEMM + 转置视图 (`512×512`) | CPU `run` / `runInto` | 0.5607 ms / **0.5228 ms** (0.036 ms) | 478.7 / **513.5 GFLOPS** |
-| GEMM + 转置视图 (`1024×1024`) | CPU `run` / `runInto` | 4.0986 ms / **3.5057 ms** (0.298 ms) | 524.0 / **612.6 GFLOPS** |
-| `slice2D` 子矩阵 GEMM（`640×640` 内切 `512×512`，0 临时缓冲） | CPU `runInto` | **0.4974 ms** (0.037 ms) | **539.7 GFLOPS** |
-| 批量矩阵乘 `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | **0.1874 ms** (0.012 ms) | **358.1 GFLOPS** |
-| GEMM + 转置视图 (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.3139 ms / 0.0807 ms / **0.0683 ms** | 1.63 / 26.6 / **31.5 TFLOPS** |
-| GEMM + 转置视图 (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4560 ms / **0.4527 ms** (0.007 ms) | 37.7 / **38.0 TFLOPS** |
-| GEMM + 转置视图 (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | **3.4778 ms** / 3.5299 ms (0.035 ms) | **39.5 TFLOPS** |
-| 批量矩阵乘 `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0422 ms / **0.0312 ms** (0.0002 ms) | 12.7 / **17.2 TFLOPS** |
+| GEMM + 转置视图 (`512×512`) | CPU `run` / `runInto` | 0.6058 ms / **0.5191 ms** (0.066 ms) | 443.1 / **517.1 GFLOPS** |
+| GEMM + 转置视图 (`1024×1024`) | CPU `run` / `runInto` | 3.9464 ms / **3.7181 ms** (0.235 ms) | 544.2 / **577.6 GFLOPS** |
+| `slice2D` 子矩阵 GEMM（`640×640` 内切 `512×512`，0 临时缓冲） | CPU `runInto` | **0.5064 ms** (0.066 ms) | **530.1 GFLOPS** |
+| 批量矩阵乘 `\|*\|` + `permute` (`128×128×16`) | CPU `runInto` | **0.1957 ms** (0.006 ms) | **342.8 GFLOPS** |
+| GEMM + 转置视图 (`1024×1024`) | CUDA `runHostInto` / `runInto` / `runIntoAsync` | 1.3136 ms / 0.0816 ms / **0.0686 ms** | 1.63 / 26.3 / **31.3 TFLOPS** |
+| GEMM + 转置视图 (`2048×2048`) | CUDA `runInto` / `runIntoAsync` | 0.4591 ms / **0.4504 ms** (0.006 ms) | 37.4 / **38.1 TFLOPS** |
+| GEMM + 转置视图 (`4096×4096`) | CUDA `runInto` / `runIntoAsync` | **3.5176 ms** / **3.5176 ms** (0.039 ms) | **39.1 TFLOPS** |
+| 批量矩阵乘 `\|*\|` + `permute` (`256×256×16`) | CUDA `runInto` / `runIntoAsync` | 0.0415 ms / **0.0312 ms** (0.0003 ms) | 12.9 / **17.2 TFLOPS** |
 
 #### 4. 多精度与 Tensor Core 矩阵乘算力（`4096×4096`，单次 `137.44 GFLOPs`，CUDA）
 
 | 精度与标量类型 | cuBLAS 计算模式 | 中位延迟 (IQR) | 实测算力 | 相对 FP32 加速比 |
 | --- | --- | ---: | ---: | ---: |
-| **FP32** (`Float`) | IEEE-754 `cublasSgemm` | 3.4725 ms (0.0365 ms) | **39.58 TFLOPS** | 1.00× |
-| **TF32** (`Float`, `tf32Config`) | Tensor Core (`CUBLAS_TF32_TENSOR_OP_MATH`) | 2.6241 ms (0.0254 ms) | **52.37 TFLOPS** | **1.32×** |
-| **BF16** (`BFloat16`) | Tensor Core (`CUDA_R_16BF` + FP32 累加) | 1.3233 ms (0.0149 ms) | **103.86 TFLOPS** | **2.62×**（显存减半） |
-| **FP16** (`Float16`) | Tensor Core (`CUDA_R_16F` + FP32 累加) | **1.1623 ms** (0.0110 ms) | **118.25 TFLOPS** | **2.99×**（显存减半） |
+| **FP32** (`Float`) | IEEE-754 `cublasSgemm` | 3.5006 ms (0.0364 ms) | **39.26 TFLOPS** | 1.00× |
+| **TF32** (`Float`, `tf32Config`) | Tensor Core (`CUBLAS_TF32_TENSOR_OP_MATH`) | 2.6220 ms (0.0102 ms) | **52.42 TFLOPS** | **1.34×** |
+| **BF16** (`BFloat16`) | Tensor Core (`CUDA_R_16BF` + FP32 累加) | 1.3252 ms (0.0130 ms) | **103.71 TFLOPS** | **2.64×**（显存减半） |
+| **FP16** (`Float16`) | Tensor Core (`CUDA_R_16F` + FP32 累加) | **1.1594 ms** (0.0100 ms) | **118.55 TFLOPS** | **3.02×**（显存减半） |
 
 #### 5. 稀疏 `OpGather` / `OpScatterAdd` 交叉熵与 Embedding（`ZeroOut` `-1` Padding 语义）
 
 | 稀疏负载 | 后端 | 稠密 One-Hot 基线 | HTensor 稀疏索引（`Int`） | 提速与显存/内存节省 |
 | --- | --- | ---: | ---: | ---: |
-| **交叉熵前向 + 反向**（`Vocab=16384, Tokens=512`） | CPU | 16.4262 ms（`32 MB` 标签） | **13.3327 ms**（`4 KB` 标签） | **快 1.23×–1.28× · 标签内存缩小 8,192×** |
-| **LLM 大词表交叉熵前向 + 反向**（`Vocab=32000, Tokens=2048`，`250 MiB` logits） | CUDA | 2.4713 ms（`250 MB` 标签） | **1.8762 ms**（IQR 0.004 ms · `16 KB` 标签） | **快 1.32× · 标签显存缩小 16,000×** |
-| **Embedding 查表前向（`OpGather`）**（`d=512, Vocab=32000, 4096 tokens`） | CUDA | — | **0.0145 ms** (IQR 0.0001 ms) | **283.1M tokens/s** |
-| **Embedding 梯度反向（`OpScatterAdd`）**（`d=512, Vocab=32000, 4096 tokens`） | CUDA | — | **0.0852 ms** (IQR 0.0011 ms) | **48.1M tokens/s**（硬件 `atomicAdd`） |
+| **交叉熵前向 + 反向**（`Vocab=16384, Tokens=512`） | CPU | 16.8755 ms（`32 MiB` 标签） | **13.1691 ms**（`4 KiB` 标签） | **快 1.28× · 标签内存缩小 8,192×** |
+| **LLM 大词表交叉熵前向 + 反向**（`Vocab=32000, Tokens=2048`，`250 MiB` logits） | CUDA | 2.4255 ms（`250 MiB` 标签） | **1.8616 ms**（IQR 0.009 ms · `16 KiB` 标签） | **快 1.30× · 标签显存缩小 16,000×** |
+| **Embedding 查表前向（`OpGather`）**（`d=512, Vocab=32000, 4096 tokens`） | CUDA | — | **0.0143 ms** (IQR 0.0007 ms) | **287.3M tokens/s** |
+| **Embedding 梯度反向（`OpScatterAdd`）**（`d=512, Vocab=32000, 4096 tokens`） | CUDA | — | **0.0865 ms** (IQR 0.0012 ms) | **47.4M tokens/s**（硬件 `atomicAdd`） |
 
-#### 6. 激活检查点 Causal Transformer 端到端训练与零分配 KV-Cache 解码（CUDA）
+#### 6. 激活检查点 Causal Transformer 训练（`AMP-BF16` + 显存节省）与 4 层 KV-Cache 解码（CUDA）
 
-- **一次编译激活检查点 Causal Transformer 训练**（`d=256, heads=8, dFF=1024, Vocab=8192, seq=256, batch=8` = `2,048 tokens/step`；完整涵盖 `embedding` + `L` 层 `CheckpointBlockCtx` [`RMSNorm` + `SIota` 零掩码因果注意力 + 无状态 Philox `Dropout` + `SiLU` FFN] + `-1` 掩码 `sparseCrossEntropyWithLogitsNamed` + 全参数 `Adam` + 零分配 `withCheckpointWorkspace`）：
+- **一次编译激活检查点 Causal Transformer 训练**（`d=256, heads=8, dFF=1024, Vocab=8192, seq=256, batch=8` = `2,048 tokens/step`；涵盖 `embedding` + `L` 层 `CheckpointBlockCtx` [`RMSNorm` + `SIota` 零掩码因果注意力 + 无状态 Philox `Dropout` + `SiLU` FFN] + `-1` 掩码 `FP32` 主精度 `sparseCrossEntropyWithLogitsNamed` + 全参数 **`FP32` 主权重与动量矩 `Adam`** [`beta1=0.9, beta2=0.999, eps=1e-6`] + 零分配 `withCheckpointWorkspace`）：
+  - **12 层瞬态激活 + Scratch 显存占用**：检查点工作区仅需 **`208.2 MiB`（`FP32`，缩小 `6.89×`）** 与 **`108.1 MiB`（`AMP-BF16`，缩小 `13.26×`）**，而展开单图在 12 层下约需 **`1,433.6 MiB`**（仅 3 层展开单图即需 `358.4 MiB`）。
 
-| 层数与精度 | 中位单步延迟 (IQR) | 训练吞吐 | BF16 相对 FP32 加速比 |
+| 层数与精度模式 | 瞬态激活 + Scratch 显存 | 中位单步延迟 (IQR) | 训练吞吐 | AMP-BF16 相对 FP32 加速比 |
+| --- | ---: | ---: | ---: | ---: |
+| **4 层** 前向 + 检查点反向 + Adam (`FP32`) | 192.2 MiB | 9.65 ms (0.11 ms) | **212.2k tokens/s** | 1.00× |
+| **4 层** 前向 + 检查点反向 + 主权重 Adam (`AMP-BF16`) | **100.1 MiB** | **6.60 ms** (0.06 ms) | **310.1k tokens/s** | **1.46×** |
+| **12 层** 前向 + 检查点反向 + Adam (`FP32`) | 208.2 MiB | 24.45 ms (0.19 ms) | **83.8k tokens/s** | 1.00× |
+| **12 层** 前向 + 检查点反向 + 主权重 Adam (`AMP-BF16`) | **108.1 MiB** | **16.26 ms** (0.13 ms) | **126.0k tokens/s** | **1.50×** |
+
+- **4 层自回归增量 KV-Cache 解码**（`L=4, d=512, heads=8, dFF=2048, Vocab=16384, batch=1`；零分配 `sliceMut` 原地槽位写入 + `sliceContig` 历史前缀读取 + `argmaxAxis` vs 4 层异步流式全前缀重计算且**仅抽取末位 Token** 过 `16384 × 512` LM Head 的公平基线）：
+
+| 上下文长度 (`ctx`) | 4 层全前缀重计算（仅末位过 LM Head） | 4 层增量 KV-Cache（`sliceMut` / `sliceContig`） | 解码加速比 |
 | --- | ---: | ---: | ---: |
-| **4 层** 前向 + 检查点反向 + Adam (`FP32`) | 9.76 ms (0.04 ms) | **209.8k tokens/s** | 1.00× |
-| **4 层** 前向 + 检查点反向 + Adam (`BF16`) | **6.17 ms** (0.04 ms) | **332.0k tokens/s** | **1.58×** |
-| **12 层** 前向 + 检查点反向 + Adam (`FP32`) | 24.05 ms (0.09 ms) | **85.1k tokens/s** | 1.00× |
-| **12 层** 前向 + 检查点反向 + Adam (`BF16`) | **15.69 ms** (0.16 ms) | **130.5k tokens/s** | **1.54×** |
-
-- **自回归增量 KV-Cache 解码**（`d=512, heads=8, Vocab=16384, batch=1`；零分配 `sliceMut` 原地槽位写入 + `sliceContig` 历史前缀读取 + `argmaxAxis` + CUDA Graph 回放 vs 全序列重计算）：
-
-| 上下文长度 (`ctx`) | 全序列重计算 | 增量 KV-Cache（`sliceMut` / `sliceContig`） | 解码加速比 |
-| --- | ---: | ---: | ---: |
-| `ctx = 64` | 0.1118 ms/tok (8,947 tok/s) | **0.1012 ms/tok (9,877 tok/s)** | **1.10×** |
-| `ctx = 256` | 0.2611 ms/tok (3,830 tok/s) | **0.1044 ms/tok (9,583 tok/s)** | **2.50×** |
-| `ctx = 1024` | 1.1530 ms/tok (867 tok/s) | **0.1243 ms/tok (8,042 tok/s)** | **9.27×** |
+| `ctx = 64` | 0.3901 ms/tok (2,563 tok/s) | 0.3995 ms/tok (2,503 tok/s) | 0.98× *（短上下文 GEMM 平衡点）* |
+| `ctx = 256` | 0.7623 ms/tok (1,312 tok/s) | **0.3840 ms/tok (2,604 tok/s)** | **1.98×** |
+| `ctx = 1024` | 3.1929 ms/tok (313 tok/s) | **0.4675 ms/tok (2,139 tok/s)** | **6.83×** |
 
 <details>
 <summary><code>prettyOptReport</code> 输出示例（前向网络 + 误差梯度：12 节点 → 6 节点，仅需 1 个临时内存槽位）</summary>

@@ -74,6 +74,9 @@ jobs:
       - name: Run test suite
         run: cabal test --test-show-details=direct
 
+      - name: Smoke-test benchmark suite (CPU quick mode)
+        run: cabal run HTensor-bench -- --quick --cpu-only
+
       - name: Verify Haddock documentation
         if: runner.os == 'Linux' && matrix.ghc == '9.14.2'
         run: cabal haddock lib:HTensor

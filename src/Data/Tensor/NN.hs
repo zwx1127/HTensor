@@ -544,6 +544,11 @@ sgdMomentumStep lr beta params grads vel =
 -- @invBc2 = 1 / (1 - beta2^t)@ as symbolic 'Scalar E' inputs so one compiled
 -- 'Plan' runs all training steps without recompilation.
 -- Returns @(params', m', v')@ with explicit @O(1)@ DAG sharing on @m'@, @v'@, and @grads@.
+--
+-- /Mixed-precision note:/ When training 'Data.Tensor.DType.BFloat16' or 'Data.Tensor.DType.Float16'
+-- models, keep master weights and Adam moments @(m, v)@ in 'Float' (@FP32@) and cast
+-- half-precision gradients via 'Data.Tensor.Symbolic.castTensor' (since @0.999 :: BFloat16@
+-- rounds to @1.0@ and @1e-8 :: Float16@ underflows to @0.0@).
 {-# INLINE adamStep #-}
 adamStep ::
   (DiffTree t, TensorScalar e, Floating e, SymOutElem t ~ e) =>
